@@ -1,0 +1,125 @@
+//! ofrd's configuration: one TOML file, `$XDG_CONFIG_HOME/ofr/ofrd.toml`.
+//!
+//! Everything here is ofr's own setting; the spec defines none of it. Unknown
+//! keys are rejected, and secret values never go in this file: secrets come
+//! from ofrd's environment.
+
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, anyhow};
+use serde::Deserialize;
+
+/// A compute shape.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Shape {
+    pub vcpus: u32,
+    pub memory_gb: u32,
+}
+
+/// The contents of ofrd.toml. Every key is optional.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    /// The control socket. Default: `$OFR_SOCKET`, else `$XDG_RUNTIME_DIR/ofr/ofrd.sock`.
+    pub socket: Option<PathBuf>,
+    /// The store and blobs. Default: `$XDG_DATA_HOME/ofr`.
+    pub data_dir: Option<PathBuf>,
+    /// The claude binary mounted into sandboxes. Default: `claude` on PATH.
+    pub claude_path: Option<PathBuf>,
+    /// The image for a run whose run spec names no runner. Default: `ubuntu:24.04`.
+    pub default_image: Option<String>,
+    /// The shape for a runner without `instanceShape`. Default: 2 vCPUs, 4 GB.
+    pub default_shape: Option<Shape>,
+    /// Where the agent control server listens. Default: Docker's bridge gateway, any port.
+    pub control_listen: Option<SocketAddr>,
+    /// The host name sandboxes use for it. Default: `host.docker.internal`.
+    pub control_host: Option<String>,
+}
+
+fn home() -> PathBuf {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/"))
+}
+
+fn xdg(var: &str, fallback: &str) -> PathBuf {
+    std::env::var_os(var)
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| home().join(fallback))
+}
+
+/// `$XDG_CONFIG_HOME/ofr/ofrd.toml`.
+pub fn default_config_path() -> PathBuf {
+    xdg("XDG_CONFIG_HOME", ".config").join("ofr").join("ofrd.toml")
+}
+
+pub use ofr_types::default_socket_path;
+
+impl Config {
+    /// Read a config file. A missing file at the default path is an empty config.
+    pub fn load(path: Option<&Path>) -> anyhow::Result<Self> {
+        let (path, explicit) = match path {
+            Some(p) => (p.to_path_buf(), true),
+            None => (default_config_path(), false),
+        };
+        let text = match std::fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !explicit => return Ok(Self::default()),
+            Err(e) => return Err(anyhow!("could not read {}: {e}", path.display())),
+        };
+        Self::parse(&text).with_context(|| format!("in {}", path.display()))
+    }
+
+    pub fn parse(text: &str) -> anyhow::Result<Self> {
+        let config: Self = toml::from_str(text).map_err(|e| anyhow!("{}", e.to_string().trim_end()))?;
+        if let Some(s) = &config.default_shape
+            && (s.vcpus == 0 || s.memory_gb == 0)
+        {
+            return Err(anyhow!("default_shape needs at least 1 vCPU and 1 GB"));
+        }
+        Ok(config)
+    }
+
+    pub fn socket(&self) -> PathBuf {
+        self.socket.clone().unwrap_or_else(default_socket_path)
+    }
+
+    pub fn data_dir(&self) -> PathBuf {
+        self.data_dir
+            .clone()
+            .unwrap_or_else(|| xdg("XDG_DATA_HOME", ".local/share").join("ofr"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_unknown_keys() {
+        let err = Config::parse("socket = \"/tmp/x.sock\"\nsecrets = {}\n").unwrap_err();
+        assert!(format!("{err:#}").contains("unknown field `secrets`"), "{err:#}");
+    }
+
+    #[test]
+    fn reads_every_key() {
+        let c = Config::parse(
+            r#"
+socket = "/tmp/ofrd.sock"
+data_dir = "/var/lib/ofr"
+claude_path = "/usr/local/bin/claude"
+default_image = "debian:bookworm"
+default_shape = { vcpus = 4, memory_gb = 8 }
+control_listen = "172.17.0.1:7777"
+control_host = "host.docker.internal"
+"#,
+        )
+        .unwrap();
+        assert_eq!(c.default_shape, Some(Shape { vcpus: 4, memory_gb: 8 }));
+        assert_eq!(c.socket(), PathBuf::from("/tmp/ofrd.sock"));
+        assert!(Config::parse("default_shape = { vcpus = 0, memory_gb = 1 }").is_err());
+    }
+}

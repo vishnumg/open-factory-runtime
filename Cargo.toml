@@ -1,6 +1,18 @@
 [workspace]
 resolver = "3"
-members = ["crates/ofr-ofs", "crates/ofr"]
+members = [
+    "crates/ofr-ofs",
+    "crates/ofr-types",
+    "crates/ofr-core",
+    "crates/ofr-store-sqlite",
+    "crates/ofr-secrets-env",
+    "crates/ofr-runner-docker",
+    "crates/ofr-harness-claude-cli",
+    "crates/ofr-client",
+    "crates/ofrd",
+    "crates/ofr",
+    "crates/ofr-conformance",
+]
 
 [workspace.package]
 version = "0.1.0"
@@ -11,3 +23,38 @@ rust-version = "1.85"
 
 [workspace.dependencies]
 ofr-ofs = { path = "crates/ofr-ofs", version = "0.1.0" }
+ofr-types = { path = "crates/ofr-types", version = "0.1.0" }
+ofr-core = { path = "crates/ofr-core", version = "0.1.0" }
+ofr-store-sqlite = { path = "crates/ofr-store-sqlite", version = "0.1.0" }
+ofr-secrets-env = { path = "crates/ofr-secrets-env", version = "0.1.0" }
+ofr-runner-docker = { path = "crates/ofr-runner-docker", version = "0.1.0" }
+ofr-harness-claude-cli = { path = "crates/ofr-harness-claude-cli", version = "0.1.0" }
+ofr-client = { path = "crates/ofr-client", version = "0.1.0" }
+ofrd = { path = "crates/ofrd", version = "0.1.0" }
+
+anyhow = "1.0.105"
+async-trait = "0.1.92"
+axum = "0.8.9"
+bollard = "0.22.0"
+bytes = "1.12.2"
+clap = { version = "4.6.10", features = ["derive"] }
+futures = "0.3.34"
+http-body-util = "0.1.5"
+hyper = { version = "1.13.1", features = ["client", "http1"] }
+hyper-util = { version = "0.1.22", features = ["tokio"] }
+indexmap = { version = "2.15.0", features = ["serde"] }
+jiff = { version = "1.1.1", features = ["serde"] }
+rmcp = { version = "3.13.0", default-features = false }
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
+tar = "0.4.46"
+tempfile = "3.27.0"
+thiserror = "2.0.21"
+tokio = { version = "1.54.2", features = ["full"] }
+tokio-stream = { version = "0.1.19", features = ["sync"] }
+tokio-util = "0.7.20"
+toml = "1.2.3"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["json", "env-filter"] }
+uuid = { version = "1.29.3", features = ["v4", "serde"] }

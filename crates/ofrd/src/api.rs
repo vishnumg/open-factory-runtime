@@ -1,0 +1,130 @@
+//! The `/v1` API: HTTP and JSON, activity as server-sent events.
+
+use std::convert::Infallible;
+
+use axum::extract::{Path, Query, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use futures::{Stream, StreamExt};
+use ofr_core::{ActivityFilter, Runtime, RuntimeError};
+use ofr_types::{API_VERSION, AddFactory, ErrorBody, SubmitTask, VersionView};
+use serde::Deserialize;
+
+/// The router for the control socket.
+pub fn router(rt: Runtime) -> Router {
+    Router::new()
+        .route("/v1/version", get(version))
+        .route("/v1/factories", get(factories).post(add_factory))
+        .route("/v1/factories/{f}", get(factory))
+        .route("/v1/factories/{f}/tasks", post(submit))
+        .route("/v1/tasks/{id}", get(task).delete(cancel))
+        .route("/v1/activity", get(activity))
+        .with_state(rt)
+}
+
+struct ApiError(RuntimeError);
+
+impl From<RuntimeError> for ApiError {
+    fn from(e: RuntimeError) -> Self {
+        Self(e)
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let (status, diagnostics) = match &self.0 {
+            RuntimeError::NotFound(_) => (StatusCode::NOT_FOUND, vec![]),
+            RuntimeError::Invalid(_) => (StatusCode::BAD_REQUEST, vec![]),
+            RuntimeError::Conflict(_) => (StatusCode::CONFLICT, vec![]),
+            RuntimeError::Refused { diagnostics, .. } => (StatusCode::UNPROCESSABLE_ENTITY, diagnostics.clone()),
+            RuntimeError::Internal(e) => {
+                tracing::error!(error = %format!("{e:#}"), "request failed");
+                (StatusCode::INTERNAL_SERVER_ERROR, vec![])
+            }
+        };
+        (
+            status,
+            Json(ErrorBody {
+                error: self.0.to_string(),
+                diagnostics,
+            }),
+        )
+            .into_response()
+    }
+}
+
+type ApiResult<T> = Result<Json<T>, ApiError>;
+
+async fn version() -> Json<VersionView> {
+    Json(VersionView {
+        version: env!("CARGO_PKG_VERSION").into(),
+        api: API_VERSION.into(),
+        spec_version: ofr_ofs::SPEC_VERSION.into(),
+    })
+}
+
+async fn factories(State(rt): State<Runtime>) -> Json<Vec<ofr_types::FactoryView>> {
+    Json(rt.factories())
+}
+
+async fn add_factory(State(rt): State<Runtime>, Json(body): Json<AddFactory>) -> ApiResult<ofr_types::FactoryView> {
+    Ok(Json(rt.add_factory(&body.path)?))
+}
+
+async fn factory(State(rt): State<Runtime>, Path(f): Path<String>) -> ApiResult<ofr_types::FactoryView> {
+    Ok(Json(rt.factory(&f)?))
+}
+
+async fn submit(
+    State(rt): State<Runtime>,
+    Path(f): Path<String>,
+    Json(body): Json<SubmitTask>,
+) -> Result<(StatusCode, Json<ofr_types::TaskView>), ApiError> {
+    Ok((StatusCode::CREATED, Json(rt.submit(&f, body)?)))
+}
+
+async fn task(State(rt): State<Runtime>, Path(id): Path<String>) -> ApiResult<ofr_types::TaskView> {
+    Ok(Json(rt.task(&id)?))
+}
+
+async fn cancel(State(rt): State<Runtime>, Path(id): Path<String>) -> ApiResult<ofr_types::TaskView> {
+    Ok(Json(rt.cancel(&id)?))
+}
+
+#[derive(Debug, Deserialize)]
+struct ActivityQuery {
+    factory: Option<String>,
+    task: Option<String>,
+    /// Resume after this sequence number; `Last-Event-ID` does the same.
+    after: Option<u64>,
+}
+
+async fn activity(
+    State(rt): State<Runtime>,
+    headers: HeaderMap,
+    Query(q): Query<ActivityQuery>,
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiError> {
+    let task = q.task.as_deref().map(|t| rt.resolve_task(t)).transpose()?;
+    let after = headers
+        .get("last-event-id")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse().ok())
+        .or(q.after)
+        .unwrap_or(0);
+    let stream = rt
+        .subscribe(
+            ActivityFilter {
+                factory: q.factory,
+                task,
+            },
+            after,
+        )
+        .map(|a| {
+            let data = serde_json::to_string(&a).unwrap_or_default();
+            Ok(Event::default().id(a.seq.to_string()).event("activity").data(data))
+        });
+    Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
+}

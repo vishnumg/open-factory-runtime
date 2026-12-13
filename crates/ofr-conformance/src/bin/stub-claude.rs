@@ -1,0 +1,273 @@
+//! A stand-in for `claude -p` in streaming JSON mode, for conformance cases.
+//!
+//! It is mounted into sandboxes exactly where the real binary goes. It reads
+//! one user message and follows it as a script, one instruction per line:
+//!
+//! - `say: TEXT`: the agent writes TEXT.
+//! - `env: NAME`: the agent writes `NAME=<value>` or `NAME is unset`.
+//! - `file: PATH`: the agent writes the file's contents.
+//! - `whoami`: the agent writes its user name.
+//! - `spawn: WORKER: PROMPT`: the agent calls `spawn_worker` on the `ofr` MCP server.
+//! - `sleep: SECONDS`: the agent waits.
+//! - `fail`: the turn ends with an error result.
+//! - `exit: CODE`: the process exits at once, with no result.
+//!
+//! Like claude, it waits for stdin to close after the result.
+
+use std::io::{BufRead, Write};
+
+use bytes::Bytes;
+use http_body_util::{BodyExt, Full};
+use hyper::Request;
+use hyper_util::rt::TokioIo;
+use serde_json::{Value, json};
+
+fn out(v: Value) {
+    let mut stdout = std::io::stdout().lock();
+    writeln!(stdout, "{v}").unwrap();
+    stdout.flush().unwrap();
+}
+
+fn arg(args: &[String], name: &str) -> Option<String> {
+    args.iter()
+        .position(|a| a == name)
+        .and_then(|i| args.get(i + 1))
+        .cloned()
+}
+
+fn say(session: &str, text: &str) {
+    out(json!({"type": "assistant", "session_id": session,
+               "message": {"role": "assistant", "content": [{"type": "text", "text": text}]}}));
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let session = arg(&args, "--session-id").unwrap_or_default();
+    let model = arg(&args, "--model").unwrap_or_else(|| "default".into());
+    let mcp: Value = arg(&args, "--mcp-config")
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or(Value::Null);
+
+    let stdin = std::io::stdin();
+    let mut lines = stdin.lock().lines();
+    let first = lines.next().and_then(Result::ok).unwrap_or_default();
+    let message: Value = serde_json::from_str(&first).unwrap_or(Value::Null);
+    let prompt = message
+        .pointer("/message/content")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+
+    let servers: Vec<Value> = mcp
+        .get("mcpServers")
+        .and_then(Value::as_object)
+        .map(|m| m.keys().map(|k| json!({"name": k, "status": "connected"})).collect())
+        .unwrap_or_default();
+    out(
+        json!({"type": "system", "subtype": "init", "session_id": session, "model": model,
+               "mcp_servers": servers, "cwd": std::env::current_dir().unwrap_or_default()}),
+    );
+
+    let mut last = String::new();
+    let mut is_error = false;
+    let mut n = 0;
+    for line in prompt.lines() {
+        let line = line.trim();
+        let (verb, rest) = line
+            .split_once(':')
+            .map(|(a, b)| (a.trim(), b.trim()))
+            .unwrap_or((line, ""));
+        match verb {
+            "say" => {
+                say(&session, rest);
+                last = rest.to_string();
+            }
+            "env" => {
+                last = match std::env::var(rest) {
+                    Ok(v) => format!("{rest}={v}"),
+                    Err(_) => format!("{rest} is unset"),
+                };
+                say(&session, &last);
+            }
+            "file" => {
+                last = std::fs::read_to_string(rest).unwrap_or_else(|e| format!("cannot read {rest}: {e}"));
+                say(&session, &last);
+            }
+            "whoami" => {
+                let out = std::process::Command::new("id").arg("-un").output();
+                last = out
+                    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                    .unwrap_or_default();
+                say(&session, &last);
+            }
+            "sleep" => tokio::time::sleep(std::time::Duration::from_secs(rest.parse().unwrap_or(1))).await,
+            "fail" => is_error = true,
+            "exit" => std::process::exit(rest.parse().unwrap_or(1)),
+            "spawn" => {
+                n += 1;
+                let (worker, child_prompt) = rest
+                    .split_once(':')
+                    .map(|(a, b)| (a.trim(), b.trim()))
+                    .unwrap_or((rest, ""));
+                // A child's script is written with `;` for its line breaks.
+                let child_prompt = child_prompt.replace(';', "\n");
+                let id = format!("toolu_{n}");
+                let input = json!({"worker": worker, "prompt": child_prompt});
+                out(
+                    json!({"type": "assistant", "session_id": session, "message": {"role": "assistant",
+                    "content": [{"type": "tool_use", "id": id, "name": "mcp__ofr__spawn_worker", "input": input}]}}),
+                );
+                let (text, err) = match call_tool(&mcp, "spawn_worker", input).await {
+                    Ok(r) => r,
+                    Err(e) => (format!("MCP call failed: {e}"), true),
+                };
+                out(
+                    json!({"type": "user", "session_id": session, "message": {"role": "user",
+                    "content": [{"type": "tool_result", "tool_use_id": id, "content": text, "is_error": err}]}}),
+                );
+                last = text;
+            }
+            "" => {}
+            other => say(&session, &format!("unknown instruction `{other}`")),
+        }
+    }
+    out(
+        json!({"type": "result", "subtype": "success", "is_error": is_error, "result": last,
+               "session_id": session, "num_turns": 1, "duration_ms": 1, "total_cost_usd": 0.0,
+               "usage": {"input_tokens": 1, "output_tokens": 1}}),
+    );
+    // Wait for stdin to close, as claude does in streaming input mode.
+    for _ in lines {}
+}
+
+/// Call a tool on the `ofr` server over MCP's streamable HTTP transport.
+async fn call_tool(mcp: &Value, tool: &str, arguments: Value) -> Result<(String, bool), String> {
+    let server = mcp
+        .pointer("/mcpServers/ofr")
+        .ok_or("no `ofr` MCP server in the config")?;
+    let url = server
+        .get("url")
+        .and_then(Value::as_str)
+        .ok_or("the `ofr` server has no url")?;
+    let auth = server
+        .pointer("/headers/Authorization")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let rest = url.strip_prefix("http://").ok_or("only http URLs")?;
+    let (authority, path) = rest
+        .split_once('/')
+        .map(|(a, p)| (a, format!("/{p}")))
+        .unwrap_or((rest, "/".into()));
+
+    let mut session_id: Option<String> = None;
+    let init = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+        "protocolVersion": "2025-06-18", "capabilities": {},
+        "clientInfo": {"name": "stub-claude", "version": "0"}}});
+    let (_, sid) = post(authority, &path, auth, None, &init).await?;
+    session_id = sid.or(session_id);
+    let note = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
+    post(authority, &path, auth, session_id.as_deref(), &note).await?;
+    let list = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"});
+    let (tools, _) = post(authority, &path, auth, session_id.as_deref(), &list).await?;
+    let names: Vec<&str> = tools
+        .pointer("/result/tools")
+        .and_then(Value::as_array)
+        .map(|t| t.iter().filter_map(|t| t.get("name").and_then(Value::as_str)).collect())
+        .unwrap_or_default();
+    if !names.contains(&tool) {
+        return Ok((format!("tool {tool} is not listed; tools: {names:?}"), true));
+    }
+    let call = json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                      "params": {"name": tool, "arguments": arguments}});
+    let (resp, _) = post(authority, &path, auth, session_id.as_deref(), &call).await?;
+    if let Some(e) = resp.get("error") {
+        return Ok((e.to_string(), true));
+    }
+    let text = resp
+        .pointer("/result/content")
+        .and_then(Value::as_array)
+        .map(|c| {
+            c.iter()
+                .filter_map(|b| b.get("text").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default();
+    let is_error = resp
+        .pointer("/result/isError")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    Ok((text, is_error))
+}
+
+/// POST one JSON-RPC message; returns the response for its id (or Null) and any session id.
+async fn post(
+    authority: &str,
+    path: &str,
+    auth: &str,
+    session: Option<&str>,
+    body: &Value,
+) -> Result<(Value, Option<String>), String> {
+    let stream = tokio::net::TcpStream::connect(authority)
+        .await
+        .map_err(|e| format!("connect {authority}: {e}"))?;
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .map_err(|e| e.to_string())?;
+    tokio::spawn(conn);
+    let host = authority.split(':').next().unwrap_or(authority);
+    let mut req = Request::post(path)
+        .header("host", host)
+        .header("content-type", "application/json")
+        .header("accept", "application/json, text/event-stream")
+        .header("authorization", auth);
+    if let Some(s) = session {
+        req = req
+            .header("mcp-session-id", s)
+            .header("mcp-protocol-version", "2025-06-18");
+    }
+    let req = req
+        .body(Full::new(Bytes::from(body.to_string())))
+        .map_err(|e| e.to_string())?;
+    let resp = sender.send_request(req).await.map_err(|e| e.to_string())?;
+    let status = resp.status();
+    let sid = resp
+        .headers()
+        .get("mcp-session-id")
+        .and_then(|v| v.to_str().ok())
+        .map(String::from);
+    let sse = resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.starts_with("text/event-stream"));
+    let want = body.get("id").cloned();
+    let mut resp_body = resp.into_body();
+    let mut buf = String::new();
+    while let Some(frame) = resp_body.frame().await {
+        let frame = frame.map_err(|e| e.to_string())?;
+        if let Ok(data) = frame.into_data() {
+            buf.push_str(&String::from_utf8_lossy(&data));
+        }
+        if sse && let Some(v) = find_response(&buf, want.as_ref()) {
+            return Ok((v, sid));
+        }
+    }
+    if !status.is_success() {
+        return Err(format!("HTTP {status}: {buf}"));
+    }
+    if sse {
+        return Ok((find_response(&buf, want.as_ref()).unwrap_or(Value::Null), sid));
+    }
+    Ok((serde_json::from_str(&buf).unwrap_or(Value::Null), sid))
+}
+
+fn find_response(buf: &str, id: Option<&Value>) -> Option<Value> {
+    let id = id?;
+    buf.lines()
+        .filter_map(|l| l.strip_prefix("data:"))
+        .filter_map(|d| serde_json::from_str::<Value>(d.trim()).ok())
+        .find(|v| v.get("id") == Some(id))
+}

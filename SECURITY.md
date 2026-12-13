@@ -1,0 +1,51 @@
+# Security
+
+ofr runs AI agents with access to code and secrets. This page says what ofr does to
+contain them today and what it does not do yet. Report a vulnerability privately
+through GitHub's security advisories for this repository.
+
+## The control socket
+
+`ofrd` serves its API only on a Unix socket. The socket's directory is mode 0700 and
+the socket 0600, so only the user who runs `ofrd` can submit tasks, cancel them or
+read activity. There is no TCP listener for the API and no accounts.
+
+## Sandboxes
+
+- Every run gets its own Docker container, removed when the run ends, when it is
+  cancelled, and when `ofrd` stops or starts again.
+- A runner's `setupCommands` run as root, as an image's build steps would. The
+  agent then runs as a non-root `agent` user, with passwordless sudo inside the
+  container when the image has sudo, so it can still install tools.
+- The Docker socket is never mounted into a container.
+- The `claude` binary is mounted read-only.
+- The container gets the runner's CPU and memory limits (§5.5).
+
+## Agent control server
+
+Agents reach `ofrd` through an MCP server on Docker's bridge gateway. Each run has
+its own URL and a random bearer token, compared in constant time, and both stop
+working when the run ends. A run can only spawn workers that its factory's
+`spawnableBy` allows (§5.2).
+
+## Secrets
+
+- Secret values come from `ofrd`'s environment by name. They are never stored in the
+  factory, the config file or the database.
+- A run gets only the secrets its resolved run spec declares (§5.1), as environment
+  variables. `${NAME}` in MCP server settings expands declared secrets only.
+- Secret values are redacted from activity and logs. Values shorter than 6
+  characters are not redacted, because they would match ordinary text.
+- The agent can read the secrets it was given, and could send them out: see egress.
+
+## Egress: not enforced yet
+
+Network policy (§5.1) is not enforced in this phase. ofr therefore refuses, with an
+ERROR, any run whose run spec has a `networkPolicy`, rather than run it with open
+network. A run without one has the container's normal network access. Enforcement
+by the runner is planned for phase 4.
+
+## Untrusted input
+
+Prompts, and later webhook and integration payloads, are untrusted text. ofr passes
+them to the agent as data and never interprets them as commands.

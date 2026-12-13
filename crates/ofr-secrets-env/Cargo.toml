@@ -1,0 +1,11 @@
+[package]
+name = "ofr-secrets-env"
+description = "ofr's environment-variable secret provider: a secret's value is ofrd's environment variable of the same name"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+ofr-core.workspace = true

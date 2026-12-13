@@ -1,0 +1,216 @@
+//! The adapter slots this part of ofr uses: harness, runner, store and secrets.
+//!
+//! Core knows only these traits. Adapter crates implement them, and ofrd picks
+//! one per slot from its config. No backend is privileged.
+
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use bytes::Bytes;
+use futures::Stream;
+use ofr_ofs::RunSpec;
+use ofr_ofs::model::{InstanceShape, RunnerFile};
+use ofr_types::{Activity, ActivityKind, FactoryView, RunId, RunView, TaskId, TaskView};
+use serde_json::{Map, Value};
+use tokio::io::AsyncWrite;
+
+/// Rows for factories, tasks and runs, and the activity history beside them.
+///
+/// A run's state is its row; activity is the append-only history. ofrd is the
+/// only writer.
+pub trait Store: Send + Sync {
+    fn put_factory(&self, factory: &FactoryView) -> anyhow::Result<()>;
+    fn factories(&self) -> anyhow::Result<Vec<FactoryView>>;
+    /// Insert or update a task row. `runs` is ignored: runs are rows of their own.
+    fn put_task(&self, task: &TaskView) -> anyhow::Result<()>;
+    /// Insert or update a run row.
+    fn put_run(&self, run: &RunView) -> anyhow::Result<()>;
+    /// A task with its runs.
+    fn task(&self, id: TaskId) -> anyhow::Result<Option<TaskView>>;
+    /// Task ids whose hex form (no hyphens) starts with `prefix`.
+    fn task_ids_with_prefix(&self, prefix: &str) -> anyhow::Result<Vec<TaskId>>;
+    /// Tasks, newest first.
+    fn tasks(&self, factory: Option<&str>, limit: usize) -> anyhow::Result<Vec<TaskView>>;
+    /// Record an activity item, giving it the next sequence number.
+    fn append_activity(&self, activity: &mut Activity) -> anyhow::Result<()>;
+    /// Recorded activity after `after`, oldest first.
+    fn activity(&self, filter: &ActivityFilter, after: u64, limit: usize) -> anyhow::Result<Vec<Activity>>;
+    /// Runs not in a final state, left by an earlier ofrd process.
+    fn unfinished_runs(&self) -> anyhow::Result<Vec<RunView>>;
+    /// Where run blobs, such as raw harness output, are kept.
+    fn blob_dir(&self) -> PathBuf;
+}
+
+/// Which activity to read or stream.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ActivityFilter {
+    pub factory: Option<String>,
+    pub task: Option<TaskId>,
+}
+
+impl ActivityFilter {
+    pub fn matches(&self, a: &Activity) -> bool {
+        self.factory.as_ref().is_none_or(|f| *f == a.factory) && self.task.is_none_or(|t| t == a.task)
+    }
+}
+
+/// Secret values by name. Factory files hold names only (§5.1).
+pub trait Secrets: Send + Sync {
+    fn get(&self, name: &str) -> Option<String>;
+}
+
+/// A host path mounted into a sandbox.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mount {
+    pub host: PathBuf,
+    pub container: String,
+    pub read_only: bool,
+}
+
+/// What a run asks of its runner.
+#[derive(Debug, Clone)]
+pub struct SandboxRequest {
+    pub task: TaskId,
+    pub run: RunId,
+    /// The runner's name, `runners/<name>.yaml`.
+    pub runner: String,
+    pub spec: RunnerFile,
+    /// The compute shape: the runner's `instanceShape`, or ofrd's default.
+    pub shape: InstanceShape,
+    /// Environment for every process in the sandbox: the run's secrets.
+    pub env: Vec<(String, String)>,
+    pub mounts: Vec<Mount>,
+}
+
+/// Where sandboxes reach the host, for the control server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostGateway {
+    /// The name processes in a sandbox use, such as `host.docker.internal`.
+    pub hostname: String,
+    /// The host address to listen on so that name reaches it.
+    pub bind: std::net::IpAddr,
+}
+
+/// Provides sandboxes (§5.5). It enforces the runner's platform and, from
+/// phase 4, its network policy.
+#[async_trait]
+pub trait Runner: Send + Sync {
+    /// The adapter's name, such as `docker`.
+    fn name(&self) -> &str;
+    /// Where sandboxes reach the host.
+    async fn host_gateway(&self) -> anyhow::Result<HostGateway>;
+    /// Create and start a sandbox. `notice` reports slow steps, such as an image pull.
+    async fn create(
+        &self,
+        request: SandboxRequest,
+        notice: &(dyn Fn(String) + Send + Sync),
+    ) -> Result<Arc<dyn Sandbox>, String>;
+    /// Remove sandboxes an earlier ofrd left behind.
+    async fn cleanup(&self) -> anyhow::Result<()>;
+}
+
+/// Options for a process in a sandbox.
+#[derive(Debug, Clone, Default)]
+pub struct ExecOptions {
+    /// Run as this user; the image's user when absent.
+    pub user: Option<String>,
+    pub workdir: Option<String>,
+    pub env: Vec<(String, String)>,
+}
+
+/// A finished process.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecOutput {
+    pub exit_code: i64,
+    /// stdout and stderr, interleaved.
+    pub output: String,
+}
+
+/// One chunk of a running process's output.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProcessOutput {
+    Stdout(Bytes),
+    Stderr(Bytes),
+}
+
+/// A running process in a sandbox.
+pub struct Process {
+    pub stdin: Pin<Box<dyn AsyncWrite + Send>>,
+    pub output: Pin<Box<dyn Stream<Item = ProcessOutput> + Send>>,
+    /// The exit code, once `output` has ended.
+    pub exit: Pin<Box<dyn Future<Output = Option<i64>> + Send>>,
+}
+
+/// The non-root user a run's agent works as.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentUser {
+    pub name: String,
+    pub home: String,
+}
+
+/// One run's sandbox.
+#[async_trait]
+pub trait Sandbox: Send + Sync {
+    /// The image or OS it runs.
+    fn image(&self) -> &str;
+    /// The working directory runs start in.
+    fn workspace(&self) -> &str;
+    async fn exec(&self, argv: &[String], options: &ExecOptions) -> anyhow::Result<ExecOutput>;
+    async fn spawn(&self, argv: &[String], options: &ExecOptions) -> anyhow::Result<Process>;
+    /// Write a file, owned by `owner` when given.
+    async fn write_file(&self, path: &str, contents: &[u8], mode: u32, owner: Option<&str>) -> anyhow::Result<()>;
+    /// Copy a host directory's contents to `path`, owned by `owner` when given.
+    async fn copy_dir(&self, host: &Path, path: &str, owner: Option<&str>) -> anyhow::Result<()>;
+    /// The user the agent runs as. When the image runs as root, the runner
+    /// creates a non-root user (ofr's choice, adopted from Warp). The workspace
+    /// belongs to this user.
+    async fn agent_user(&self) -> anyhow::Result<AgentUser>;
+    async fn release(&self) -> anyhow::Result<()>;
+}
+
+/// How the harness authenticates (`harness.auth`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HarnessAuthValue {
+    /// `source: secret`: the value of the named secret.
+    Secret(String),
+    /// `source: environment`, or no auth: the harness's own variables from ofrd's environment.
+    Environment,
+}
+
+/// Everything a harness needs for one session.
+pub struct HarnessSession<'a> {
+    pub run: RunId,
+    pub spec: &'a RunSpec,
+    pub factory_root: &'a Path,
+    pub sandbox: &'a dyn Sandbox,
+    pub user: &'a AgentUser,
+    /// The MCP servers the agent sees, in the spec's shape (`command`/`args`/`env`
+    /// or `url`/`headers`), with secrets expanded and ofr's control server added.
+    pub mcp_servers: Map<String, Value>,
+    pub auth: HarnessAuthValue,
+    /// The trigger prompt: the first message of the session.
+    pub prompt: &'a str,
+    pub emit: &'a (dyn Fn(ActivityKind) + Send + Sync),
+    /// One line of the harness's raw output, kept as a blob.
+    pub raw: &'a (dyn Fn(&str) + Send + Sync),
+}
+
+/// How a session's turn ended.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct HarnessOutcome {
+    pub result: Option<String>,
+    pub is_error: bool,
+    pub cost_usd: Option<f64>,
+}
+
+/// An agent harness (`harness.type`).
+#[async_trait]
+pub trait Harness: Send + Sync {
+    /// Host paths the sandbox needs, such as the harness binary.
+    fn mounts(&self) -> Vec<Mount>;
+    /// Run one turn: the prompt in, the result out.
+    async fn run(&self, session: HarnessSession<'_>) -> anyhow::Result<HarnessOutcome>;
+}

@@ -4,8 +4,11 @@
 v0.1, written in the spec's own terms. The architecture and roadmap live on the
 [architecture page](https://claude.ai/artifact/8EDKipwfytgS9iQ2Ci4UWF).
 
-This is **phase 1, the spec library**: load, validate and resolve a factory, offline.
-Running factories (the `ofrd` daemon, runs, adapters) starts in phase 2.
+Phase 1, the spec library, loads, validates and resolves a factory offline.
+Phase 2 is under way: the `ofrd` daemon runs a worker end to end, as one run of
+`claude -p` in a local Docker sandbox, and `ofr run` streams what happens.
+Blueprint stages, repositories, network policy and triggers other than a manual
+submit arrive in later parts; until then ofr refuses or says so (see below).
 
 ## Use it
 
@@ -55,6 +58,51 @@ workers:
       name: linux-standard
 ```
 
+### `ofr run PROMPT [--worker W | --stage S] [-f DIR | --factory NAME] [-d]`
+
+Submits a task, the way a manual trigger does (§5.4): a target and a prompt. With no
+target it goes to the foreman. `ofr run` starts `ofrd` if it is not running, adds
+the factory in the current directory (or `-f DIR`), and prints the task's activity
+until its run ends. It exits 0 when the run SUCCEEDED and 1 otherwise. Ctrl-C
+detaches; the task keeps going in `ofrd`.
+
+```text
+$ ofr run --worker triage "Triage issue 12"
+task 3f9c0a1b2d4e started for worker triage
+[triage] sandbox ready: rust:1-bookworm
+[triage] $ rustup component add clippy rustfmt  (exit 0)
+[triage] claude-code started with claude-opus-5-5
+[triage] ...
+[triage] SUCCEEDED
+```
+
+Other commands: `ofr attach TASK` follows a task from its start, `ofr cancel TASK`
+cancels it (a unique prefix of the id is enough), and `ofr factory add DIR` and
+`ofr factory ls` manage the factories `ofrd` hosts.
+
+What a run needs on the machine: Docker, and the `claude` binary (it is mounted
+read-only into the sandbox, so the image needs no install). claude's own sign-in
+comes from `ofrd`'s environment (`ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`)
+unless the harness `auth` names a secret. Secrets a factory declares are read from
+`ofrd`'s environment by name.
+
+### `ofrd`
+
+The daemon. It serves the `/v1` API as HTTP and JSON over a Unix socket that only
+its owner can open, keeps tasks, runs and activity in SQLite, and gives each run
+its own container. `ofrd check-config` checks the config file and exits. Every key
+in `$XDG_CONFIG_HOME/ofr/ofrd.toml` is optional, and unknown keys are rejected:
+
+```toml
+socket = "/run/user/1000/ofr/ofrd.sock"   # default: $OFR_SOCKET, else $XDG_RUNTIME_DIR/ofr/ofrd.sock
+data_dir = "/home/me/.local/share/ofr"    # default: $XDG_DATA_HOME/ofr
+claude_path = "/usr/local/bin/claude"     # default: claude on PATH
+default_image = "ubuntu:24.04"            # for a run whose run spec names no runner
+default_shape = { vcpus = 2, memory_gb = 4 }
+```
+
+Logs are JSON on stderr; `RUST_LOG` sets the level.
+
 ### Exit codes and JSON
 
 | Code | Meaning |
@@ -93,6 +141,26 @@ in [`crates/ofr-ofs/schemas`](crates/ofr-ofs/schemas). Warp Factories' own
 - Under literal §4 rules, a `model:` or `harness:` override keeps inheriting
   `reasoningLevel` and `auth` until they are set or cleared with `null`.
 
+Running choices (phase 2):
+
+- **Runs have seven states**: QUEUED, INPROGRESS, BLOCKED, SUCCEEDED, FAILED (with a
+  reason), ERROR and CANCELLED. ERROR means the run could not start (a missing secret,
+  a failing setup command); FAILED means the agent ran and failed. A task's state is
+  its root run's state.
+- **Each run gets its own sandbox**, released when the run ends. An unknown runner
+  name is an error, and a run spec with no runner uses `default_image`.
+- **Agents reach ofr through an MCP server named `ofr`**, one URL and token per run.
+  Without a blueprint it offers `spawn_worker`, limited by `spawnableBy` (§5.2). A
+  factory's own MCP server named `ofr` is replaced, with a notice.
+- **`${NAME}` in MCP server settings expands only declared secrets.**
+- **Secret values are redacted** from activity and logs (values of 6 or more characters).
+- **What this phase lacks fails closed or is said**: a run with a `networkPolicy` or
+  `cloudProviders` is an ERROR until egress enforcement and cloud identity exist; a
+  run with repositories starts in an empty workspace, with a notice; blueprint stage
+  targets are refused at submit.
+- **Stopping or restarting ofrd fails runs in progress**, with a reason; nothing is
+  retried automatically.
+
 These follow from the spec and are not choices: a run gets every non-deferred
 repository plus its `requiredRepos` (§5.1), and a worker without a `networkPolicy`
 gets the factory's (§5.1).
@@ -102,11 +170,22 @@ gets the factory's (§5.1).
 | Path | What it is |
 | --- | --- |
 | `crates/ofr-ofs` | The library: load (§2, §3), validate (schemas, §5), resolve (§4), and the starter factory as data |
+| `crates/ofr-types` | The `/v1` API contract: ids, run states, activity, request and response bodies |
+| `crates/ofr-core` | The runtime: tasks, runs, the built-in orchestrator, the per-run MCP control server, and the adapter traits |
+| `crates/ofr-store-sqlite`, `ofr-secrets-env`, `ofr-runner-docker`, `ofr-harness-claude-cli` | The first adapters |
+| `crates/ofrd` | The daemon and its `/v1` server |
+| `crates/ofr-client` | The `/v1` client the CLI uses |
 | `crates/ofr` | The `ofr` command line |
+| `crates/ofr-conformance` | Execution cases: real factories run in Docker against `stub-claude`, a scripted claude stand-in |
 | `crates/ofr-ofs/tests/corpus` | The conformance corpus: `valid/` factories with their resolved run specs, and `invalid/` factories with their exact diagnostics |
 
-Run `cargo test` to run the corpus. After an intended change to messages or
+Run `cargo test` to run the corpus and the execution cases. The execution cases need
+Docker and skip without it, unless `OFR_REQUIRE_DOCKER=1` is set, as CI does. After an intended change to messages or
 resolution, run `UPDATE_EXPECT=1 cargo test` and review the diff of the expected files.
+
+## Security
+
+See [SECURITY.md](SECURITY.md).
 
 ## License
 

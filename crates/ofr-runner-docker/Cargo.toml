@@ -1,0 +1,24 @@
+[package]
+name = "ofr-runner-docker"
+description = "ofr's local container runner: one Docker container per run, for Linux runners"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+bollard.workspace = true
+bytes.workspace = true
+futures.workspace = true
+ofr-core.workspace = true
+ofr-ofs.workspace = true
+tar.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+ofr-types.workspace = true
+tempfile.workspace = true

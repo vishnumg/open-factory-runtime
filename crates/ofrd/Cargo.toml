@@ -1,0 +1,34 @@
+[package]
+name = "ofrd"
+description = "The ofr daemon: owns the runtime and serves the /v1 API on a Unix socket"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "ofrd"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+clap.workspace = true
+futures.workspace = true
+ofr-core.workspace = true
+ofr-harness-claude-cli.workspace = true
+ofr-ofs.workspace = true
+ofr-runner-docker.workspace = true
+ofr-secrets-env.workspace = true
+ofr-store-sqlite.workspace = true
+ofr-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+toml.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

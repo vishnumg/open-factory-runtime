@@ -1,0 +1,409 @@
+//! ofr-store-sqlite: the store slot on SQLite, with blobs on the local filesystem.
+//!
+//! A run's state is a row; activity is the append-only history beside it. One
+//! connection behind a mutex: ofrd is the only writer, and every statement is short.
+
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use anyhow::Context;
+use jiff::Timestamp;
+use ofr_core::{ActivityFilter, Store};
+use ofr_types::{Activity, FactoryView, RunId, RunState, RunView, Target, TaskId, TaskView};
+use rusqlite::{Connection, OptionalExtension, Row, params};
+
+const MIGRATIONS: &[&str] = &[r#"
+CREATE TABLE factories (
+    name TEXT PRIMARY KEY,
+    path TEXT NOT NULL,
+    view TEXT NOT NULL
+);
+CREATE TABLE tasks (
+    id TEXT PRIMARY KEY,
+    hex TEXT NOT NULL,
+    factory TEXT NOT NULL,
+    target TEXT NOT NULL,
+    prompt TEXT NOT NULL,
+    state TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    finished_at TEXT
+);
+CREATE INDEX tasks_factory ON tasks (factory, created_at);
+CREATE TABLE runs (
+    id TEXT PRIMARY KEY,
+    task TEXT NOT NULL REFERENCES tasks (id),
+    parent TEXT,
+    worker TEXT NOT NULL,
+    state TEXT NOT NULL,
+    reason TEXT,
+    created_at TEXT NOT NULL,
+    finished_at TEXT,
+    result TEXT,
+    cost_usd REAL
+);
+CREATE INDEX runs_task ON runs (task);
+CREATE TABLE activity (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    factory TEXT NOT NULL,
+    task TEXT NOT NULL,
+    body TEXT NOT NULL
+);
+CREATE INDEX activity_task ON activity (task, seq);
+"#];
+
+/// The SQLite store.
+pub struct SqliteStore {
+    conn: Mutex<Connection>,
+    blobs: PathBuf,
+}
+
+impl SqliteStore {
+    /// Open or create the database at `path`, with blobs in `blobs`.
+    pub fn open(path: &Path, blobs: &Path) -> anyhow::Result<Self> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+        }
+        let conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        for (i, m) in MIGRATIONS.iter().enumerate().skip(version as usize) {
+            conn.execute_batch(&format!("BEGIN; {m}; PRAGMA user_version = {}; COMMIT;", i + 1))
+                .with_context(|| format!("migrating the store to version {}", i + 1))?;
+        }
+        std::fs::create_dir_all(blobs).with_context(|| format!("creating {}", blobs.display()))?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+            blobs: blobs.to_path_buf(),
+        })
+    }
+
+    /// An in-memory store, for tests.
+    pub fn in_memory(blobs: &Path) -> anyhow::Result<Self> {
+        Self::open(Path::new(":memory:"), blobs)
+    }
+}
+
+fn ts(t: &Timestamp) -> String {
+    t.to_string()
+}
+
+fn parse_ts(s: Option<String>) -> rusqlite::Result<Option<Timestamp>> {
+    s.map(|s| s.parse().map_err(|e| conv_err(format!("bad time `{s}`: {e}"))))
+        .transpose()
+}
+
+fn conv_err(msg: String) -> rusqlite::Error {
+    rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, msg.into())
+}
+
+fn run_from_row(r: &Row<'_>) -> rusqlite::Result<RunView> {
+    let id: String = r.get("id")?;
+    let task: String = r.get("task")?;
+    let parent: Option<String> = r.get("parent")?;
+    let state: String = r.get("state")?;
+    Ok(RunView {
+        id: id.parse().map_err(|e| conv_err(format!("{e}")))?,
+        task: task.parse().map_err(|e| conv_err(format!("{e}")))?,
+        parent: parent
+            .map(|p| p.parse::<RunId>())
+            .transpose()
+            .map_err(|e| conv_err(format!("{e}")))?,
+        worker: r.get("worker")?,
+        state: state.parse().map_err(conv_err)?,
+        reason: r.get("reason")?,
+        created_at: parse_ts(Some(r.get("created_at")?))?.unwrap(),
+        finished_at: parse_ts(r.get("finished_at")?)?,
+        result: r.get("result")?,
+        cost_usd: r.get("cost_usd")?,
+    })
+}
+
+fn task_from_row(r: &Row<'_>) -> rusqlite::Result<TaskView> {
+    let id: String = r.get("id")?;
+    let target: String = r.get("target")?;
+    let state: String = r.get("state")?;
+    Ok(TaskView {
+        id: id.parse().map_err(|e| conv_err(format!("{e}")))?,
+        factory: r.get("factory")?,
+        target: serde_json::from_str::<Target>(&target).map_err(|e| conv_err(e.to_string()))?,
+        prompt: r.get("prompt")?,
+        state: state.parse().map_err(conv_err)?,
+        created_at: parse_ts(Some(r.get("created_at")?))?.unwrap(),
+        finished_at: parse_ts(r.get("finished_at")?)?,
+        runs: vec![],
+    })
+}
+
+impl SqliteStore {
+    fn runs_of(conn: &Connection, task: TaskId) -> rusqlite::Result<Vec<RunView>> {
+        let mut stmt =
+            conn.prepare_cached("SELECT * FROM runs WHERE task = ?1 ORDER BY parent IS NOT NULL, created_at, id")?;
+        let rows = stmt.query_map([task.to_string()], run_from_row)?;
+        rows.collect()
+    }
+}
+
+impl Store for SqliteStore {
+    fn put_factory(&self, factory: &FactoryView) -> anyhow::Result<()> {
+        self.conn.lock().unwrap().execute(
+            "INSERT INTO factories (name, path, view) VALUES (?1, ?2, ?3)
+             ON CONFLICT (name) DO UPDATE SET path = excluded.path, view = excluded.view",
+            params![factory.name, factory.path, serde_json::to_string(factory)?],
+        )?;
+        Ok(())
+    }
+
+    fn factories(&self) -> anyhow::Result<Vec<FactoryView>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT view FROM factories ORDER BY name")?;
+        let views = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .map(|v| Ok(serde_json::from_str(&v?)?))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        Ok(views)
+    }
+
+    fn put_task(&self, t: &TaskView) -> anyhow::Result<()> {
+        self.conn.lock().unwrap().execute(
+            "INSERT INTO tasks (id, hex, factory, target, prompt, state, created_at, finished_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT (id) DO UPDATE SET state = excluded.state, finished_at = excluded.finished_at",
+            params![
+                t.id.to_string(),
+                t.id.0.simple().to_string(),
+                t.factory,
+                serde_json::to_string(&t.target)?,
+                t.prompt,
+                t.state.as_str(),
+                ts(&t.created_at),
+                t.finished_at.as_ref().map(ts),
+            ],
+        )?;
+        Ok(())
+    }
+
+    fn put_run(&self, r: &RunView) -> anyhow::Result<()> {
+        self.conn.lock().unwrap().execute(
+            "INSERT INTO runs (id, task, parent, worker, state, reason, created_at, finished_at, result, cost_usd)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT (id) DO UPDATE SET state = excluded.state, reason = excluded.reason,
+                finished_at = excluded.finished_at, result = excluded.result, cost_usd = excluded.cost_usd",
+            params![
+                r.id.to_string(),
+                r.task.to_string(),
+                r.parent.map(|p| p.to_string()),
+                r.worker,
+                r.state.as_str(),
+                r.reason,
+                ts(&r.created_at),
+                r.finished_at.as_ref().map(ts),
+                r.result,
+                r.cost_usd,
+            ],
+        )?;
+        Ok(())
+    }
+
+    fn task(&self, id: TaskId) -> anyhow::Result<Option<TaskView>> {
+        let conn = self.conn.lock().unwrap();
+        let task = conn
+            .query_row("SELECT * FROM tasks WHERE id = ?1", [id.to_string()], task_from_row)
+            .optional()?;
+        let Some(mut task) = task else { return Ok(None) };
+        task.runs = Self::runs_of(&conn, id)?;
+        Ok(Some(task))
+    }
+
+    fn task_ids_with_prefix(&self, prefix: &str) -> anyhow::Result<Vec<TaskId>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT id FROM tasks WHERE hex LIKE ?1 || '%' LIMIT 10")?;
+        let ids = stmt
+            .query_map([prefix.to_ascii_lowercase()], |r| r.get::<_, String>(0))?
+            .map(|s| Ok(s?.parse::<TaskId>()?))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        Ok(ids)
+    }
+
+    fn tasks(&self, factory: Option<&str>, limit: usize) -> anyhow::Result<Vec<TaskView>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT * FROM tasks WHERE (?1 IS NULL OR factory = ?1) ORDER BY created_at DESC, id DESC LIMIT ?2",
+        )?;
+        let mut tasks = stmt
+            .query_map(params![factory, limit as i64], task_from_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for t in &mut tasks {
+            t.runs = Self::runs_of(&conn, t.id)?;
+        }
+        Ok(tasks)
+    }
+
+    fn append_activity(&self, a: &mut Activity) -> anyhow::Result<()> {
+        let conn = self.conn.lock().unwrap();
+        // The body is written with its sequence number, so insert first and fill it in.
+        conn.execute(
+            "INSERT INTO activity (factory, task, body) VALUES (?1, ?2, '')",
+            params![a.factory, a.task.to_string()],
+        )?;
+        a.seq = conn.last_insert_rowid() as u64;
+        conn.execute(
+            "UPDATE activity SET body = ?1 WHERE seq = ?2",
+            params![serde_json::to_string(a)?, a.seq as i64],
+        )?;
+        Ok(())
+    }
+
+    fn activity(&self, filter: &ActivityFilter, after: u64, limit: usize) -> anyhow::Result<Vec<Activity>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare_cached(
+            "SELECT body FROM activity
+             WHERE seq > ?1 AND (?2 IS NULL OR factory = ?2) AND (?3 IS NULL OR task = ?3)
+             ORDER BY seq LIMIT ?4",
+        )?;
+        let items = stmt
+            .query_map(
+                params![
+                    after as i64,
+                    filter.factory,
+                    filter.task.map(|t| t.to_string()),
+                    limit as i64
+                ],
+                |r| r.get::<_, String>(0),
+            )?
+            .map(|b| Ok(serde_json::from_str(&b?)?))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        Ok(items)
+    }
+
+    fn unfinished_runs(&self) -> anyhow::Result<Vec<RunView>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT * FROM runs WHERE state IN (?1, ?2, ?3)")?;
+        let runs = stmt
+            .query_map(
+                params![
+                    RunState::Queued.as_str(),
+                    RunState::Inprogress.as_str(),
+                    RunState::Blocked.as_str()
+                ],
+                run_from_row,
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(runs)
+    }
+
+    fn blob_dir(&self) -> PathBuf {
+        self.blobs.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ofr_types::{ACTIVITY_SCHEMA, ActivityKind};
+
+    fn task(factory: &str) -> TaskView {
+        TaskView {
+            id: TaskId::new(),
+            factory: factory.into(),
+            target: Target {
+                worker: Some("w".into()),
+                stage: None,
+            },
+            prompt: "p".into(),
+            state: RunState::Queued,
+            created_at: Timestamp::now(),
+            finished_at: None,
+            runs: vec![],
+        }
+    }
+
+    fn run(task: TaskId, parent: Option<RunId>) -> RunView {
+        RunView {
+            id: RunId::new(),
+            task,
+            parent,
+            worker: "w".into(),
+            state: RunState::Queued,
+            reason: None,
+            created_at: Timestamp::now(),
+            finished_at: None,
+            result: None,
+            cost_usd: None,
+        }
+    }
+
+    #[test]
+    fn tasks_runs_and_activity() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteStore::open(&dir.path().join("ofr.db"), &dir.path().join("blobs")).unwrap();
+        let mut t = task("f");
+        store.put_task(&t).unwrap();
+        let root = run(t.id, None);
+        store.put_run(&root).unwrap();
+        let mut child = run(t.id, Some(root.id));
+        store.put_run(&child).unwrap();
+        child.state = RunState::Succeeded;
+        child.result = Some("done".into());
+        store.put_run(&child).unwrap();
+        t.state = RunState::Inprogress;
+        store.put_task(&t).unwrap();
+
+        let got = store.task(t.id).unwrap().unwrap();
+        assert_eq!(got.state, RunState::Inprogress);
+        assert_eq!(got.runs.len(), 2);
+        assert_eq!(got.runs[0].id, root.id);
+        assert_eq!(got.runs[1].result.as_deref(), Some("done"));
+
+        let hex = t.id.0.simple().to_string();
+        assert_eq!(store.task_ids_with_prefix(&hex[..12]).unwrap(), vec![t.id]);
+        assert_eq!(store.unfinished_runs().unwrap().len(), 1);
+
+        let mut a = Activity {
+            schema: ACTIVITY_SCHEMA,
+            seq: 0,
+            time: Timestamp::now(),
+            factory: "f".into(),
+            task: t.id,
+            run: Some(root.id),
+            kind: ActivityKind::Message { text: "hi".into() },
+        };
+        store.append_activity(&mut a).unwrap();
+        store.append_activity(&mut a.clone()).unwrap();
+        assert_eq!(a.seq, 1);
+        let all = store.activity(&ActivityFilter::default(), 0, 10).unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0], a);
+        let after = store
+            .activity(
+                &ActivityFilter {
+                    factory: None,
+                    task: Some(t.id),
+                },
+                1,
+                10,
+            )
+            .unwrap();
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].seq, 2);
+        assert!(
+            store
+                .activity(
+                    &ActivityFilter {
+                        factory: Some("g".into()),
+                        task: None
+                    },
+                    0,
+                    10
+                )
+                .unwrap()
+                .is_empty()
+        );
+
+        // Reopening keeps everything and does not migrate twice.
+        drop(store);
+        let store = SqliteStore::open(&dir.path().join("ofr.db"), &dir.path().join("blobs")).unwrap();
+        assert_eq!(store.tasks(Some("f"), 10).unwrap().len(), 1);
+    }
+}

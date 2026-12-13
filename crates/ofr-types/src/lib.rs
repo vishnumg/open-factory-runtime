@@ -1,0 +1,405 @@
+//! ofr-types: the contract of ofr's `/v1` API.
+//!
+//! Like Docker's `api/types`, this crate holds only the shapes that cross the
+//! API: ids, the seven run states, task and run views, request bodies and the
+//! activity schema. It has no behaviour beyond serde, so clients such as the
+//! `ofr` CLI never link the runtime.
+
+use std::fmt;
+use std::str::FromStr;
+
+use jiff::Timestamp;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use uuid::Uuid;
+
+/// The API version this crate describes, the `/v1` in every path.
+pub const API_VERSION: &str = "v1";
+
+/// Where ofrd's control socket is when nothing else is configured:
+/// `$XDG_RUNTIME_DIR/ofr/ofrd.sock`, or `ofr-$USER/ofrd.sock` in the temp
+/// directory when there is no runtime directory. Clients and ofrd agree on it.
+pub fn default_socket_path() -> std::path::PathBuf {
+    if let Some(p) = std::env::var_os("OFR_SOCKET")
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_absolute())
+    {
+        return p;
+    }
+    match std::env::var_os("XDG_RUNTIME_DIR")
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_absolute())
+    {
+        Some(dir) => dir.join("ofr").join("ofrd.sock"),
+        None => {
+            let user = std::env::var("USER").unwrap_or_else(|_| "user".into());
+            std::env::temp_dir().join(format!("ofr-{user}")).join("ofrd.sock")
+        }
+    }
+}
+
+/// The version of the [`Activity`] schema. It changes only when an existing
+/// field changes meaning; new kinds and new optional fields keep it.
+pub const ACTIVITY_SCHEMA: u32 = 1;
+
+macro_rules! id {
+    ($(#[$m:meta])* $name:ident) => {
+        $(#[$m])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+        #[serde(transparent)]
+        pub struct $name(pub Uuid);
+
+        impl $name {
+            /// A new random id (UUIDv4), so short prefixes stay unique; order by time, not id.
+            pub fn new() -> Self {
+                Self(Uuid::new_v4())
+            }
+
+            /// The first 12 hex digits, as the CLI shows it.
+            pub fn short(&self) -> String {
+                self.0.simple().to_string()[..12].to_string()
+            }
+        }
+
+        impl Default for $name {
+            fn default() -> Self {
+                Self::new()
+            }
+        }
+
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                self.0.fmt(f)
+            }
+        }
+
+        impl FromStr for $name {
+            type Err = uuid::Error;
+            fn from_str(s: &str) -> Result<Self, Self::Err> {
+                Uuid::parse_str(s).map(Self)
+            }
+        }
+    };
+}
+
+id!(
+    /// A task: the spec's logical task tree, a root run and its child runs (§5.7).
+    TaskId
+);
+id!(
+    /// One run: one worker executing in one harness session, in its own sandbox.
+    RunId
+);
+
+/// The seven states a run can be in. A task has no state of its own: it shows
+/// its root run's state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum RunState {
+    /// Accepted, not started yet.
+    Queued,
+    /// Its sandbox is being prepared or its harness session is running.
+    Inprogress,
+    /// Paused at a gate, waiting for a person.
+    Blocked,
+    /// Finished: the harness returned a result, or the root scope reached `end`.
+    Succeeded,
+    /// Crashed or timed out after it started. `reason` says why.
+    Failed,
+    /// Could not start, for example a missing secret or a failed setup command.
+    Error,
+    /// Stopped by a person.
+    Cancelled,
+}
+
+impl RunState {
+    /// Whether the run has finished and will not change again.
+    pub fn is_final(self) -> bool {
+        matches!(self, Self::Succeeded | Self::Failed | Self::Error | Self::Cancelled)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Queued => "QUEUED",
+            Self::Inprogress => "INPROGRESS",
+            Self::Blocked => "BLOCKED",
+            Self::Succeeded => "SUCCEEDED",
+            Self::Failed => "FAILED",
+            Self::Error => "ERROR",
+            Self::Cancelled => "CANCELLED",
+        }
+    }
+}
+
+impl fmt::Display for RunState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for RunState {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Ok(match s {
+            "QUEUED" => Self::Queued,
+            "INPROGRESS" => Self::Inprogress,
+            "BLOCKED" => Self::Blocked,
+            "SUCCEEDED" => Self::Succeeded,
+            "FAILED" => Self::Failed,
+            "ERROR" => Self::Error,
+            "CANCELLED" => Self::Cancelled,
+            other => return Err(format!("unknown run state `{other}`")),
+        })
+    }
+}
+
+/// What a trigger aims at (§5.4): a worker, or a blueprint stage. With neither,
+/// the target is the foreman.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Target {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage: Option<String>,
+}
+
+impl fmt::Display for Target {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match (&self.worker, &self.stage) {
+            (_, Some(s)) => write!(f, "stage {s}"),
+            (Some(w), None) => write!(f, "worker {w}"),
+            (None, None) => f.write_str("the foreman"),
+        }
+    }
+}
+
+/// `POST /v1/factories`: add a factory from a path on the daemon's machine.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AddFactory {
+    pub path: String,
+}
+
+/// `POST /v1/factories/{f}/tasks`: a manual trigger, a target and a prompt.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubmitTask {
+    #[serde(flatten)]
+    pub target: Target,
+    pub prompt: String,
+}
+
+/// A factory hosted by ofrd.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FactoryView {
+    /// The factory's `name` from factory.yaml, its id in the API.
+    pub name: String,
+    /// The factory root on the daemon's machine.
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub workers: Vec<String>,
+    pub foreman: String,
+    pub has_blueprint: bool,
+    pub added_at: Timestamp,
+}
+
+/// A task: its root run and every child run.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskView {
+    pub id: TaskId,
+    pub factory: String,
+    pub target: Target,
+    pub prompt: String,
+    /// The root run's state.
+    pub state: RunState,
+    pub created_at: Timestamp,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<Timestamp>,
+    /// The root run first, then child runs in the order they started.
+    pub runs: Vec<RunView>,
+}
+
+/// One run.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunView {
+    pub id: RunId,
+    pub task: TaskId,
+    /// The run that started this one; absent for the root run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<RunId>,
+    pub worker: String,
+    pub state: RunState,
+    /// Why the run FAILED, hit an ERROR or was CANCELLED.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub created_at: Timestamp,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<Timestamp>,
+    /// The harness's final answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_usd: Option<f64>,
+}
+
+/// One item of the activity stream. The same shape is stored, streamed over
+/// `GET /v1/activity` and printed by `ofr --json`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Activity {
+    /// [`ACTIVITY_SCHEMA`].
+    pub schema: u32,
+    /// Increases by one for every item ofrd records; resume a stream from it.
+    pub seq: u64,
+    pub time: Timestamp,
+    pub factory: String,
+    pub task: TaskId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<RunId>,
+    #[serde(flatten)]
+    pub kind: ActivityKind,
+}
+
+/// What happened.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ActivityKind {
+    /// A trigger started a task.
+    TaskSubmitted { target: Target, prompt: String },
+    /// A run moved to a new state.
+    RunState {
+        worker: String,
+        state: RunState,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent: Option<RunId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    /// The run's sandbox exists, before setup commands run.
+    SandboxReady { runner: String, image: String },
+    /// One of the runner's `setupCommands` finished.
+    SetupCommand {
+        command: String,
+        exit_code: i64,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        output: String,
+    },
+    /// Something a person should know that changes nothing about the run's state.
+    Notice { message: String },
+    /// The harness session started.
+    HarnessStarted {
+        harness: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session: Option<String>,
+    },
+    /// Text the agent wrote.
+    Message { text: String },
+    /// The agent called a tool.
+    ToolCall { id: String, name: String, input: Value },
+    /// A tool returned.
+    ToolResult {
+        id: String,
+        output: String,
+        #[serde(default)]
+        is_error: bool,
+    },
+    /// The harness session finished a turn with this result.
+    Result {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+        is_error: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cost_usd: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        input_tokens: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output_tokens: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turns: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration_ms: Option<u64>,
+    },
+}
+
+/// `GET /v1/version`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VersionView {
+    /// ofrd's version.
+    pub version: String,
+    pub api: String,
+    /// The Open Factory Spec version ofrd reads.
+    pub spec_version: String,
+}
+
+/// The body of every error response.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ErrorBody {
+    pub error: String,
+    /// Spec diagnostics, one per line, when a factory is refused.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub diagnostics: Vec<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn activity_is_flat_with_a_kind_tag() {
+        let a = Activity {
+            schema: ACTIVITY_SCHEMA,
+            seq: 7,
+            time: "2026-12-13T10:00:00Z".parse().unwrap(),
+            factory: "f".into(),
+            task: TaskId(Uuid::nil()),
+            run: None,
+            kind: ActivityKind::RunState {
+                worker: "implement".into(),
+                state: RunState::Inprogress,
+                parent: None,
+                reason: None,
+            },
+        };
+        let v = serde_json::to_value(&a).unwrap();
+        assert_eq!(
+            v,
+            json!({"schema": 1, "seq": 7, "time": "2026-12-13T10:00:00Z", "factory": "f",
+                   "task": "00000000-0000-0000-0000-000000000000",
+                   "kind": "run_state", "worker": "implement", "state": "INPROGRESS"})
+        );
+        assert_eq!(serde_json::from_value::<Activity>(v).unwrap(), a);
+    }
+
+    #[test]
+    fn submit_flattens_the_target() {
+        let s: SubmitTask = serde_json::from_value(json!({"worker": "w", "prompt": "p"})).unwrap();
+        assert_eq!(s.target.worker.as_deref(), Some("w"));
+        let s: SubmitTask = serde_json::from_value(json!({"prompt": "p"})).unwrap();
+        assert_eq!(s.target, Target::default());
+    }
+
+    #[test]
+    fn states_round_trip() {
+        for s in [
+            "QUEUED",
+            "INPROGRESS",
+            "BLOCKED",
+            "SUCCEEDED",
+            "FAILED",
+            "ERROR",
+            "CANCELLED",
+        ] {
+            assert_eq!(s.parse::<RunState>().unwrap().as_str(), s);
+        }
+    }
+}

@@ -1,0 +1,19 @@
+[package]
+name = "ofr-harness-claude-cli"
+description = "ofr's claude-code harness: runs claude -p in a run's sandbox, in streaming JSON mode"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+futures.workspace = true
+ofr-core.workspace = true
+ofr-ofs.workspace = true
+ofr-types.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true

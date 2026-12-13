@@ -1,0 +1,154 @@
+//! ofrd: the daemon that owns the ofr runtime.
+//!
+//! It is the only process that runs factories and the only writer to the
+//! store. It serves the `/v1` API on an owner-only Unix socket, like Docker's;
+//! the `ofr` CLI and any other tool are its clients.
+
+pub mod api;
+pub mod config;
+
+use std::collections::HashMap;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::sync::Arc;
+
+use anyhow::{Context, anyhow};
+use ofr_core::{Adapters, Harness, Runtime, RuntimeConfig};
+use ofr_ofs::model::InstanceShape;
+
+pub use config::Config;
+
+/// Build the runtime from a config: SQLite store, env secrets, Docker runner
+/// and the claude-code harness.
+pub async fn runtime(config: &Config) -> anyhow::Result<Runtime> {
+    let data = config.data_dir();
+    let store = ofr_store_sqlite::SqliteStore::open(&data.join("ofr.db"), &data.join("blobs"))?;
+    let daemon_id = data.to_string_lossy().into_owned();
+    let runner = ofr_runner_docker::DockerRunner::connect(&daemon_id)?;
+    let claude = ofr_harness_claude_cli::ClaudeCli::find(config.claude_path.as_deref())?;
+    tracing::info!(claude = %claude.binary().display(), "claude-code harness ready");
+    let harnesses: HashMap<String, Arc<dyn Harness>> = HashMap::from([(
+        ofr_harness_claude_cli::HARNESS_TYPE.to_string(),
+        Arc::new(claude) as Arc<dyn Harness>,
+    )]);
+    let defaults = RuntimeConfig::default();
+    let rc = RuntimeConfig {
+        default_shape: config
+            .default_shape
+            .as_ref()
+            .map(|s| InstanceShape {
+                vcpus: s.vcpus,
+                memory_gb: s.memory_gb,
+            })
+            .unwrap_or(defaults.default_shape),
+        default_image: config.default_image.clone().unwrap_or(defaults.default_image),
+        control_listen: config.control_listen,
+        control_host: config.control_host.clone(),
+    };
+    Runtime::start(
+        Adapters {
+            store: Arc::new(store),
+            secrets: Arc::new(ofr_secrets_env::EnvSecrets::new()),
+            runner: Arc::new(runner),
+            harnesses,
+        },
+        rc,
+    )
+    .await
+}
+
+/// Bind the control socket: owner-only, in an owner-only directory. Refuses
+/// when another ofrd answers on it.
+pub async fn bind_socket(path: &Path) -> anyhow::Result<tokio::net::UnixListener> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("restricting {}", dir.display()))?;
+    }
+    if path.exists() {
+        if tokio::net::UnixStream::connect(path).await.is_ok() {
+            return Err(anyhow!("ofrd is already running on {}", path.display()));
+        }
+        std::fs::remove_file(path).with_context(|| format!("removing the stale socket {}", path.display()))?;
+    }
+    let listener = tokio::net::UnixListener::bind(path).with_context(|| format!("listening on {}", path.display()))?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    Ok(listener)
+}
+
+/// Take the data directory for this process, like dockerd's pid file: a second
+/// ofrd on the same data would share its store and remove its sandboxes. The
+/// lock lasts as long as the returned file is open, so a killed ofrd frees it.
+pub fn lock_data_dir(data: &Path) -> anyhow::Result<std::fs::File> {
+    use std::io::{Read, Seek, Write};
+    std::fs::create_dir_all(data).with_context(|| format!("creating {}", data.display()))?;
+    let path = data.join("ofrd.pid");
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .with_context(|| format!("opening {}", path.display()))?;
+    match file.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => {
+            let mut pid = String::new();
+            let _ = file.read_to_string(&mut pid);
+            let pid = pid.trim();
+            let who = if pid.is_empty() {
+                String::new()
+            } else {
+                format!(" (pid {pid})")
+            };
+            return Err(anyhow!(
+                "ofrd is already running on {}{who}; stop it first",
+                data.display()
+            ));
+        }
+        Err(std::fs::TryLockError::Error(e)) => {
+            return Err(e).with_context(|| format!("locking {}", path.display()));
+        }
+    }
+    file.set_len(0)?;
+    file.rewind()?;
+    writeln!(file, "{}", std::process::id())?;
+    Ok(file)
+}
+
+/// How long ofrd waits for the runtime, then for open connections, once told to stop.
+const STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Serve the API on `listener` until `shutdown` resolves, then stop the runtime.
+pub async fn serve(
+    rt: Runtime,
+    listener: tokio::net::UnixListener,
+    shutdown: impl std::future::Future<Output = ()> + Send + 'static,
+) -> anyhow::Result<()> {
+    let app = api::router(rt.clone());
+    // Stopping the runtime first cancels its tasks and ends every activity
+    // stream, so open `ofr attach` connections do not hold shutdown up.
+    let stopping = rt.clone();
+    let (stopped_tx, stopped_rx) = tokio::sync::oneshot::channel::<()>();
+    let signal = async move {
+        shutdown.await;
+        if tokio::time::timeout(STOP_GRACE, stopping.shutdown()).await.is_err() {
+            tracing::warn!("the runtime did not stop within {}s", STOP_GRACE.as_secs());
+        }
+        let _ = stopped_tx.send(());
+    };
+    let server = axum::serve(listener, app).with_graceful_shutdown(signal);
+    // A client that keeps its connection open must not keep ofrd running.
+    let deadline = async {
+        if stopped_rx.await.is_ok() {
+            tokio::time::sleep(STOP_GRACE).await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+    tokio::select! {
+        r = server => r?,
+        _ = deadline => tracing::warn!("connections still open after {}s; stopping anyway", STOP_GRACE.as_secs()),
+    }
+    Ok(())
+}

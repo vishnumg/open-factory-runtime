@@ -1,10 +1,15 @@
 //! `ofr`: the command line for Open Factory Spec factories.
 //!
-//! Phase 1 commands work offline on a factory tree: `init`, `validate` and
-//! `config`. Exit codes: 0 valid, 1 the factory has errors, 2 ofr could not
-//! validate it (no such directory, no factory.yaml, an unsupported
-//! schemaVersion, an unreadable file, or bad usage).
+//! `init`, `validate` and `config` work offline on a factory tree. Exit codes:
+//! 0 valid, 1 the factory has errors, 2 ofr could not validate it (no such
+//! directory, no factory.yaml, an unsupported schemaVersion, an unreadable
+//! file, or bad usage).
+//!
+//! `run`, `attach`, `cancel` and `factory` are clients of ofrd. `run` and
+//! `attach` exit 0 when the task succeeds, 1 when it does not, 2 when ofr could
+//! not ask ofrd.
 
+mod daemon;
 mod yaml_out;
 
 use std::fs;
@@ -20,13 +25,17 @@ use serde_json::{Value, json};
 #[command(
     name = "ofr",
     version,
-    about = "Open Factory Runtime: work with Open Factory Spec factories",
-    after_help = "Exit codes: 0 valid, 1 the factory has errors, 2 could not validate."
+    about = "Open Factory Runtime: write, check and run Open Factory Spec factories",
+    after_help = "Exit codes: 0 valid or succeeded, 1 the factory has errors or the task did not succeed, \
+                  2 could not validate or could not reach ofrd."
 )]
 struct Cli {
     /// Print machine-readable JSON instead of text.
     #[arg(long, global = true)]
     json: bool,
+    /// ofrd's control socket. Default: $OFR_SOCKET, else $XDG_RUNTIME_DIR/ofr/ofrd.sock.
+    #[arg(long, global = true)]
+    socket: Option<PathBuf>,
     #[command(subcommand)]
     command: Command,
 }
@@ -58,6 +67,51 @@ enum Command {
         /// Only these workers or stages.
         names: Vec<String>,
     },
+    /// Start a task: a manual trigger with a target and a prompt. Streams the
+    /// task's activity until it ends; Ctrl-C detaches and ofrd keeps going.
+    Run {
+        /// What to do.
+        prompt: String,
+        /// The worker to run. Default: the foreman.
+        #[arg(long, conflicts_with = "stage")]
+        worker: Option<String>,
+        /// The blueprint stage to start at.
+        #[arg(long)]
+        stage: Option<String>,
+        /// The factory directory. Default: the current directory.
+        #[arg(short = 'f', long = "file", value_name = "DIR", conflicts_with = "factory")]
+        dir: Option<PathBuf>,
+        /// A factory ofrd already hosts, by name.
+        #[arg(long)]
+        factory: Option<String>,
+        /// Print the task id and return at once.
+        #[arg(short, long)]
+        detach: bool,
+    },
+    /// Follow a task's activity, from the start, until it ends.
+    Attach {
+        /// The task id, or a unique prefix of it.
+        task: String,
+    },
+    /// Stop a task and every run in it.
+    Cancel {
+        /// The task id, or a unique prefix of it.
+        task: String,
+    },
+    /// Manage the factories ofrd hosts.
+    #[command(subcommand)]
+    Factory(FactoryCommand),
+}
+
+#[derive(Subcommand)]
+enum FactoryCommand {
+    /// Add a factory from a directory, or reload it if it is already added.
+    Add {
+        #[arg(default_value = ".")]
+        dir: PathBuf,
+    },
+    /// List the factories ofrd hosts.
+    Ls,
 }
 
 fn main() -> ExitCode {
@@ -66,6 +120,43 @@ fn main() -> ExitCode {
         Command::Init { dir, name } => init(dir, name.as_deref(), cli.json),
         Command::Validate { dir } => validate(dir, cli.json),
         Command::Config { dir, names } => config(dir, names, cli.json),
+        other => {
+            let ctx = daemon::Ctx {
+                socket: cli.socket.clone().unwrap_or_else(ofr_types::default_socket_path),
+                json: cli.json,
+            };
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("tokio runtime");
+            rt.block_on(async {
+                match other {
+                    Command::Run {
+                        prompt,
+                        worker,
+                        stage,
+                        dir,
+                        factory,
+                        detach,
+                    } => {
+                        let args = daemon::RunArgs {
+                            prompt: prompt.clone(),
+                            worker: worker.clone(),
+                            stage: stage.clone(),
+                            dir: dir.clone(),
+                            factory: factory.clone(),
+                            detach: *detach,
+                        };
+                        daemon::run(&ctx, args).await
+                    }
+                    Command::Attach { task } => daemon::attach(&ctx, task).await,
+                    Command::Cancel { task } => daemon::cancel(&ctx, task).await,
+                    Command::Factory(FactoryCommand::Add { dir }) => daemon::factory_add(&ctx, dir).await,
+                    Command::Factory(FactoryCommand::Ls) => daemon::factory_ls(&ctx).await,
+                    _ => unreachable!(),
+                }
+            })
+        }
     };
     ExitCode::from(code)
 }
@@ -111,10 +202,10 @@ fn init(dir: &Path, name: Option<&str>, json: bool) -> u8 {
     }
     for (path, text) in &files {
         let target = dir.join(path);
-        if let Some(parent) = target.parent() {
-            if let Err(e) = fs::create_dir_all(parent) {
-                return fail(json, &format!("could not create {}: {e}", parent.display()));
-            }
+        if let Some(parent) = target.parent()
+            && let Err(e) = fs::create_dir_all(parent)
+        {
+            return fail(json, &format!("could not create {}: {e}", parent.display()));
         }
         if let Err(e) = fs::write(&target, text) {
             return fail(json, &format!("could not write {}: {e}", target.display()));

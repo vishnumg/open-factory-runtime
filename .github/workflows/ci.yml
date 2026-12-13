@@ -19,9 +19,12 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all --check
       - run: cargo clippy --all-targets --locked -- -D warnings
-      # Includes the spec conformance corpus (crates/ofr-ofs/tests/corpus).
+      # The spec conformance corpus (crates/ofr-ofs/tests/corpus) and the
+      # execution cases (crates/ofr-conformance), which run in Docker.
       - run: cargo test --all-targets --locked
+        env:
+          OFR_REQUIRE_DOCKER: "1"
       - name: The starter factory validates
         run: |
-          cargo run --quiet --locked -- init "$RUNNER_TEMP/starter"
-          cargo run --quiet --locked -- validate "$RUNNER_TEMP/starter"
+          cargo run --quiet --locked --bin ofr -- init "$RUNNER_TEMP/starter"
+          cargo run --quiet --locked --bin ofr -- validate "$RUNNER_TEMP/starter"

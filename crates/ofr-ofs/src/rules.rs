@@ -260,20 +260,19 @@ impl Checker<'_> {
         let m = self.f.manifest.clone()?;
         let bp = m.blueprint?;
         let mut names = HashMap::<String, String>::new();
-        if self.worker_exists(MANIFEST, "/blueprint/worker", "§5.3", &bp.worker) {
-            if let Some(w) = self.f.workers.get(&bp.worker) {
-                if w.role() != WorkerRole::Foreman {
-                    self.error(
-                        MANIFEST,
-                        "/blueprint/worker",
-                        "§5.3",
-                        format!(
-                            "`blueprint.worker` must name the foreman worker, but `{}` is not the foreman",
-                            bp.worker
-                        ),
-                    );
-                }
-            }
+        if self.worker_exists(MANIFEST, "/blueprint/worker", "§5.3", &bp.worker)
+            && let Some(w) = self.f.workers.get(&bp.worker)
+            && w.role() != WorkerRole::Foreman
+        {
+            self.error(
+                MANIFEST,
+                "/blueprint/worker",
+                "§5.3",
+                format!(
+                    "`blueprint.worker` must name the foreman worker, but `{}` is not the foreman",
+                    bp.worker
+                ),
+            );
         }
         self.scope(
             "/blueprint",

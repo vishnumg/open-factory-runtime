@@ -1,0 +1,6 @@
+schemaVersion: "0.1"
+name: base
+repositories: []
+workerDefaults:
+  model: claude-sonnet-5-5
+name: again

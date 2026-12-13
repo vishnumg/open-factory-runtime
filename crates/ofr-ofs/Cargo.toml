@@ -1,0 +1,15 @@
+[package]
+name = "ofr-ofs"
+description = "Load, validate and resolve Open Factory Spec 0.1 factories into run specs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+indexmap = { version = "2.15.0", features = ["serde"] }
+jsonschema = { version = "0.66.0", default-features = false }
+saphyr-parser = "0.4.1"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = { version = "1.0.157", features = ["preserve_order"] }

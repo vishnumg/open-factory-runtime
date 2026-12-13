@@ -1,0 +1,1 @@
+could not validate: no factory.yaml in <case>; a factory tree is rooted at the directory containing factory.yaml

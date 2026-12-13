@@ -1,0 +1,7 @@
+description: A Linux sandbox with git, for building and testing code.
+platform:
+  os: linux
+  linux:
+    dockerImage: ubuntu:24.04
+setupCommands:
+  - apt-get update && apt-get install -y --no-install-recommends git ca-certificates

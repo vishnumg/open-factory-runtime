@@ -1,0 +1,8 @@
+title: Fix duplicate charge on retried payment webhook
+prompt: >-
+  Retried `payment_intent.succeeded` deliveries in `payments-api` can record duplicate
+  ledger entries when two workers process the same event concurrently.
+successCriteria: >-
+  Deduplicates concurrent webhook deliveries by event ID at the database boundary.
+startingRepoRefs:
+  - github.com:acme-eng/payments-api@4b825dc642cb6eb9a060e54bf8d69288fbee4904

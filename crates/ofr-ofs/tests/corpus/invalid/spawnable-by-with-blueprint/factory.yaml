@@ -1,0 +1,10 @@
+schemaVersion: "0.1"
+name: base
+repositories: []
+workerDefaults:
+  model: claude-sonnet-5-5
+blueprint:
+  worker: foreman
+  start: {to: s}
+  stages:
+    s: {worker: foreman, prompt: Do it., to: end}

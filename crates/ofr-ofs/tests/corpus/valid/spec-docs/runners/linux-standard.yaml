@@ -1,0 +1,12 @@
+description: Standard Linux x86_64 build and test sandbox.
+instanceShape:
+  vcpus: 4
+  memoryGb: 8
+platform:
+  os: linux
+  arch: x86_64
+  linux:
+    dockerImage: node:22-bookworm
+setupCommands:
+  - export PAGER=cat
+  - corepack enable

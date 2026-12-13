@@ -1,0 +1,566 @@
+{
+  "name": "acme-engineering",
+  "schemaVersion": "0.1",
+  "workers": {
+    "foreman": {
+      "worker": "foreman",
+      "workerRole": "foreman",
+      "harness": {
+        "type": "claude-code",
+        "model": "claude-sonnet-4-6"
+      },
+      "runner": {
+        "name": "linux-standard",
+        "description": "Standard Linux x86_64 build and test sandbox.",
+        "setupCommands": [
+          "export PAGER=cat",
+          "corepack enable"
+        ],
+        "instanceShape": {
+          "vcpus": 4,
+          "memoryGb": 8
+        },
+        "platform": {
+          "os": "linux",
+          "arch": "x86_64",
+          "linux": {
+            "dockerImage": "node:22-bookworm"
+          }
+        }
+      },
+      "secrets": [
+        "NPM_READ_TOKEN"
+      ],
+      "mcpServers": {
+        "linear": {
+          "url": "https://mcp.linear.app/sse"
+        }
+      },
+      "repositories": [
+        {
+          "owner": "acme-eng",
+          "name": "storefront",
+          "codeForge": "github"
+        },
+        {
+          "owner": "acme-eng",
+          "name": "payments-api",
+          "codeForge": "github"
+        }
+      ],
+      "skills": [
+        {
+          "name": "crash-investigation",
+          "path": "skills/crash-investigation"
+        },
+        {
+          "name": "release-notes",
+          "path": "skills/release-notes"
+        }
+      ],
+      "prompt": "You are the foreman for `acme-engineering`.\n",
+      "origins": {
+        "harness.model": "factory.yaml:29",
+        "harness.type": "factory.yaml:29 (bare model: runs on the default harness)",
+        "mcpServers.linear": "factory.yaml:21",
+        "prompt": "workers/foreman/worker.md",
+        "repositories.0": "factory.yaml:10",
+        "repositories.1": "factory.yaml:12",
+        "runner": "factory.yaml:30",
+        "secrets": "factory.yaml:31",
+        "worker": "workers/foreman/worker.md"
+      }
+    },
+    "implementer": {
+      "worker": "implementer",
+      "workerRole": "implement",
+      "harness": {
+        "type": "claude-code",
+        "model": "claude-opus-4-6",
+        "reasoningLevel": "high",
+        "auth": {
+          "source": "environment"
+        }
+      },
+      "runner": {
+        "name": "linux-standard",
+        "description": "Standard Linux x86_64 build and test sandbox.",
+        "setupCommands": [
+          "export PAGER=cat",
+          "corepack enable"
+        ],
+        "instanceShape": {
+          "vcpus": 4,
+          "memoryGb": 8
+        },
+        "platform": {
+          "os": "linux",
+          "arch": "x86_64",
+          "linux": {
+            "dockerImage": "node:22-bookworm"
+          }
+        }
+      },
+      "secrets": [
+        "NPM_READ_TOKEN"
+      ],
+      "mcpServers": {
+        "linear": {
+          "url": "https://mcp.linear.app/sse"
+        }
+      },
+      "repositories": [
+        {
+          "owner": "acme-eng",
+          "name": "storefront",
+          "codeForge": "github"
+        },
+        {
+          "owner": "acme-eng",
+          "name": "payments-api",
+          "codeForge": "github"
+        }
+      ],
+      "skills": [
+        {
+          "name": "crash-investigation",
+          "path": "workers/implementer/skills/crash-investigation"
+        },
+        {
+          "name": "release-notes",
+          "path": "skills/release-notes"
+        }
+      ],
+      "prompt": "You are the Implementation worker for `acme-engineering`.\n\nWrite minimal, well-tested diffs that follow repository conventions. Run tests,\ntypechecks, and linters locally and include verification output in the PR body.\n",
+      "origins": {
+        "harness.auth": "workers/implementer/worker.md:8",
+        "harness.model": "workers/implementer/worker.md:6",
+        "harness.reasoningLevel": "workers/implementer/worker.md:7",
+        "harness.type": "workers/implementer/worker.md:5",
+        "mcpServers.linear": "factory.yaml:21",
+        "prompt": "workers/implementer/worker.md",
+        "repositories.0": "factory.yaml:10",
+        "repositories.1": "factory.yaml:12",
+        "runner": "workers/implementer/worker.md:10",
+        "secrets": "factory.yaml:31",
+        "worker": "workers/implementer/worker.md"
+      }
+    },
+    "task-worker": {
+      "worker": "task-worker",
+      "workerRole": "implement",
+      "harness": {
+        "type": "claude-code",
+        "model": "claude-sonnet-4-6"
+      },
+      "runner": {
+        "name": "linux-standard",
+        "description": "Standard Linux x86_64 build and test sandbox.",
+        "setupCommands": [
+          "export PAGER=cat",
+          "corepack enable"
+        ],
+        "instanceShape": {
+          "vcpus": 4,
+          "memoryGb": 8
+        },
+        "platform": {
+          "os": "linux",
+          "arch": "x86_64",
+          "linux": {
+            "dockerImage": "node:22-bookworm"
+          }
+        }
+      },
+      "secrets": [
+        "NPM_READ_TOKEN"
+      ],
+      "mcpServers": {
+        "linear": {
+          "url": "https://mcp.linear.app/sse"
+        }
+      },
+      "repositories": [
+        {
+          "owner": "acme-eng",
+          "name": "storefront",
+          "codeForge": "github"
+        },
+        {
+          "owner": "acme-eng",
+          "name": "payments-api",
+          "codeForge": "github"
+        }
+      ],
+      "skills": [
+        {
+          "name": "crash-investigation",
+          "path": "skills/crash-investigation"
+        },
+        {
+          "name": "release-notes",
+          "path": "skills/release-notes"
+        }
+      ],
+      "prompt": "You are the task worker for `acme-engineering`.\n",
+      "origins": {
+        "harness.model": "factory.yaml:29",
+        "harness.type": "factory.yaml:29 (bare model: runs on the default harness)",
+        "mcpServers.linear": "factory.yaml:21",
+        "prompt": "workers/task-worker/worker.md",
+        "repositories.0": "factory.yaml:10",
+        "repositories.1": "factory.yaml:12",
+        "runner": "factory.yaml:30",
+        "secrets": "factory.yaml:31",
+        "worker": "workers/task-worker/worker.md"
+      }
+    }
+  },
+  "stages": {
+    "triage": {
+      "worker": "task-worker",
+      "workerRole": "implement",
+      "stage": {
+        "name": "triage",
+        "scopeWorker": "foreman",
+        "execution": "child-run",
+        "outputs": "Scope classification and affected repositories.",
+        "prompt": "Research and assess the scope of the incoming request.",
+        "to": [
+          {
+            "stage": "spec",
+            "when": "A spec is needed, or the change spans multiple services or schemas."
+          },
+          {
+            "stage": "implement",
+            "when": "Well-defined change in a single service, no spec needed."
+          },
+          {
+            "stage": "handoff",
+            "when": "Simple question or unclear ask that can be answered directly."
+          }
+        ]
+      },
+      "harness": {
+        "type": "claude-code",
+        "model": "claude-sonnet-4-6"
+      },
+      "runner": {
+        "name": "linux-standard",
+        "description": "Standard Linux x86_64 build and test sandbox.",
+        "setupCommands": [
+          "export PAGER=cat",
+          "corepack enable"
+        ],
+        "instanceShape": {
+          "vcpus": 4,
+          "memoryGb": 8
+        },
+        "platform": {
+          "os": "linux",
+          "arch": "x86_64",
+          "linux": {
+            "dockerImage": "node:22-bookworm"
+          }
+        }
+      },
+      "secrets": [
+        "NPM_READ_TOKEN"
+      ],
+      "mcpServers": {
+        "linear": {
+          "url": "https://mcp.linear.app/sse"
+        }
+      },
+      "repositories": [
+        {
+          "owner": "acme-eng",
+          "name": "storefront",
+          "codeForge": "github"
+        },
+        {
+          "owner": "acme-eng",
+          "name": "payments-api",
+          "codeForge": "github"
+        }
+      ],
+      "skills": [
+        {
+          "name": "crash-investigation",
+          "path": "skills/crash-investigation"
+        },
+        {
+          "name": "release-notes",
+          "path": "skills/release-notes"
+        }
+      ],
+      "prompt": "You are the task worker for `acme-engineering`.\n",
+      "origins": {
+        "harness.model": "factory.yaml:29",
+        "harness.type": "factory.yaml:29 (bare model: runs on the default harness)",
+        "mcpServers.linear": "factory.yaml:21",
+        "prompt": "workers/task-worker/worker.md",
+        "repositories.0": "factory.yaml:10",
+        "repositories.1": "factory.yaml:12",
+        "runner": "factory.yaml:30",
+        "secrets": "factory.yaml:31",
+        "stage": "factory.yaml:43",
+        "stage.prompt": "factory.yaml:46",
+        "worker": "workers/task-worker/worker.md"
+      }
+    },
+    "spec": {
+      "worker": "task-worker",
+      "workerRole": "implement",
+      "stage": {
+        "name": "spec",
+        "scopeWorker": "foreman",
+        "execution": "child-run",
+        "outputs": "Technical spec path and rollout plan.",
+        "prompt": "Draft a technical specification with the requester.\n",
+        "gates": {
+          "infra_signoff": {
+            "when": "The spec modifies a database schema or public API contract.",
+            "prompt": "Review the proposed spec and confirm whether it is safe to build.",
+            "outputs": "'approved' to proceed, or 'revise' with requested changes."
+          }
+        },
+        "to": [
+          {
+            "stage": "spec",
+            "when": "The gate or requester returned 'revise' with feedback."
+          },
+          {
+            "stage": "implement",
+            "when": "The spec is approved and ready to build."
+          }
+        ]
+      },
+      "harness": {
+        "type": "claude-code",
+        "model": "claude-sonnet-4-6"
+      },
+      "runner": {
+        "name": "linux-standard",
+        "description": "Standard Linux x86_64 build and test sandbox.",
+        "setupCommands": [
+          "export PAGER=cat",
+          "corepack enable"
+        ],
+        "instanceShape": {
+          "vcpus": 4,
+          "memoryGb": 8
+        },
+        "platform": {
+          "os": "linux",
+          "arch": "x86_64",
+          "linux": {
+            "dockerImage": "node:22-bookworm"
+          }
+        }
+      },
+      "secrets": [
+        "NPM_READ_TOKEN"
+      ],
+      "mcpServers": {
+        "linear": {
+          "url": "https://mcp.linear.app/sse"
+        }
+      },
+      "repositories": [
+        {
+          "owner": "acme-eng",
+          "name": "storefront",
+          "codeForge": "github"
+        },
+        {
+          "owner": "acme-eng",
+          "name": "payments-api",
+          "codeForge": "github"
+        }
+      ],
+      "skills": [
+        {
+          "name": "crash-investigation",
+          "path": "skills/crash-investigation"
+        },
+        {
+          "name": "release-notes",
+          "path": "skills/release-notes"
+        }
+      ],
+      "prompt": "You are the task worker for `acme-engineering`.\n",
+      "origins": {
+        "harness.model": "factory.yaml:29",
+        "harness.type": "factory.yaml:29 (bare model: runs on the default harness)",
+        "mcpServers.linear": "factory.yaml:21",
+        "prompt": "workers/task-worker/worker.md",
+        "repositories.0": "factory.yaml:10",
+        "repositories.1": "factory.yaml:12",
+        "runner": "factory.yaml:30",
+        "secrets": "factory.yaml:31",
+        "stage": "factory.yaml:55",
+        "stage.prompt": "stages/spec.md",
+        "worker": "workers/task-worker/worker.md"
+      }
+    },
+    "implement": {
+      "worker": "task-worker",
+      "workerRole": "implement",
+      "stage": {
+        "name": "implement",
+        "scopeWorker": "foreman",
+        "execution": "child-run",
+        "inputs": "Triage findings and approved spec (if any).",
+        "outputs": "Pull request URL and test verification output.",
+        "prompt": "Implement the change, run tests and linters, and open a pull request.",
+        "to": "handoff"
+      },
+      "harness": {
+        "type": "claude-code",
+        "model": "claude-sonnet-4-6"
+      },
+      "runner": {
+        "name": "linux-standard",
+        "description": "Standard Linux x86_64 build and test sandbox.",
+        "setupCommands": [
+          "export PAGER=cat",
+          "corepack enable"
+        ],
+        "instanceShape": {
+          "vcpus": 4,
+          "memoryGb": 8
+        },
+        "platform": {
+          "os": "linux",
+          "arch": "x86_64",
+          "linux": {
+            "dockerImage": "node:22-bookworm"
+          }
+        }
+      },
+      "secrets": [
+        "NPM_READ_TOKEN"
+      ],
+      "mcpServers": {
+        "linear": {
+          "url": "https://mcp.linear.app/sse"
+        }
+      },
+      "repositories": [
+        {
+          "owner": "acme-eng",
+          "name": "storefront",
+          "codeForge": "github"
+        },
+        {
+          "owner": "acme-eng",
+          "name": "payments-api",
+          "codeForge": "github"
+        }
+      ],
+      "skills": [
+        {
+          "name": "crash-investigation",
+          "path": "skills/crash-investigation"
+        },
+        {
+          "name": "release-notes",
+          "path": "skills/release-notes"
+        }
+      ],
+      "prompt": "You are the task worker for `acme-engineering`.\n",
+      "origins": {
+        "harness.model": "factory.yaml:29",
+        "harness.type": "factory.yaml:29 (bare model: runs on the default harness)",
+        "mcpServers.linear": "factory.yaml:21",
+        "prompt": "workers/task-worker/worker.md",
+        "repositories.0": "factory.yaml:10",
+        "repositories.1": "factory.yaml:12",
+        "runner": "factory.yaml:30",
+        "secrets": "factory.yaml:31",
+        "stage": "factory.yaml:71",
+        "stage.prompt": "factory.yaml:75",
+        "worker": "workers/task-worker/worker.md"
+      }
+    },
+    "handoff": {
+      "worker": "foreman",
+      "workerRole": "foreman",
+      "stage": {
+        "name": "handoff",
+        "scopeWorker": "foreman",
+        "execution": "inline",
+        "prompt": "Respond with the result and link any pull requests or artifacts.",
+        "to": "end"
+      },
+      "harness": {
+        "type": "claude-code",
+        "model": "claude-sonnet-4-6"
+      },
+      "runner": {
+        "name": "linux-standard",
+        "description": "Standard Linux x86_64 build and test sandbox.",
+        "setupCommands": [
+          "export PAGER=cat",
+          "corepack enable"
+        ],
+        "instanceShape": {
+          "vcpus": 4,
+          "memoryGb": 8
+        },
+        "platform": {
+          "os": "linux",
+          "arch": "x86_64",
+          "linux": {
+            "dockerImage": "node:22-bookworm"
+          }
+        }
+      },
+      "secrets": [
+        "NPM_READ_TOKEN"
+      ],
+      "mcpServers": {
+        "linear": {
+          "url": "https://mcp.linear.app/sse"
+        }
+      },
+      "repositories": [
+        {
+          "owner": "acme-eng",
+          "name": "storefront",
+          "codeForge": "github"
+        },
+        {
+          "owner": "acme-eng",
+          "name": "payments-api",
+          "codeForge": "github"
+        }
+      ],
+      "skills": [
+        {
+          "name": "crash-investigation",
+          "path": "skills/crash-investigation"
+        },
+        {
+          "name": "release-notes",
+          "path": "skills/release-notes"
+        }
+      ],
+      "prompt": "You are the foreman for `acme-engineering`.\n",
+      "origins": {
+        "harness.model": "factory.yaml:29",
+        "harness.type": "factory.yaml:29 (bare model: runs on the default harness)",
+        "mcpServers.linear": "factory.yaml:21",
+        "prompt": "workers/foreman/worker.md",
+        "repositories.0": "factory.yaml:10",
+        "repositories.1": "factory.yaml:12",
+        "runner": "factory.yaml:30",
+        "secrets": "factory.yaml:31",
+        "stage": "factory.yaml:78",
+        "stage.prompt": "factory.yaml:80",
+        "worker": "workers/foreman/worker.md"
+      }
+    }
+  }
+}

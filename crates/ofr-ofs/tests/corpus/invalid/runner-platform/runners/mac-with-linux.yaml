@@ -1,0 +1,3 @@
+platform:
+  os: macos
+  linux: {dockerImage: x}

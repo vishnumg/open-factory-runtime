@@ -1,0 +1,62 @@
+# An Open Factory Spec 0.1 factory, written by `ofr init`.
+# Spec: https://github.com/warpdotdev/open-factory-spec
+schemaVersion: "0.1"
+name: {{name}}
+description: Turns requests into reviewed pull requests.
+
+# The repositories this factory works on. Add yours, for example:
+#   - owner: your-org
+#     name: your-repo
+repositories: []
+
+# Defaults every worker inherits unless its worker.md overrides them.
+workerDefaults:
+  harness:
+    type: claude-code
+    model: claude-sonnet-5-5
+  runner: linux-standard
+
+# How work moves through the factory. The foreman drives it and hands each
+# stage to the worker named on it. Edges are chosen by their `when` conditions.
+blueprint:
+  worker: foreman
+  start:
+    to: triage
+  stages:
+    triage:
+      worker: triage
+      outputs: What is being asked, the repositories involved, and whether it is a code change.
+      prompt:
+        file: stages/triage.md
+      to:
+        - stage: implement
+          when: The request is a clear, scoped code change.
+        - stage: handoff
+          when: The request is a question, or too unclear to act on.
+    implement:
+      worker: implement
+      inputs: The triage findings, and review comments when the change comes back.
+      outputs: A pull request URL and the test results.
+      prompt:
+        file: stages/implement.md
+      to: review
+    review:
+      worker: review
+      inputs: The pull request from implement.
+      outputs: "'approve', or 'changes' with review comments."
+      prompt:
+        file: stages/review.md
+      gates:
+        approval:
+          when: The review approves the pull request.
+          prompt: Read the pull request and the review. Approve it, or ask for changes.
+          outputs: "'approved' to hand off, or 'changes' with what to change."
+      to:
+        - stage: implement
+          when: The review or the approval gate asked for changes.
+        - stage: handoff
+          when: The review and the approval gate approved the change.
+    handoff:
+      worker: foreman
+      prompt: Report the result where the request came from, with links to any pull requests.
+      to: end

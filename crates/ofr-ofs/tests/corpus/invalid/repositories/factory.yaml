@@ -1,0 +1,9 @@
+schemaVersion: "0.1"
+name: repos
+codeForges: [github, gitlab]
+repositories:
+  - {owner: acme, name: app, codeForge: github}
+  - {owner: acme, name: app, codeForge: gitlab}
+  - {owner: acme, name: lib}
+workerDefaults:
+  model: m

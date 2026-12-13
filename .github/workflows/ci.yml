@@ -1,0 +1,27 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      # Includes the spec conformance corpus (crates/ofr-ofs/tests/corpus).
+      - run: cargo test --all-targets --locked
+      - name: The starter factory validates
+        run: |
+          cargo run --quiet --locked -- init "$RUNNER_TEMP/starter"
+          cargo run --quiet --locked -- validate "$RUNNER_TEMP/starter"

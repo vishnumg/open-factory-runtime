@@ -1,0 +1,12 @@
+scorers/dup/scorer.md:3:20: error[§5.7]: no worker named `ghost`: expected workers/ghost/worker.md
+  help: workers in this factory: foreman
+scorers/dup/scorer.md:4:1: error[§5.7]: at least one label must score below passingScore (0.5)
+scorers/dup/scorer.md:6:6: error[§5.7]: label value `good` is used twice
+scorers/empty/scorer.md: error[§5.7]: the rubric (the Markdown body after the frontmatter) must not be empty
+scorers/empty/scorer.md:2:1: error[§5.7]: scorer name `Same` is already used by scorers/dup/scorer.md
+scorers/stages/scorer.md:3:10: error[§5.7]: targets stage `implement`, but factory.yaml has no blueprint
+scorers/stages/scorer.md:4:1: error[§5.7]: at least one label must score at or above passingScore (0.5)
+scorers/two-targets/scorer.md:2:1: error[schema]: a scorer must target exactly one of `workers`, `stages` or `scopeMode: task` (§5.7)
+  help: see scorer.schema.json#/oneOf
+scorers/two-targets/scorer.md:9:1: error[schema]: `samplingRate` must be at most 100
+  help: see scorer.schema.json#/properties/samplingRate/maximum

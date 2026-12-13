@@ -1,0 +1,26 @@
+{
+  "name": "base",
+  "schemaVersion": "0.1",
+  "workers": {
+    "foreman": {
+      "worker": "foreman",
+      "workerRole": "foreman",
+      "harness": {
+        "type": "claude-code",
+        "model": "claude-sonnet-5-5"
+      },
+      "secrets": [],
+      "mcpServers": {},
+      "repositories": [],
+      "skills": [],
+      "prompt": "You are the foreman.\n",
+      "origins": {
+        "harness.model": "factory.yaml:5",
+        "harness.type": "factory.yaml:5 (bare model: runs on the default harness)",
+        "prompt": "workers/foreman/worker.md",
+        "worker": "workers/foreman/worker.md"
+      }
+    }
+  },
+  "stages": {}
+}

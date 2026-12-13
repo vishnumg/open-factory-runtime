@@ -1,0 +1,2 @@
+workers/a/worker.md:2:1: error[§5.2]: `spawnableBy` must not be declared when factory.yaml defines a blueprint
+  help: the blueprint graph decides which workers run which stages

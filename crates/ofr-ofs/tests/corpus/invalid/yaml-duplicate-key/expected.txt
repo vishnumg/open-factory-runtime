@@ -1,0 +1,1 @@
+factory.yaml:6:1: error[§3]: invalid YAML: duplicate key `name` (§3: duplicate mapping keys must be rejected)

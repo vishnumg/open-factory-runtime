@@ -1,0 +1,20 @@
+schemaVersion: "0.1"
+name: inheritance
+codeForges: [github, gitlab]
+repositories:
+  - {owner: acme, name: app, codeForge: github}
+  - {owner: acme, name: app, codeForge: gitlab, deferred: true}
+  - {owner: acme, name: docs, codeForge: github, deferred: true}
+mcpServers:
+  linear: {url: https://mcp.linear.app/sse}
+networkPolicy:
+  allowedHosts: [registry.npmjs.org]
+workerDefaults:
+  harness:
+    type: claude-code
+    model: claude-sonnet-5-5
+    reasoningLevel: high
+    auth: {source: secret, secretName: ANTHROPIC_API_KEY}
+  secrets: [NPM_READ_TOKEN, GH_TOKEN]
+  mcpServers:
+    github: {command: github-mcp, args: [stdio]}

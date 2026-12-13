@@ -1,0 +1,2 @@
+factory.yaml: error[§5.2]: exactly one worker must declare `workerRole: foreman`, and none does
+  help: add `workerRole: foreman` to the worker that receives incoming work

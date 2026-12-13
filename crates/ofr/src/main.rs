@@ -1,0 +1,281 @@
+//! `ofr`: the command line for Open Factory Spec factories.
+//!
+//! Phase 1 commands work offline on a factory tree: `init`, `validate` and
+//! `config`. Exit codes: 0 valid, 1 the factory has errors, 2 ofr could not
+//! validate it (no such directory, no factory.yaml, an unsupported
+//! schemaVersion, an unreadable file, or bad usage).
+
+mod yaml_out;
+
+use std::fs;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use clap::{Parser, Subcommand};
+use ofr_ofs::{Diagnostic, Report, SPEC_COMMIT, SPEC_VERSION};
+use serde_json::{Value, json};
+
+#[derive(Parser)]
+#[command(
+    name = "ofr",
+    version,
+    about = "Open Factory Runtime: work with Open Factory Spec factories",
+    after_help = "Exit codes: 0 valid, 1 the factory has errors, 2 could not validate."
+)]
+struct Cli {
+    /// Print machine-readable JSON instead of text.
+    #[arg(long, global = true)]
+    json: bool,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Write a starter factory: a foreman, triage, implement and review workers,
+    /// and a small blueprint.
+    Init {
+        /// Directory to create the factory in.
+        #[arg(default_value = ".")]
+        dir: PathBuf,
+        /// Factory name. Defaults to the directory's name.
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// Check a factory against the spec's schemas and cross-file rules.
+    Validate {
+        /// The factory root, the directory containing factory.yaml.
+        #[arg(default_value = ".")]
+        dir: PathBuf,
+    },
+    /// Print the resolved factory: every worker's and stage's run spec, with
+    /// where each value came from.
+    Config {
+        /// The factory root, the directory containing factory.yaml.
+        #[arg(default_value = ".")]
+        dir: PathBuf,
+        /// Only these workers or stages.
+        names: Vec<String>,
+    },
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    let code = match &cli.command {
+        Command::Init { dir, name } => init(dir, name.as_deref(), cli.json),
+        Command::Validate { dir } => validate(dir, cli.json),
+        Command::Config { dir, names } => config(dir, names, cli.json),
+    };
+    ExitCode::from(code)
+}
+
+const VALID: u8 = 0;
+const INVALID: u8 = 1;
+const COULD_NOT: u8 = 2;
+
+fn fail(json: bool, message: &str) -> u8 {
+    if json {
+        println!("{}", json!({"valid": false, "error": message}));
+    } else {
+        eprintln!("error: {message}");
+    }
+    COULD_NOT
+}
+
+fn init(dir: &Path, name: Option<&str>, json: bool) -> u8 {
+    let name = match name {
+        Some(n) => n.to_string(),
+        None => {
+            let abs = std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());
+            match abs.file_name() {
+                Some(n) => n.to_string_lossy().into_owned(),
+                None => return fail(json, "cannot tell the factory name from the directory; pass --name"),
+            }
+        }
+    };
+    if name.trim().is_empty() {
+        return fail(json, "the factory name must not be empty");
+    }
+    let files = ofr_ofs::starter(&name);
+    let existing: Vec<&str> = files.iter().map(|(p, _)| *p).filter(|p| dir.join(p).exists()).collect();
+    if !existing.is_empty() {
+        return fail(
+            json,
+            &format!(
+                "{} already has {}; ofr init does not overwrite files",
+                dir.display(),
+                existing.join(", ")
+            ),
+        );
+    }
+    for (path, text) in &files {
+        let target = dir.join(path);
+        if let Some(parent) = target.parent() {
+            if let Err(e) = fs::create_dir_all(parent) {
+                return fail(json, &format!("could not create {}: {e}", parent.display()));
+            }
+        }
+        if let Err(e) = fs::write(&target, text) {
+            return fail(json, &format!("could not write {}: {e}", target.display()));
+        }
+    }
+    if json {
+        let paths: Vec<&str> = files.iter().map(|(p, _)| *p).collect();
+        println!("{}", json!({"created": dir, "name": name, "files": paths}));
+    } else {
+        println!("Created factory `{name}` in {}:", dir.display());
+        for (p, _) in &files {
+            println!("  {p}");
+        }
+        let cd = if dir == Path::new(".") {
+            String::new()
+        } else {
+            format!(" {}", dir.display())
+        };
+        println!("\nNext: add your repositories to factory.yaml, then run `ofr validate{cd}`.");
+    }
+    VALID
+}
+
+fn load(dir: &Path, json: bool) -> Result<Report, u8> {
+    ofr_ofs::load(dir).map_err(|e| fail(json, &e.to_string()))
+}
+
+fn print_diagnostics(diags: &[Diagnostic], to_stderr: bool) {
+    let mut out: Box<dyn Write> = if to_stderr {
+        Box::new(io::stderr())
+    } else {
+        Box::new(io::stdout())
+    };
+    for d in diags {
+        let _ = writeln!(out, "{d}");
+    }
+}
+
+fn plural(n: usize, word: &str) -> String {
+    if n == 1 {
+        format!("1 {word}")
+    } else {
+        format!("{n} {word}s")
+    }
+}
+
+fn validate(dir: &Path, json: bool) -> u8 {
+    let report = match load(dir, json) {
+        Ok(r) => r,
+        Err(code) => return code,
+    };
+    let (errors, warnings) = (report.errors(), report.warnings());
+    if json {
+        println!(
+            "{}",
+            json!({
+                "valid": errors == 0,
+                "errors": errors,
+                "warnings": warnings,
+                "specVersion": SPEC_VERSION,
+                "specCommit": SPEC_COMMIT,
+                "diagnostics": report.diagnostics,
+            })
+        );
+    } else {
+        print_diagnostics(&report.diagnostics, false);
+        if let Some(f) = &report.factory {
+            let m = f.manifest();
+            let stages = f.resolve().stages.len();
+            let mut parts = vec![plural(f.workers.len(), "worker")];
+            if stages > 0 {
+                parts.push(plural(stages, "stage"));
+            }
+            for (n, word) in [
+                (f.automations.len(), "automation"),
+                (f.runners.len(), "runner"),
+                (f.webhooks.len(), "webhook"),
+                (f.scorers.len(), "scorer"),
+                (f.suites.len(), "benchmark suite"),
+            ] {
+                if n > 0 {
+                    parts.push(plural(n, word));
+                }
+            }
+            let warn = if warnings > 0 {
+                format!(", with {}", plural(warnings, "warning"))
+            } else {
+                String::new()
+            };
+            println!(
+                "factory `{}` is valid Open Factory Spec {SPEC_VERSION}: {}{warn}",
+                m.name,
+                parts.join(", ")
+            );
+        } else {
+            println!("{} and {}", plural(errors, "error"), plural(warnings, "warning"));
+        }
+    }
+    if errors == 0 { VALID } else { INVALID }
+}
+
+fn config(dir: &Path, names: &[String], json: bool) -> u8 {
+    let report = match load(dir, json) {
+        Ok(r) => r,
+        Err(code) => return code,
+    };
+    let Some(factory) = report.factory else {
+        if json {
+            println!("{}", json!({"valid": false, "diagnostics": report.diagnostics}));
+        } else {
+            print_diagnostics(&report.diagnostics, true);
+            eprintln!(
+                "error: the factory has {}; run `ofr validate` to see them",
+                plural(report.errors(), "error")
+            );
+        }
+        return INVALID;
+    };
+    let mut resolved = factory.resolve();
+    if !names.is_empty() {
+        let unknown: Vec<&str> = names
+            .iter()
+            .filter(|n| !resolved.workers.contains_key(*n) && !resolved.stages.contains_key(*n))
+            .map(String::as_str)
+            .collect();
+        if !unknown.is_empty() {
+            return fail(json, &format!("no worker or stage named {}", unknown.join(", ")));
+        }
+        resolved.workers.retain(|k, _| names.contains(k));
+        resolved.stages.retain(|k, _| names.contains(k));
+    }
+    let mut value = serde_json::to_value(&resolved).expect("run specs serialize");
+    if json {
+        println!("{}", serde_json::to_string_pretty(&value).expect("json"));
+        return VALID;
+    }
+    // Text: YAML with origins as comments.
+    let mut lines = Vec::new();
+    let header = json!({"name": value["name"], "schemaVersion": value["schemaVersion"]});
+    yaml_out::render(&header, &Default::default(), "", 0, &mut lines);
+    for section in ["workers", "stages"] {
+        let Some(map) = value.get_mut(section).and_then(Value::as_object_mut) else {
+            continue;
+        };
+        if map.is_empty() {
+            continue;
+        }
+        lines.push((format!("{section}:"), None));
+        for (name, spec) in map.iter_mut() {
+            let origins = spec
+                .as_object_mut()
+                .and_then(|o| o.remove("origins"))
+                .unwrap_or_default();
+            let origins = origins.as_object().cloned().unwrap_or_default();
+            lines.push((format!("  {}:", yaml_out::scalar(&Value::String(name.clone()))), None));
+            yaml_out::render(spec, &origins, "", 4, &mut lines);
+        }
+    }
+    print!("{}", yaml_out::finish(&lines));
+    for d in &report.diagnostics {
+        eprintln!("{d}");
+    }
+    VALID
+}

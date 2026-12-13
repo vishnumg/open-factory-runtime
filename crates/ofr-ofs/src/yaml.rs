@@ -279,10 +279,10 @@ fn resolve_plain(s: &str) -> Value {
     if let Some(n) = parse_int(s) {
         return Value::Number(n);
     }
-    if is_float(s) {
-        if let Some(n) = s.parse::<f64>().ok().and_then(Number::from_f64) {
-            return Value::Number(n);
-        }
+    if is_float(s)
+        && let Some(n) = s.parse::<f64>().ok().and_then(Number::from_f64)
+    {
+        return Value::Number(n);
     }
     Value::String(s.to_string())
 }

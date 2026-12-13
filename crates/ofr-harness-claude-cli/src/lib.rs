@@ -37,6 +37,8 @@ const AMBIENT_AUTH: &[&str] = &[
 #[derive(Debug, Clone)]
 pub struct ClaudeCli {
     binary: PathBuf,
+    /// The `AMBIENT_AUTH` variables set in ofrd's environment, read once.
+    ambient: Vec<(String, String)>,
 }
 
 impl ClaudeCli {
@@ -67,7 +69,25 @@ impl ClaudeCli {
                 binary.display()
             ));
         }
-        Ok(Self { binary })
+        let ambient = AMBIENT_AUTH
+            .iter()
+            .filter_map(|name| {
+                let v = std::env::var(name).ok().filter(|v| !v.is_empty())?;
+                Some((name.to_string(), v))
+            })
+            .collect();
+        Ok(Self { binary, ambient })
+    }
+
+    /// Replace the credentials read from ofrd's environment, for
+    /// `auth.source: environment`. Names outside `AMBIENT_AUTH` are ignored.
+    pub fn with_ambient_auth(mut self, vars: &[(&str, &str)]) -> Self {
+        self.ambient = vars
+            .iter()
+            .filter(|(k, v)| AMBIENT_AUTH.contains(k) && !v.is_empty())
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        self
     }
 
     /// The host binary that is mounted.
@@ -321,12 +341,16 @@ impl Harness for ClaudeCli {
         match &s.auth {
             HarnessAuthValue::Secret(v) => env.push(("ANTHROPIC_API_KEY".into(), v.clone())),
             HarnessAuthValue::Environment => {
-                for name in AMBIENT_AUTH {
-                    if let Ok(v) = std::env::var(name)
-                        && !v.is_empty()
-                    {
-                        env.push((name.to_string(), v));
-                    }
+                env.extend(self.ambient.iter().cloned());
+                // claude's own login (~/.claude) is never copied into a sandbox,
+                // so without one of these claude reports "Not logged in".
+                if !env.iter().any(|(k, _)| AMBIENT_AUTH[..3].contains(&k.as_str())) {
+                    (s.emit)(ActivityKind::Notice {
+                        message: "no Claude credentials in ofrd's environment: set CLAUDE_CODE_OAUTH_TOKEN \
+                                  (from `claude setup-token`) or ANTHROPIC_API_KEY where ofrd starts, \
+                                  or give the harness `auth` a secret"
+                            .into(),
+                    });
                 }
             }
         }

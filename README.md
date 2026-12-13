@@ -81,9 +81,10 @@ cancels it (a unique prefix of the id is enough), and `ofr factory add DIR` and
 `ofr factory ls` manage the factories `ofrd` hosts.
 
 What a run needs on the machine: Docker, and the `claude` binary (it is mounted
-read-only into the sandbox, so the image needs no install). claude's own sign-in
-comes from `ofrd`'s environment (`ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`)
-unless the harness `auth` names a secret. Secrets a factory declares are read from
+read-only into the sandbox, so the image needs no install). claude's sign-in
+comes from `ofrd`'s environment, `CLAUDE_CODE_OAUTH_TOKEN` (made by `claude setup-token`)
+or `ANTHROPIC_API_KEY`, unless the harness `auth` names a secret. Your own `~/.claude`
+login is never copied into a sandbox. Only one `ofrd` runs per data directory. Secrets a factory declares are read from
 `ofrd`'s environment by name.
 
 ### `ofrd`

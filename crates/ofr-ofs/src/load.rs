@@ -402,10 +402,10 @@ impl Loader {
             return Ok(());
         };
         // A different format is not something ofr can validate: stop here.
-        if let Some(Value::String(v)) = doc.value.get("schemaVersion") {
-            if v != SPEC_VERSION {
-                return Err(LoadError::UnsupportedVersion { found: v.clone() });
-            }
+        if let Some(Value::String(v)) = doc.value.get("schemaVersion")
+            && v != SPEC_VERSION
+        {
+            return Err(LoadError::UnsupportedVersion { found: v.clone() });
         }
         self.f.manifest = self.typed(Kind::Factory, rel, doc, 0, false);
         Ok(())

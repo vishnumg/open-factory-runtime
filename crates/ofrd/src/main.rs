@@ -55,8 +55,14 @@ fn main() -> ExitCode {
         .init();
 
     let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
-    match rt.block_on(run(config)) {
-        Ok(()) => ExitCode::SUCCESS,
+    let result = rt.block_on(run(config));
+    // Do not wait on stray blocking work at exit.
+    rt.shutdown_timeout(std::time::Duration::from_secs(5));
+    match result {
+        Ok(()) => {
+            tracing::info!("ofrd stopped");
+            ExitCode::SUCCESS
+        }
         Err(e) => {
             tracing::error!(error = %format!("{e:#}"), "ofrd stopped");
             eprintln!("error: {e:#}");
@@ -66,6 +72,7 @@ fn main() -> ExitCode {
 }
 
 async fn run(config: Config) -> anyhow::Result<()> {
+    let _lock = ofrd::lock_data_dir(&config.data_dir())?;
     let socket = config.socket();
     let listener = ofrd::bind_socket(&socket).await?;
     let runtime = ofrd::runtime(&config).await?;

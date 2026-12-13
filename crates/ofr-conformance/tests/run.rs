@@ -60,9 +60,14 @@ struct Ofrd {
 
 impl Ofrd {
     async fn start(secrets: &[(&str, &str)]) -> Self {
+        Self::start_with_login(secrets, STUB_LOGIN).await
+    }
+
+    /// `login` stands in for the Claude credentials in ofrd's environment.
+    async fn start_with_login(secrets: &[(&str, &str)], login: &[(&str, &str)]) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path().join("data");
-        let runtime = runtime(&data, secrets).await;
+        let runtime = runtime(&data, secrets, login).await;
         let socket = dir.path().join("ofrd.sock");
         let listener = ofrd::bind_socket(&socket).await.unwrap();
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
@@ -92,11 +97,16 @@ impl Ofrd {
     }
 }
 
-async fn runtime(data: &Path, secrets: &[(&str, &str)]) -> Runtime {
+/// A Claude login for `auth.source: environment`, the same on every machine.
+const STUB_LOGIN: &[(&str, &str)] = &[("CLAUDE_CODE_OAUTH_TOKEN", "stub-login")];
+
+async fn runtime(data: &Path, secrets: &[(&str, &str)], login: &[(&str, &str)]) -> Runtime {
     let store = ofr_store_sqlite::SqliteStore::open(&data.join("ofr.db"), &data.join("blobs")).unwrap();
     let runner = ofr_runner_docker::DockerRunner::connect(&data.to_string_lossy()).unwrap();
     let stub = PathBuf::from(env!("CARGO_BIN_EXE_stub-claude"));
-    let claude = ofr_harness_claude_cli::ClaudeCli::find(Some(&stub)).unwrap();
+    let claude = ofr_harness_claude_cli::ClaudeCli::find(Some(&stub))
+        .unwrap()
+        .with_ambient_auth(login);
     let secrets: HashMap<String, String> = secrets.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
     Runtime::start(
         Adapters {
@@ -646,6 +656,37 @@ async fn stopping_ofrd_fails_running_runs() {
     assert!(containers_gone(&label).await, "the sandbox was not removed");
 }
 
+/// With `auth.source: environment` (the default), ofrd's Claude credentials
+/// reach the agent; with none, the run says so before claude starts.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_without_a_claude_login_says_so() {
+    if !docker_available().await {
+        return;
+    }
+    let notice = |activity: &[Activity]| {
+        activity.iter().any(
+            |a| matches!(&a.kind, ActivityKind::Notice { message } if message.starts_with("no Claude credentials")),
+        )
+    };
+    let ofrd = Ofrd::start(&[]).await;
+    let f = basic("", "description: helps");
+    let task = submit(&ofrd.client, f.path(), Some("helper"), "env: CLAUDE_CODE_OAUTH_TOKEN").await;
+    let (_, activity) = finish(&ofrd.client, &task).await;
+    assert_eq!(
+        messages(&activity),
+        ["CLAUDE_CODE_OAUTH_TOKEN=stub-login"],
+        "{activity:#?}"
+    );
+    assert!(!notice(&activity));
+    ofrd.stop().await;
+
+    let ofrd = Ofrd::start_with_login(&[], &[]).await;
+    let task = submit(&ofrd.client, f.path(), Some("helper"), "say: hi").await;
+    let (_, activity) = finish(&ofrd.client, &task).await;
+    assert!(notice(&activity), "{activity:#?}");
+    ofrd.stop().await;
+}
+
 /// Targets this slice cannot run yet are refused at submit, not queued.
 #[tokio::test(flavor = "multi_thread")]
 async fn blueprint_targets_are_refused_for_now() {
@@ -785,7 +826,7 @@ async fn a_restart_fails_interrupted_runs() {
         .unwrap();
     assert!(started.status.success(), "{}", String::from_utf8_lossy(&started.stderr));
 
-    let rt = runtime(&data, &[]).await;
+    let rt = runtime(&data, &[], STUB_LOGIN).await;
     let t = rt.task(&task.id.to_string()).unwrap();
     assert_eq!(t.state, RunState::Failed);
     assert_eq!(t.runs[0].state, RunState::Failed);

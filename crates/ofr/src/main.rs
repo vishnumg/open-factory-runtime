@@ -202,10 +202,10 @@ fn init(dir: &Path, name: Option<&str>, json: bool) -> u8 {
     }
     for (path, text) in &files {
         let target = dir.join(path);
-        if let Some(parent) = target.parent() {
-            if let Err(e) = fs::create_dir_all(parent) {
-                return fail(json, &format!("could not create {}: {e}", parent.display()));
-            }
+        if let Some(parent) = target.parent()
+            && let Err(e) = fs::create_dir_all(parent)
+        {
+            return fail(json, &format!("could not create {}: {e}", parent.display()));
         }
         if let Err(e) = fs::write(&target, text) {
             return fail(json, &format!("could not write {}: {e}", target.display()));

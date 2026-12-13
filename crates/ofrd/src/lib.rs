@@ -76,6 +76,49 @@ pub async fn bind_socket(path: &Path) -> anyhow::Result<tokio::net::UnixListener
     Ok(listener)
 }
 
+/// Take the data directory for this process, like dockerd's pid file: a second
+/// ofrd on the same data would share its store and remove its sandboxes. The
+/// lock lasts as long as the returned file is open, so a killed ofrd frees it.
+pub fn lock_data_dir(data: &Path) -> anyhow::Result<std::fs::File> {
+    use std::io::{Read, Seek, Write};
+    std::fs::create_dir_all(data).with_context(|| format!("creating {}", data.display()))?;
+    let path = data.join("ofrd.pid");
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .with_context(|| format!("opening {}", path.display()))?;
+    match file.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => {
+            let mut pid = String::new();
+            let _ = file.read_to_string(&mut pid);
+            let pid = pid.trim();
+            let who = if pid.is_empty() {
+                String::new()
+            } else {
+                format!(" (pid {pid})")
+            };
+            return Err(anyhow!(
+                "ofrd is already running on {}{who}; stop it first",
+                data.display()
+            ));
+        }
+        Err(std::fs::TryLockError::Error(e)) => {
+            return Err(e).with_context(|| format!("locking {}", path.display()));
+        }
+    }
+    file.set_len(0)?;
+    file.rewind()?;
+    writeln!(file, "{}", std::process::id())?;
+    Ok(file)
+}
+
+/// How long ofrd waits for the runtime, then for open connections, once told to stop.
+const STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// Serve the API on `listener` until `shutdown` resolves, then stop the runtime.
 pub async fn serve(
     rt: Runtime,
@@ -86,10 +129,26 @@ pub async fn serve(
     // Stopping the runtime first cancels its tasks and ends every activity
     // stream, so open `ofr attach` connections do not hold shutdown up.
     let stopping = rt.clone();
+    let (stopped_tx, stopped_rx) = tokio::sync::oneshot::channel::<()>();
     let signal = async move {
         shutdown.await;
-        stopping.shutdown().await;
+        if tokio::time::timeout(STOP_GRACE, stopping.shutdown()).await.is_err() {
+            tracing::warn!("the runtime did not stop within {}s", STOP_GRACE.as_secs());
+        }
+        let _ = stopped_tx.send(());
     };
-    axum::serve(listener, app).with_graceful_shutdown(signal).await?;
+    let server = axum::serve(listener, app).with_graceful_shutdown(signal);
+    // A client that keeps its connection open must not keep ofrd running.
+    let deadline = async {
+        if stopped_rx.await.is_ok() {
+            tokio::time::sleep(STOP_GRACE).await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+    tokio::select! {
+        r = server => r?,
+        _ = deadline => tracing::warn!("connections still open after {}s; stopping anyway", STOP_GRACE.as_secs()),
+    }
     Ok(())
 }

@@ -92,7 +92,16 @@ async fn connect(ctx: &Ctx) -> Result<Client, String> {
             return Ok(client);
         }
         if let Ok(Some(status)) = child.try_wait() {
-            return Err(format!("ofrd exited ({status}); see {}", log.display()));
+            // ofrd prints its reason as the last `error:` line of the log.
+            let reason = std::fs::read_to_string(&log).ok().and_then(|l| {
+                l.lines()
+                    .rev()
+                    .find_map(|l| l.strip_prefix("error: ").map(str::to_string))
+            });
+            return Err(match reason {
+                Some(r) => format!("ofrd could not start: {r}"),
+                None => format!("ofrd exited ({status}); see {}", log.display()),
+            });
         }
     }
     Err(format!("ofrd did not answer within 10 seconds; see {}", log.display()))

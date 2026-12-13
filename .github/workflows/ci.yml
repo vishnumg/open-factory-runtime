@@ -26,5 +26,5 @@ jobs:
           OFR_REQUIRE_DOCKER: "1"
       - name: The starter factory validates
         run: |
-          cargo run --quiet --locked -- init "$RUNNER_TEMP/starter"
-          cargo run --quiet --locked -- validate "$RUNNER_TEMP/starter"
+          cargo run --quiet --locked --bin ofr -- init "$RUNNER_TEMP/starter"
+          cargo run --quiet --locked --bin ofr -- validate "$RUNNER_TEMP/starter"

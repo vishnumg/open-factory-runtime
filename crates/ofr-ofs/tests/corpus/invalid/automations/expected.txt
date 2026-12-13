@@ -1,0 +1,14 @@
+automations/bad-target/automation.md:2:1: error[§5.4]: no worker named `ghost`: expected workers/ghost/worker.md
+  help: workers in this factory: foreman
+automations/empty-dir: warning[§2]: ignored: no automation.md in automations/empty-dir/
+automations/no-triggers/automation.md:2:1: error[schema]: `triggers` needs at least 1 item(s)
+  help: see automation.schema.json#/properties/triggers/minItems
+automations/schedules/automation.md:4:45: error[§5.4]: at most one schedule per automation may omit `name`
+automations/schedules/automation.md:6:56: error[§5.4]: schedule name `n` is used twice in this automation
+automations/schema/automation.md:3:1: error[schema]: an automation that targets a `stage` must not declare `model` (§5.4)
+  help: a stage target takes the stage's worker and settings; per-run overrides apply only to worker targets
+automations/schema/automation.md:5:37: error[schema]: `triggers.0` is not a schedule trigger, so it must not declare `schedule` (§5.4)
+  help: see automation.schema.json#/$defs/trigger/allOf/0/else/not
+automations/schema/automation.md:6:5: error[schema]: `triggers.1` is a schedule trigger (`provider: schedule`, `event: cron_fired`), so it must declare `schedule.cron` (§5.4)
+  help: see automation.schema.json#/$defs/trigger/allOf/0/then/required
+automations/stage-no-blueprint/automation.md:2:1: error[§5.4]: targets stage `triage`, but factory.yaml has no blueprint

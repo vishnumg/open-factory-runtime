@@ -1,0 +1,100 @@
+//! The `ofr` binary end to end: commands and exit codes.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+fn ofr(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_ofr"))
+        .args(args)
+        .output()
+        .expect("ofr runs")
+}
+
+fn corpus(case: &str) -> String {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../ofr-ofs/tests/corpus")
+        .join(case)
+        .display()
+        .to_string()
+}
+
+fn tmp(name: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("ofr-cli-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    d
+}
+
+fn stdout(o: &Output) -> String {
+    String::from_utf8_lossy(&o.stdout).into_owned()
+}
+
+#[test]
+fn init_validate_config() {
+    let dir = tmp("init");
+    let d = dir.to_str().unwrap();
+    let o = ofr(&["init", d, "--name", "demo"]);
+    assert_eq!(o.status.code(), Some(0), "{}", String::from_utf8_lossy(&o.stderr));
+
+    let o = ofr(&["validate", d]);
+    assert_eq!(o.status.code(), Some(0));
+    assert!(stdout(&o).contains("factory `demo` is valid"), "{}", stdout(&o));
+
+    let o = ofr(&["config", d, "implement"]);
+    assert_eq!(o.status.code(), Some(0));
+    let text = stdout(&o);
+    assert!(text.contains("model: claude-sonnet-5-5"), "{text}");
+    assert!(text.contains("# factory.yaml:"), "{text}");
+
+    let o = ofr(&["--json", "config", d]);
+    let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(v["stages"]["review"]["stage"]["execution"], "child-run");
+
+    // init never overwrites.
+    let o = ofr(&["init", d]);
+    assert_eq!(o.status.code(), Some(2));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn exit_codes() {
+    assert_eq!(ofr(&["validate", &corpus("valid/spec-docs")]).status.code(), Some(0));
+    assert_eq!(
+        ofr(&["validate", &corpus("invalid/foreman-count")]).status.code(),
+        Some(1)
+    );
+    assert_eq!(
+        ofr(&["config", &corpus("invalid/foreman-count")]).status.code(),
+        Some(1)
+    );
+    assert_eq!(
+        ofr(&["validate", &corpus("invalid/no-manifest")]).status.code(),
+        Some(2)
+    );
+    assert_eq!(ofr(&["validate", "/definitely/not/here"]).status.code(), Some(2));
+    assert_eq!(
+        ofr(&["config", &corpus("valid/minimal"), "ghost"]).status.code(),
+        Some(2)
+    );
+    assert_eq!(ofr(&["validate", "--bogus"]).status.code(), Some(2));
+}
+
+#[test]
+fn warp_format_is_named() {
+    let o = ofr(&["validate", &corpus("invalid/warp-v1alpha1")]);
+    assert_eq!(o.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("Warp Factories v1alpha1"));
+
+    let o = ofr(&["--json", "validate", &corpus("invalid/warp-v1alpha1")]);
+    let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(v["valid"], false);
+}
+
+#[test]
+fn json_diagnostics() {
+    let o = ofr(&["--json", "validate", &corpus("invalid/foreman-count")]);
+    let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(v["errors"], 1);
+    assert_eq!(v["diagnostics"][0]["rule"], "§5.2");
+    assert_eq!(v["diagnostics"][0]["file"], "workers/second/worker.md");
+    assert_eq!(v["diagnostics"][0]["line"], 2);
+}

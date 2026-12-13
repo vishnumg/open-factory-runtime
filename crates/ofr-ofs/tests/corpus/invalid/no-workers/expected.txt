@@ -1,0 +1,1 @@
+factory.yaml: error[§5.2]: a factory must declare at least one worker in workers/<name>/worker.md

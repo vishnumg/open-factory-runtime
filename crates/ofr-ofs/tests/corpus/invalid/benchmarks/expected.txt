@@ -1,0 +1,11 @@
+benchmarks/one/suite.yaml:2:1: error[§5.8]: no worker named `ghost`: expected workers/ghost/worker.md
+  help: workers in this factory: foreman
+benchmarks/one/suite.yaml:5:16: error[§5.8]: no worker named `ghost2`: expected workers/ghost2/worker.md
+  help: workers in this factory: foreman
+benchmarks/one/suite.yaml:6:5: error[§5.8]: configuration name `c` is used twice in this suite
+benchmarks/one/suite.yaml:7:9: error[§5.8]: task `listed-missing` has no file benchmarks/one/tasks/listed-missing.yaml
+benchmarks/one/tasks/present.yaml:5:5: error[schema]: `startingRepoRefs.0` must be `<host>:<owner>/<repo>@<40-character commit SHA>`, or an object with `codeForge`, `owner`, `repo` and a 40-character `ref`
+  help: see benchmark-task.schema.json#/properties/startingRepoRefs/items/oneOf
+benchmarks/one/tasks/unlisted.yaml: error[§5.8]: this task is not listed in `tasks` in benchmarks/one/suite.yaml
+benchmarks/two/suite.yaml:1:1: error[§5.8]: suite name `Same` is already used by benchmarks/one/suite.yaml
+benchmarks/two/suite.yaml:2:1: error[§5.8]: targets stage `implement`, but factory.yaml has no blueprint

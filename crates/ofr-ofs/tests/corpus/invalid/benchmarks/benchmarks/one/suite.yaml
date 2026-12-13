@@ -1,0 +1,7 @@
+name: Same
+worker: ghost
+configurations:
+  - name: c
+    workers: [{worker: ghost2, model: m}]
+  - name: c
+tasks: [listed-missing, present]

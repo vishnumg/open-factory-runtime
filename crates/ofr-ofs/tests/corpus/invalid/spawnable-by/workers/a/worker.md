@@ -1,0 +1,4 @@
+---
+spawnableBy: [foreman, ghost]
+---
+Body

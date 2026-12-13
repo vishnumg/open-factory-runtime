@@ -1,0 +1,12 @@
+automations/a/automation.md:2:1: error[§5.2]: no runner named `nope`: expected runners/nope.yaml
+  help: runners in this factory: real
+benchmarks/b/suite.yaml:3:21: error[§5.2]: no runner named `nope`: expected runners/nope.yaml
+  help: runners in this factory: real
+factory.yaml:6:3: error[§5.2]: no runner named `ghost`: expected runners/ghost.yaml
+  help: runners in this factory: real
+factory.yaml:8:3: error[§5.2]: no runner named `ghost2`: expected runners/ghost2.yaml
+  help: runners in this factory: real
+scorers/s/scorer.md:4:1: error[§5.2]: no runner named `nope`: expected runners/nope.yaml
+  help: runners in this factory: real
+workers/a/worker.md:2:1: error[§5.2]: no runner named `nope`: expected runners/nope.yaml
+  help: runners in this factory: real

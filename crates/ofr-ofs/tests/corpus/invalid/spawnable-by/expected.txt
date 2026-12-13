@@ -1,0 +1,2 @@
+workers/a/worker.md:2:24: error[§5.2]: no worker named `ghost`: expected workers/ghost/worker.md
+  help: workers in this factory: a, foreman

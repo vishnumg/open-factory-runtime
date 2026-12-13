@@ -1,0 +1,14 @@
+factory.yaml:1:1: error[schema]: `schemaVersion` must be "0.1"
+  help: quote the value: "0.1"
+factory.yaml:4:5: error[schema]: `repositories.0` is missing required field `name`
+  help: see factory.schema.json#/properties/repositories/items/required
+factory.yaml:5:1: error[schema]: `workerDefaults` must declare exactly one of `model` or `harness` (§4)
+  help: see factory.schema.json#/$defs/modelXorHarnessRequired/oneOf
+factory.yaml:6:3: error[schema]: unknown field `modle` in `workerDefaults`
+  help: core objects reject unknown keys; put runtime-specific settings under an `x-` key (§1)
+workers/both/worker.md:3:1: error[schema]: this file must not declare both `model` and `harness`; they are mutually exclusive (§4)
+  help: see worker.schema.json#/$defs/modelXorHarnessOptional/not
+workers/warp/worker.md:2:1: error[schema]: `workerRole` must be one of "foreman", "triage", "spec", "implement", "review", "verify", "custom"
+  help: Open Factory Spec 0.1 spells this `implement` (`IMPLEMENT` is Warp's v1alpha1 spelling)
+workers/warp/worker.md:6:10: error[schema]: `harness.auth.source` must be one of "secret", "environment"
+  help: Open Factory Spec 0.1 spells this `secret` (`managedSecret` is Warp's v1alpha1 spelling)

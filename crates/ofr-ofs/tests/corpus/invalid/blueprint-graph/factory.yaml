@@ -1,0 +1,26 @@
+schemaVersion: "0.1"
+name: base
+repositories: []
+workerDefaults:
+  model: claude-sonnet-5-5
+
+blueprint:
+  worker: foreman
+  start:
+    to: [{stage: end, when: Always.}, {stage: nowhere, when: Never.}]
+  stages:
+    a:
+      worker: ghost
+      prompt: A.
+      to: [{stage: b, when: Done.}, {stage: inner-x, when: Never.}]
+    b:
+      worker: foreman
+      prompt: {file: stages/missing.md}
+      to: a
+    outer:
+      worker: helper
+      to: end
+      start: {to: inner-x}
+      stages:
+        inner-x: {worker: helper, prompt: X., to: inner-y}
+        inner-y: {worker: helper, prompt: {file: ../outside.md}, to: inner-x}

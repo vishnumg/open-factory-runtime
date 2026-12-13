@@ -1,0 +1,2 @@
+runners/list.yaml:1:1: error[§3]: the file must be a YAML mapping
+webhooks/multi.yaml:2:1: error[§3]: invalid YAML: expected a single YAML document, found several

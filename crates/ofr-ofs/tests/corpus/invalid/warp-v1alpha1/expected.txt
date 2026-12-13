@@ -1,0 +1,1 @@
+could not validate: this is a Warp Factories v1alpha1 definition (schemaVersion: v1alpha1). ofr reads Open Factory Spec 0.1 only; v1alpha1 uses different spellings (for example FOREMAN and managedSecret where 0.1 uses foreman and secret), so set schemaVersion: "0.1" and convert the files

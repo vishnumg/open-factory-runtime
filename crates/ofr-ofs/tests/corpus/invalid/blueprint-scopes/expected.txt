@@ -1,0 +1,5 @@
+factory.yaml:8:3: error[§5.3]: `blueprint.worker` must name the foreman worker, but `helper` is not the foreman
+factory.yaml:12:7: error[§5.3]: `helper` drives the root scope, so it must not be staffed inside a nested scope
+factory.yaml:22:15: error[§5.3]: `helper` drives the root scope, so it must not be staffed inside a nested scope
+factory.yaml:28:15: error[§5.3]: worker `other` already drives an enclosing scope; containment must be acyclic
+factory.yaml:34:5: error[§5.3]: stage name `outer2` is already used at `blueprint.stages.outer.stages.outer2`; stage names are unique across the whole blueprint

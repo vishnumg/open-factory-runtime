@@ -1,0 +1,3 @@
+workers/no-fence/worker.md:1:1: error[§3]: the file must begin with a `---` frontmatter fence
+workers/scalar/worker.md:2:1: error[§3]: the frontmatter must be a YAML mapping
+workers/unclosed/worker.md:1:1: error[§3]: the frontmatter has no closing `---` fence

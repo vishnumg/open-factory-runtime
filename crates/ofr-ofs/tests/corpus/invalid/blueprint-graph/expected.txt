@@ -1,0 +1,9 @@
+factory.yaml:9:3: error[§5.3]: `end` is not reachable from `start` in the root scope
+factory.yaml:10:11: error[§5.3]: `start` cannot go straight to `end`; it must target a stage in this scope
+factory.yaml:10:40: error[§5.3]: `start` targets `nowhere`, which is not a stage in this scope
+factory.yaml:13:7: error[§5.3]: no worker named `ghost`: expected workers/ghost/worker.md
+  help: workers in this factory: foreman, helper
+factory.yaml:15:38: error[§5.3]: edge to `inner-x`, which is neither a stage in this scope nor `end`
+factory.yaml:18:16: error[§5.3]: prompt file `stages/missing.md` does not exist
+factory.yaml:23:7: error[§5.3]: `end` is not reachable from `start` in scope `outer`
+factory.yaml:26:44: error[§5.3]: prompt file `../outside.md` must be a relative path inside the factory root

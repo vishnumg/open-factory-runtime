@@ -1,0 +1,34 @@
+schemaVersion: "0.1"
+name: base
+repositories: []
+workerDefaults:
+  model: claude-sonnet-5-5
+
+blueprint:
+  worker: helper
+  start: {to: outer}
+  stages:
+    outer:
+      worker: helper
+      to: end
+      start: {to: middle}
+      stages:
+        middle:
+          worker: other
+          to: end
+          start: {to: deep}
+          stages:
+            deep:
+              worker: helper
+              to: end
+              start: {to: leaf}
+              stages:
+                leaf: {worker: foreman, prompt: Leaf., to: end}
+            again:
+              worker: other
+              to: end
+              start: {to: z}
+              stages:
+                z: {worker: other, prompt: Z., to: end}
+        outer2: {worker: other, prompt: Dup below., to: end}
+    outer2: {worker: other, prompt: Same name., to: end}

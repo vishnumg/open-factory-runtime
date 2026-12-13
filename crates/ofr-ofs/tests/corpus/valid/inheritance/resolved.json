@@ -1,0 +1,218 @@
+{
+  "name": "inheritance",
+  "schemaVersion": "0.1",
+  "workers": {
+    "codex": {
+      "worker": "codex",
+      "workerRole": "custom",
+      "harness": {
+        "type": "codex",
+        "model": "gpt-5",
+        "reasoningLevel": "high",
+        "auth": {
+          "source": "secret",
+          "secretName": "ANTHROPIC_API_KEY"
+        }
+      },
+      "networkPolicy": {},
+      "secrets": [],
+      "mcpServers": {
+        "linear": {
+          "url": "https://mcp.linear.app/sse"
+        }
+      },
+      "repositories": [
+        {
+          "owner": "acme",
+          "name": "app",
+          "codeForge": "github"
+        },
+        {
+          "owner": "acme",
+          "name": "docs",
+          "codeForge": "github"
+        },
+        {
+          "owner": "acme",
+          "name": "app",
+          "codeForge": "gitlab"
+        }
+      ],
+      "skills": [],
+      "prompt": "Uses the harness:model form, clears secrets and inherited MCP servers, and denies egress.\n",
+      "origins": {
+        "harness.auth": "factory.yaml:17",
+        "harness.model": "workers/codex/worker.md:2",
+        "harness.reasoningLevel": "factory.yaml:16",
+        "harness.type": "workers/codex/worker.md:2 (model: <harness>:<model>)",
+        "mcpServers.linear": "factory.yaml:9",
+        "networkPolicy": "workers/codex/worker.md:5",
+        "prompt": "workers/codex/worker.md",
+        "repositories.0": "factory.yaml:5",
+        "repositories.1": "workers/codex/worker.md:7",
+        "repositories.2": "workers/codex/worker.md:8",
+        "secrets": "workers/codex/worker.md:3",
+        "worker": "workers/codex/worker.md"
+      }
+    },
+    "custom-model": {
+      "worker": "custom-model",
+      "workerRole": "custom",
+      "harness": {
+        "type": "claude-code",
+        "model": "custom:my-endpoint",
+        "reasoningLevel": "high",
+        "auth": {
+          "source": "secret",
+          "secretName": "ANTHROPIC_API_KEY"
+        }
+      },
+      "networkPolicy": {
+        "allowedHosts": [
+          "registry.npmjs.org"
+        ]
+      },
+      "secrets": [
+        "NPM_READ_TOKEN",
+        "GH_TOKEN"
+      ],
+      "mcpServers": {
+        "linear": {
+          "url": "https://mcp.linear.app/sse"
+        },
+        "github": {
+          "command": "github-mcp",
+          "args": [
+            "stdio"
+          ]
+        }
+      },
+      "repositories": [
+        {
+          "owner": "acme",
+          "name": "app",
+          "codeForge": "github"
+        }
+      ],
+      "skills": [],
+      "prompt": "A model id with a colon that is not a harness type stays whole.\n",
+      "origins": {
+        "harness.auth": "factory.yaml:17",
+        "harness.model": "workers/custom-model/worker.md:2",
+        "harness.reasoningLevel": "factory.yaml:16",
+        "harness.type": "workers/custom-model/worker.md:2 (bare model: runs on the default harness)",
+        "mcpServers.github": "factory.yaml:20",
+        "mcpServers.linear": "factory.yaml:9",
+        "networkPolicy": "factory.yaml:10",
+        "prompt": "workers/custom-model/worker.md",
+        "repositories.0": "factory.yaml:5",
+        "secrets": "factory.yaml:18",
+        "worker": "workers/custom-model/worker.md"
+      }
+    },
+    "foreman": {
+      "worker": "foreman",
+      "workerRole": "foreman",
+      "harness": {
+        "type": "claude-code",
+        "model": "claude-sonnet-5-5",
+        "reasoningLevel": "high",
+        "auth": {
+          "source": "secret",
+          "secretName": "ANTHROPIC_API_KEY"
+        }
+      },
+      "networkPolicy": {
+        "allowedHosts": [
+          "registry.npmjs.org"
+        ]
+      },
+      "secrets": [
+        "NPM_READ_TOKEN",
+        "GH_TOKEN"
+      ],
+      "mcpServers": {
+        "linear": {
+          "url": "https://mcp.linear.app/sse"
+        },
+        "github": {
+          "command": "github-mcp",
+          "args": [
+            "stdio"
+          ]
+        }
+      },
+      "repositories": [
+        {
+          "owner": "acme",
+          "name": "app",
+          "codeForge": "github"
+        }
+      ],
+      "skills": [],
+      "prompt": "You are the foreman.\n",
+      "origins": {
+        "harness.auth": "factory.yaml:17",
+        "harness.model": "factory.yaml:15",
+        "harness.reasoningLevel": "factory.yaml:16",
+        "harness.type": "factory.yaml:14",
+        "mcpServers.github": "factory.yaml:20",
+        "mcpServers.linear": "factory.yaml:9",
+        "networkPolicy": "factory.yaml:10",
+        "prompt": "workers/foreman/worker.md",
+        "repositories.0": "factory.yaml:5",
+        "secrets": "factory.yaml:18",
+        "worker": "workers/foreman/worker.md"
+      }
+    },
+    "opus": {
+      "worker": "opus",
+      "workerRole": "custom",
+      "harness": {
+        "type": "claude-code",
+        "model": "claude-opus-5-5"
+      },
+      "networkPolicy": {
+        "allowedHosts": [
+          "registry.npmjs.org"
+        ]
+      },
+      "secrets": [
+        "NPM_READ_TOKEN",
+        "GH_TOKEN"
+      ],
+      "mcpServers": {
+        "linear": {
+          "url": "https://mcp.linear.app/sse"
+        },
+        "github": {
+          "command": "github-mcp",
+          "args": [
+            "stdio"
+          ]
+        }
+      },
+      "repositories": [
+        {
+          "owner": "acme",
+          "name": "app",
+          "codeForge": "github"
+        }
+      ],
+      "skills": [],
+      "prompt": "Keeps the inherited harness type, clears reasoningLevel and auth.\n",
+      "origins": {
+        "harness.model": "workers/opus/worker.md:3",
+        "harness.type": "factory.yaml:14",
+        "mcpServers.github": "factory.yaml:20",
+        "mcpServers.linear": "factory.yaml:9",
+        "networkPolicy": "factory.yaml:10",
+        "prompt": "workers/opus/worker.md",
+        "repositories.0": "factory.yaml:5",
+        "secrets": "factory.yaml:18",
+        "worker": "workers/opus/worker.md"
+      }
+    }
+  },
+  "stages": {}
+}

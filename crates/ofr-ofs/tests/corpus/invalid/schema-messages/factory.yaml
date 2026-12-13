@@ -1,0 +1,6 @@
+schemaVersion: 0.1
+name: schema-messages
+repositories:
+  - owner: acme
+workerDefaults:
+  modle: claude-sonnet-5-5

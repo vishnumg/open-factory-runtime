@@ -1,0 +1,8 @@
+schemaVersion: "0.1"
+name: runners
+repositories: []
+workerDefaults:
+  model: m
+  runner: ghost
+scorerDefaults:
+  runner: ghost2

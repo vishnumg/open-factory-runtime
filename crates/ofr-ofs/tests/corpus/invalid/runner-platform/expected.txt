@@ -1,0 +1,6 @@
+runners/mac-with-linux.yaml:3:3: error[schema]: a macOS runner must not declare `platform.linux` (§5.5)
+  help: see runner.schema.json#/allOf/1/then/properties/platform/not
+runners/no-image.yaml:1:1: error[schema]: a Linux runner (the default OS) must declare `platform.linux.dockerImage` and must not declare `platform.mac` (§5.5)
+  help: see runner.schema.json#/allOf/0/then/required
+runners/x.yml: warning[§2]: ignored: expected runners/<name>.yaml
+  help: rename it to runners/x.yaml

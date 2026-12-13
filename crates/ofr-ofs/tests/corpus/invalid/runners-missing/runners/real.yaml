@@ -1,0 +1,3 @@
+platform:
+  linux:
+    dockerImage: ubuntu:24.04

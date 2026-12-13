@@ -1,0 +1,18 @@
+name: Implementation Bench
+description: Compares worker model and harness configurations on backend and storefront tasks.
+stage: implement
+configurations:
+  - name: opus-claude-code
+    workers:
+      - worker: implementer
+        harness:
+          type: claude-code
+          model: claude-opus-4-6
+          auth:
+            source: environment
+  - name: sonnet-default-harness
+    workers:
+      - worker: implementer
+        model: claude-sonnet-4-6
+tasks:
+  - fix-webhook-idempotency

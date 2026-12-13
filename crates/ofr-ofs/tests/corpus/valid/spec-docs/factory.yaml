@@ -1,0 +1,81 @@
+# Assembled from the examples in the spec's docs/ at a2e08ab.
+schemaVersion: "0.1"
+name: acme-engineering
+description: Ships fixes, features, and crash investigations across Acme services.
+
+codeForges:
+  - github
+
+repositories:
+  - owner: acme-eng
+    name: storefront
+  - owner: acme-eng
+    name: payments-api
+
+secrets:
+  - NPM_READ_TOKEN
+  - SENTRY_AUTH_TOKEN
+  - SENTRY_WEBHOOK_SECRET
+
+mcpServers:
+  linear:
+    url: https://mcp.linear.app/sse
+
+integrations:
+  - type: slack
+  - type: linear
+
+workerDefaults:
+  model: claude-sonnet-4-6
+  runner: linux-standard
+  secrets:
+    - NPM_READ_TOKEN
+
+scorerDefaults:
+  model: claude-haiku-4-5
+  runner: linux-standard
+
+blueprint:
+  worker: foreman
+  start:
+    to: triage
+  stages:
+    triage:
+      worker: task-worker
+      outputs: Scope classification and affected repositories.
+      prompt: Research and assess the scope of the incoming request.
+      to:
+        - stage: spec
+          when: A spec is needed, or the change spans multiple services or schemas.
+        - stage: implement
+          when: Well-defined change in a single service, no spec needed.
+        - stage: handoff
+          when: Simple question or unclear ask that can be answered directly.
+
+    spec:
+      worker: task-worker
+      outputs: Technical spec path and rollout plan.
+      prompt:
+        file: stages/spec.md
+      gates:
+        infra_signoff:
+          when: The spec modifies a database schema or public API contract.
+          prompt: Review the proposed spec and confirm whether it is safe to build.
+          outputs: "'approved' to proceed, or 'revise' with requested changes."
+      to:
+        - stage: spec
+          when: The gate or requester returned 'revise' with feedback.
+        - stage: implement
+          when: The spec is approved and ready to build.
+
+    implement:
+      worker: task-worker
+      inputs: Triage findings and approved spec (if any).
+      outputs: Pull request URL and test verification output.
+      prompt: Implement the change, run tests and linters, and open a pull request.
+      to: handoff
+
+    handoff:
+      worker: foreman
+      prompt: Respond with the result and link any pull requests or artifacts.
+      to: end

@@ -36,8 +36,18 @@ async fn docker_available() -> bool {
     }
     if !ok {
         eprintln!("skipping: Docker is not available");
+        return false;
     }
-    ok
+    // Pull the test image up front, so a cold cache does not add a "pulling
+    // image" notice to the activity the cases expect.
+    let pulled = tokio::process::Command::new("docker")
+        .args(["pull", "--quiet", &image()])
+        .output()
+        .await
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    assert!(pulled, "could not pull {}", image());
+    true
 }
 
 struct Ofrd {

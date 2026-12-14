@@ -157,6 +157,7 @@ pub struct RunArgs {
     pub dir: Option<PathBuf>,
     pub factory: Option<String>,
     pub detach: bool,
+    pub repos: Vec<ofr_types::RepoRequest>,
 }
 
 pub async fn run(ctx: &Ctx, args: RunArgs) -> u8 {
@@ -174,6 +175,7 @@ pub async fn run(ctx: &Ctx, args: RunArgs) -> u8 {
             stage: args.stage,
         },
         prompt: args.prompt,
+        repos: args.repos,
     };
     let task = match client.submit(&name, &request).await {
         Ok(t) => t,

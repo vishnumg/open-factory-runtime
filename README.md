@@ -60,7 +60,7 @@ workers:
       name: linux-standard
 ```
 
-### `ofr run PROMPT [--worker W | --stage S] [-f DIR | --factory NAME] [-d]`
+### `ofr run PROMPT [--worker W | --stage S] [--repo REPO]... [-f DIR | --factory NAME] [-d]`
 
 Submits a task, the way a manual trigger does (§5.4): a target and a prompt. With no
 target it goes to the foreman. `ofr run` starts `ofrd` if it is not running, adds
@@ -68,6 +68,9 @@ the factory in the current directory (or `-f DIR`), and prints the task's activi
 until its run ends. It exits 0 when the run SUCCEEDED and 1 otherwise. Ctrl-C
 detaches; the task keeps going in `ofrd`. With `-d` it prints only the task id
 (like `docker run -d`) and, in a terminal, how to follow it with `ofr attach`.
+`--repo owner/name` (or `forge:owner/name`) also prepares a repository declared in
+`factory.yaml` for every run of the task, such as a `deferred` one: §5.1's "requested
+at launch". It is not an override; the run spec stays as the factory resolves it.
 
 ```text
 $ ofr run --worker triage "Triage issue 12"
@@ -159,11 +162,13 @@ in [`crates/ofr-ofs/schemas`](crates/ofr-ofs/schemas). Warp Factories' own
   splits on the colon only when the prefix is a harness type the spec names (`oz`,
   `claude-code`, `codex`, `gemini`, `pi`), so model ids with their own colons, such as
   `custom:my-endpoint`, stay whole. The spec's `harness: {type, model}` form is
-  always available, and the starter uses it.
-- **Factory-wide `mcpServers` always apply.** Servers at the top of `factory.yaml` are
-  granted to every worker. `workerDefaults.mcpServers` and a worker's `mcpServers`
-  replace only the inherited map (§4). This follows Warp's
-  [factory-as-code docs](https://docs.warp.dev/factories/factory-as-code/).
+  always available, and the starter uses it. This is a deliberate exception to §4,
+  which says `model: <id>` selects the id on the default harness: a factory that
+  uses it is not portable.
+- **`mcpServers` replace level by level** (§4: a map declared lower replaces the
+  inherited one): the servers at the top of `factory.yaml`, then
+  `workerDefaults.mcpServers`, then a worker's. The lowest level that declares a map
+  decides, so a worker can drop a factory-wide server.
 - **Every `runner` field must name an existing `runners/<name>.yaml`**, in
   `workerDefaults`, `scorerDefaults`, workers, automations, scorers and a suite's
   `correctnessScorer`. §5.2 states this for workers, and the schema describes every

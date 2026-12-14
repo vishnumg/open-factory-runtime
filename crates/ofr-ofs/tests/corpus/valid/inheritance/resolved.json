@@ -16,11 +16,7 @@
       },
       "networkPolicy": {},
       "secrets": [],
-      "mcpServers": {
-        "linear": {
-          "url": "https://mcp.linear.app/sse"
-        }
-      },
+      "mcpServers": {},
       "repositories": [
         {
           "owner": "acme",
@@ -45,7 +41,6 @@
         "harness.model": "workers/codex/worker.md:2",
         "harness.reasoningLevel": "factory.yaml:16",
         "harness.type": "workers/codex/worker.md:2 (model: <harness>:<model>)",
-        "mcpServers.linear": "factory.yaml:9",
         "networkPolicy": "workers/codex/worker.md:5",
         "prompt": "workers/codex/worker.md",
         "repositories.0": "factory.yaml:5",
@@ -77,9 +72,6 @@
         "GH_TOKEN"
       ],
       "mcpServers": {
-        "linear": {
-          "url": "https://mcp.linear.app/sse"
-        },
         "github": {
           "command": "github-mcp",
           "args": [
@@ -102,7 +94,6 @@
         "harness.reasoningLevel": "factory.yaml:16",
         "harness.type": "workers/custom-model/worker.md:2 (bare model: runs on the default harness)",
         "mcpServers.github": "factory.yaml:20",
-        "mcpServers.linear": "factory.yaml:9",
         "networkPolicy": "factory.yaml:10",
         "prompt": "workers/custom-model/worker.md",
         "repositories.0": "factory.yaml:5",
@@ -132,9 +123,6 @@
         "GH_TOKEN"
       ],
       "mcpServers": {
-        "linear": {
-          "url": "https://mcp.linear.app/sse"
-        },
         "github": {
           "command": "github-mcp",
           "args": [
@@ -157,7 +145,6 @@
         "harness.reasoningLevel": "factory.yaml:16",
         "harness.type": "factory.yaml:14",
         "mcpServers.github": "factory.yaml:20",
-        "mcpServers.linear": "factory.yaml:9",
         "networkPolicy": "factory.yaml:10",
         "prompt": "workers/foreman/worker.md",
         "repositories.0": "factory.yaml:5",
@@ -182,9 +169,6 @@
         "GH_TOKEN"
       ],
       "mcpServers": {
-        "linear": {
-          "url": "https://mcp.linear.app/sse"
-        },
         "github": {
           "command": "github-mcp",
           "args": [
@@ -205,7 +189,6 @@
         "harness.model": "workers/opus/worker.md:3",
         "harness.type": "factory.yaml:14",
         "mcpServers.github": "factory.yaml:20",
-        "mcpServers.linear": "factory.yaml:9",
         "networkPolicy": "factory.yaml:10",
         "prompt": "workers/opus/worker.md",
         "repositories.0": "factory.yaml:5",

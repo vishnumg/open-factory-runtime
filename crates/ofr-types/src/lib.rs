@@ -185,13 +185,51 @@ pub struct AddFactory {
     pub path: String,
 }
 
-/// `POST /v1/factories/{f}/tasks`: a manual trigger, a target and a prompt.
+/// `POST /v1/factories/{f}/tasks`: a manual trigger, a target and a prompt,
+/// plus any deferred repositories requested at launch (§5.1).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SubmitTask {
     #[serde(flatten)]
     pub target: Target,
     pub prompt: String,
+    /// Repositories declared in factory.yaml to prepare for every run of the
+    /// task, in addition to its run spec's, in the shape of `requiredRepos`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub repos: Vec<RepoRequest>,
+}
+
+/// A repository requested at launch: `owner`, `name` and, when the same
+/// repository is on several forges, `codeForge` (§5.1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RepoRequest {
+    pub owner: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code_forge: Option<String>,
+}
+
+impl std::str::FromStr for RepoRequest {
+    type Err = String;
+
+    /// `owner/name`, or `forge:owner/name`.
+    fn from_str(s: &str) -> Result<Self, String> {
+        let (forge, rest) = match s.split_once(':') {
+            Some((f, r)) => (Some(f.to_string()), r),
+            None => (None, s),
+        };
+        match rest.split_once('/') {
+            Some((owner, name)) if !owner.is_empty() && !name.is_empty() && !name.contains('/') => Ok(Self {
+                owner: owner.into(),
+                name: name.into(),
+                code_forge: forge.filter(|f| !f.is_empty()),
+            }),
+            _ => Err(format!(
+                "`{s}` is not a repository: write owner/name, or forge:owner/name"
+            )),
+        }
+    }
 }
 
 /// A factory hosted by ofrd.

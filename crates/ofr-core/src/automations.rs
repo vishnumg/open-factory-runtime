@@ -111,10 +111,19 @@ impl Runtime {
                             provider: t.provider.clone(),
                             event: t.event.clone(),
                             cron: t.schedule.as_ref().map(|s| s.cron.clone()),
+                            // The scheduler's next fire; for a schedule it has not
+                            // picked up yet (the factory was just added), the cron's.
                             next_fire: schedule.as_ref().and_then(|s| {
                                 schedules
                                     .get(&(factory.to_string(), name.clone(), s.clone()))
                                     .map(|st| st.next)
+                                    .or_else(|| {
+                                        if !a.file.enabled {
+                                            return None;
+                                        }
+                                        let cron = Cron::parse(&t.schedule.as_ref()?.cron).ok()?;
+                                        cron.next_after(Timestamp::now())
+                                    })
                             }),
                             schedule: schedule.filter(|s| !s.is_empty()),
                             webhook,

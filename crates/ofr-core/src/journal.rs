@@ -58,6 +58,9 @@ pub(crate) enum Step {
         cost_usd: Option<f64>,
         finished: Option<Finish>,
         opened: Vec<(String, Option<String>)>,
+        /// The summary the foreman gave `end_task` in this turn.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ended: Option<String>,
     },
     /// The turn ended without a result: the session died, or it was cancelled.
     TurnFailed {

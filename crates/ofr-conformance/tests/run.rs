@@ -19,7 +19,9 @@ use std::time::Duration;
 use futures::StreamExt;
 use ofr_client::{ActivityQuery, Client, TaskQuery};
 use ofr_core::{Adapters, Forge, Harness, Integration, Mount, Runtime, RuntimeConfig};
-use ofr_types::{Activity, ActivityKind, Answer, RunState, SubmitTask, Target, TaskView};
+use ofr_types::{
+    Activity, ActivityKind, Answer, EndTask, QuestionKind, RunState, SendMessage, SubmitTask, Target, TaskView,
+};
 
 /// The image cases run in. The stub is built on the host, so the image's glibc
 /// must be at least as new as the host's.
@@ -78,9 +80,19 @@ impl Ofrd {
 
     /// Start ofrd on the data an earlier one left in `dir`.
     async fn start_in(dir: tempfile::TempDir, secrets: &[(&str, &str)], login: &[(&str, &str)]) -> Self {
+        Self::start_tuned(dir, secrets, login, |_| {}).await
+    }
+
+    /// Start ofrd with some of its settings changed.
+    async fn start_tuned(
+        dir: tempfile::TempDir,
+        secrets: &[(&str, &str)],
+        login: &[(&str, &str)],
+        tune: impl FnOnce(&mut RuntimeConfig),
+    ) -> Self {
         let data = dir.path().join("data");
         let slack = StubSlack::start().await;
-        let runtime = runtime(&data, secrets, login, &slack.url).await;
+        let runtime = runtime(&data, secrets, login, &slack.url, tune).await;
         let rt = runtime.clone();
         let socket = dir.path().join("ofrd.sock");
         let listener = ofrd::bind_socket(&socket).await.unwrap();
@@ -131,7 +143,18 @@ impl Ofrd {
 /// A Claude login for `auth.source: environment`, the same on every machine.
 const STUB_LOGIN: &[(&str, &str)] = &[("CLAUDE_CODE_OAUTH_TOKEN", "stub-login")];
 
-async fn runtime(data: &Path, secrets: &[(&str, &str)], login: &[(&str, &str)], slack: &str) -> Runtime {
+async fn runtime(
+    data: &Path,
+    secrets: &[(&str, &str)],
+    login: &[(&str, &str)],
+    slack: &str,
+    tune: impl FnOnce(&mut RuntimeConfig),
+) -> Runtime {
+    let mut config = RuntimeConfig {
+        default_image: image(),
+        ..Default::default()
+    };
+    tune(&mut config);
     let store = ofr_store_sqlite::SqliteStore::open(&data.join("ofr.db"), &data.join("blobs")).unwrap();
     let runner = ofr_runner_docker::DockerRunner::connect(&data.to_string_lossy()).unwrap();
     let stub = PathBuf::from(env!("CARGO_BIN_EXE_stub-claude"));
@@ -154,10 +177,7 @@ async fn runtime(data: &Path, secrets: &[(&str, &str)], login: &[(&str, &str)], 
                 Arc::new(ofr_integration_slack::Slack::new(slack)) as Arc<dyn Integration>,
             )]),
         },
-        RuntimeConfig {
-            default_image: image(),
-            ..Default::default()
-        },
+        config,
     )
     .await
     .unwrap()
@@ -413,7 +433,8 @@ async fn submit(client: &Client, dir: &Path, worker: Option<&str>, prompt: &str)
         .unwrap()
 }
 
-/// All activity of a task, until its root run ends.
+/// All activity of a task, until its root run ends. A conversation waiting
+/// for your turn is ended, as a person who has nothing to add would.
 async fn finish(client: &Client, task: &TaskView) -> (TaskView, Vec<Activity>) {
     let root = task.runs[0].id;
     let mut stream = Box::pin(
@@ -434,6 +455,13 @@ async fn finish(client: &Client, task: &TaskView) -> (TaskView, Vec<Activity>) {
                 let a = item.expect("stream ended").unwrap();
                 let done = matches!(&a.kind, ActivityKind::RunState { state, .. } if state.is_final())
                     && a.run == Some(root);
+                if let ActivityKind::YourTurn { question, .. } = &a.kind {
+                    let id = task.id.to_string();
+                    let open = client.task(&id).await.unwrap().questions.iter().any(|q| q.id == *question && q.is_open());
+                    if open {
+                        let _ = client.end_task(&id, &EndTask::default()).await;
+                    }
+                }
                 seen.push(a);
                 if done { break; }
             }
@@ -1450,7 +1478,9 @@ async fn gates_block_until_answered_and_revisits_continue() {
             "done->end"
         ]
     );
-    assert_eq!(task.questions.len(), 2);
+    // Two gates, then the foreman's "your turn", which `finish` ended.
+    let kinds_of: Vec<QuestionKind> = task.questions.iter().map(|q| q.kind).collect();
+    assert_eq!(kinds_of, [QuestionKind::Gate, QuestionKind::Gate, QuestionKind::Reply]);
     assert!(task.questions.iter().all(|q| !q.is_open()));
     let states: Vec<String> = activity
         .iter()
@@ -2130,7 +2160,7 @@ async fn a_task_without_a_journal_ends_in_error() {
         .unwrap();
     assert!(started.status.success(), "{}", String::from_utf8_lossy(&started.stderr));
 
-    let rt = runtime(&data, &[], STUB_LOGIN, "http://127.0.0.1:9/api").await;
+    let rt = runtime(&data, &[], STUB_LOGIN, "http://127.0.0.1:9/api", |_| {}).await;
     let t = rt.task(&task.id.to_string()).unwrap();
     assert_eq!(t.state, RunState::Error);
     assert_eq!(t.runs[0].state, RunState::Error);
@@ -2621,7 +2651,8 @@ fn slack_manifest(extra: &str) -> String {
 /// The Slack integration (spec: `integrations`; §5.4 events are the
 /// runtime's; Warp's Slack where the spec is silent): a signed `app_mention`
 /// starts its automation, with the thread in the payload, and the task talks
-/// in that thread: 👀, its gate, an answer taken from a reply, and its result.
+/// in that thread: 👀, its gate, an answer taken from a reply, its result, the
+/// next reply as the foreman's next message, and the summary it ends with.
 /// Slack's URL check is answered, a retry starts nothing, a bad signature is
 /// refused and the app's own posts never match.
 #[tokio::test(flavor = "multi_thread")]
@@ -2733,9 +2764,30 @@ async fn a_slack_mention_starts_its_automation_and_talks_in_its_thread() {
     assert_eq!(status, 200);
     let d = delivery(&ofrd, &body["deliveryId"]).await;
     assert!(d.note.as_deref().unwrap().starts_with("answered approval"), "{d:?}");
+
+    // The blueprint reached `end`, so the foreman's result is posted and it is
+    // your turn: the next reply in the thread is the foreman's next message.
+    until(&ofrd.client, &task, 0, |a| {
+        matches!(a.kind, ActivityKind::YourTurn { .. })
+    })
+    .await;
+    let result = ofrd
+        .slack
+        .wait_for("chat.postMessage", |c| c["markdown_text"] == "shipped")
+        .await;
+    assert_eq!(result["thread_ts"], "100.1");
+    let next = serde_json::json!({"type": "message", "channel": "C_OFR", "channel_type": "channel",
+        "user": "U_DANA", "ts": "100.25", "thread_ts": "100.1",
+        "text": "<@U_BOT> say: on it\nend: shipped and announced"});
+    let (_, body) = send_slack(&ofrd, &slack_envelope("Ev5", next), "slack-signing-123").await;
+    let d = delivery(&ofrd, &body["deliveryId"]).await;
+    assert!(d.note.as_deref().unwrap().starts_with("sent to the foreman"), "{d:?}");
     let (done, activity) = finish(&ofrd.client, &task).await;
     assert_eq!(done.state, RunState::Succeeded, "{activity:#?}");
     assert_eq!(done.questions[0].answered_by.as_deref(), Some("slack:U_DANA"));
+    assert!(activity.iter().any(|a| matches!(&a.kind,
+        ActivityKind::UserMessage { by: Some(b), .. } if b == "slack:U_DANA")));
+    assert_eq!(done.runs[0].result.as_deref(), Some("shipped and announced"));
     ofrd.slack
         .wait_for("reactions.add", |c| {
             c["name"] == "white_check_mark" && c["timestamp"] == "100.2"
@@ -2748,7 +2800,7 @@ async fn a_slack_mention_starts_its_automation_and_talks_in_its_thread() {
         .await;
     let result = ofrd
         .slack
-        .wait_for("chat.postMessage", |c| c["markdown_text"] == "shipped")
+        .wait_for("chat.postMessage", |c| c["markdown_text"] == "shipped and announced")
         .await;
     assert_eq!(result["thread_ts"], "100.1");
     for c in ofrd.slack.calls.lock().unwrap().iter() {
@@ -3153,5 +3205,234 @@ async fn factories_are_created_and_removed() {
         }
     }
     assert!(removed.is_ok(), "the factory was not removed after its task ended");
+    ofrd.stop().await;
+}
+
+/// Activity up to and including the next "your turn".
+async fn next_turn(client: &Client, task: &TaskView, after: u64) -> Vec<Activity> {
+    until(client, task, after, |a| matches!(a.kind, ActivityKind::YourTurn { .. })).await
+}
+
+fn say(text: &str) -> SendMessage {
+    SendMessage {
+        text: text.into(),
+        by: Some("tester".into()),
+    }
+}
+
+/// Conversations with the foreman (ofr's choice; Warp: follow-ups continue
+/// the same conversation): after its turn, a task the foreman runs waits for
+/// your next message, BLOCKED on a `reply` question holding the foreman's
+/// message. A message is the next turn in the same session; one sent while
+/// the foreman works goes in when its turn ends; End ends it SUCCEEDED.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_foreman_task_is_a_conversation() {
+    if !docker_available().await {
+        return;
+    }
+    let ofrd = Ofrd::start(&[]).await;
+    let c = &ofrd.client;
+    let f = basic("", "description: helps");
+    let task = submit(c, f.path(), None, "say: hello there").await;
+    let id = task.id.to_string();
+    let seen = next_turn(c, &task, 0).await;
+    let Some(ActivityKind::YourTurn { message, question }) = seen.last().map(|a| a.kind.clone()) else {
+        unreachable!()
+    };
+    assert_eq!(message, "hello there");
+    let waiting = c.task(&id).await.unwrap();
+    assert_eq!(waiting.state, RunState::Blocked);
+    let q = &waiting.questions[0];
+    assert_eq!(
+        (q.id, q.kind, q.prompt.as_str()),
+        (question, QuestionKind::Reply, "hello there")
+    );
+    assert!(q.is_open());
+    // A reply is not a gate: `ofr answer`'s routes do not take it.
+    assert!(c.answer_decision(&id, "", &answer("x")).await.is_err());
+
+    // Your message is the next turn of the same session.
+    c.send_message(&id, &say("history\nsay: sleep: 0")).await.unwrap();
+    let seen = next_turn(c, &task, seen.last().unwrap().seq).await;
+    assert!(messages(&seen).contains(&"history 2".to_string()), "{seen:#?}");
+    assert!(seen.iter().any(|a| matches!(&a.kind,
+        ActivityKind::UserMessage { by: Some(b), queued: false, .. } if b == "tester")));
+
+    // A message sent while the foreman works waits for its turn to end.
+    c.send_message(&id, &say("sleep: 3\nsay: slow")).await.unwrap();
+    until(c, &task, seen.last().unwrap().seq, |a| {
+        matches!(
+            a.kind,
+            ActivityKind::HarnessStarted { .. } | ActivityKind::Message { .. }
+        ) || matches!(
+            a.kind,
+            ActivityKind::RunState {
+                state: RunState::Inprogress,
+                ..
+            }
+        )
+    })
+    .await;
+    c.send_message(&id, &say("history")).await.unwrap();
+    let seen = next_turn(c, &task, seen.last().unwrap().seq).await;
+    let turns = seen
+        .iter()
+        .filter(|a| matches!(a.kind, ActivityKind::YourTurn { .. }))
+        .count();
+    assert_eq!(turns, 1, "the queued message went straight in: {seen:#?}");
+    assert!(
+        seen.iter()
+            .any(|a| matches!(a.kind, ActivityKind::UserMessage { queued: true, .. }))
+    );
+    assert_eq!(messages(&seen), ["slow", "history 4"], "{seen:#?}");
+
+    // End: the task ends SUCCEEDED with the foreman's last message.
+    c.end_task(
+        &id,
+        &EndTask {
+            by: Some("tester".into()),
+        },
+    )
+    .await
+    .unwrap();
+    let (done, activity) = finish(c, &task).await;
+    assert_eq!(done.state, RunState::Succeeded, "{activity:#?}");
+    assert_eq!(done.runs[0].result.as_deref(), Some("history 4"));
+    assert!(activity.iter().any(|a| matches!(&a.kind,
+        ActivityKind::ConversationEnded { by, summary: None } if by == "tester")));
+    assert!(done.questions.iter().all(|q| !q.is_open()));
+    // An ended task takes no more messages.
+    let (code, _) = status(c.send_message(&id, &say("more")).await.unwrap_err());
+    assert_eq!(code, 409);
+
+    // A task aimed at another worker ends after its turn, as before.
+    let other = submit(c, f.path(), Some("helper"), "say: hi").await;
+    let (other, activity) = finish(c, &other).await;
+    assert_eq!(other.state, RunState::Succeeded);
+    assert!(!kinds(&activity).contains(&"your_turn".to_string()), "{activity:#?}");
+    ofrd.stop().await;
+}
+
+/// The foreman ends a conversation with `end_task`; End pressed while the
+/// foreman works ends it when the turn does.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_conversation_ends_by_end_task_or_end_during_a_turn() {
+    if !docker_available().await {
+        return;
+    }
+    let ofrd = Ofrd::start(&[]).await;
+    let c = &ofrd.client;
+    let f = basic("", "description: helps");
+    let task = submit(c, f.path(), None, "say: done\nend: fixed the login test").await;
+    let (done, activity) = finish(c, &task).await;
+    assert_eq!(done.state, RunState::Succeeded, "{activity:#?}");
+    assert_eq!(done.runs[0].result.as_deref(), Some("fixed the login test"));
+    assert!(activity.iter().any(|a| matches!(&a.kind,
+        ActivityKind::ConversationEnded { by, summary: Some(s) } if by == "foreman" && s == "fixed the login test")));
+    assert!(!kinds(&activity).contains(&"your_turn".to_string()));
+
+    let task = submit(c, f.path(), None, "sleep: 3\nsay: slow").await;
+    until(c, &task, 0, |a| matches!(a.kind, ActivityKind::HarnessStarted { .. })).await;
+    c.end_task(&task.id.to_string(), &EndTask::default()).await.unwrap();
+    let (done, activity) = finish(c, &task).await;
+    assert_eq!(done.state, RunState::Succeeded, "{activity:#?}");
+    assert!(!kinds(&activity).contains(&"your_turn".to_string()), "{activity:#?}");
+    assert!(kinds(&activity).contains(&"conversation_ended".to_string()));
+    ofrd.stop().await;
+}
+
+/// An idle conversation's sandbox sleeps: the container stops, and the next
+/// message starts it and resumes the session. After long enough with no
+/// message, the conversation ends SUCCEEDED.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_idle_conversation_sleeps_then_ends() {
+    if !docker_available().await {
+        return;
+    }
+    let ofrd = Ofrd::start_tuned(tempfile::tempdir().unwrap(), &[], STUB_LOGIN, |c| {
+        c.conversation_sleep = Duration::from_secs(2);
+        c.conversation_end = Duration::from_secs(8);
+    })
+    .await;
+    let c = &ofrd.client;
+    let f = basic("", "description: helps");
+    let task = submit(c, f.path(), None, "say: hi").await;
+    let id = task.id.to_string();
+    let label = format!("label=ofr.task={id}");
+    let seen = next_turn(c, &task, 0).await;
+    let slept = until(
+        c,
+        &task,
+        seen.last().unwrap().seq,
+        |a| matches!(&a.kind, ActivityKind::Notice { message } if message.contains("sleeps")),
+    )
+    .await;
+    assert_eq!(containers_running(&label).await, 0, "the sandbox should be stopped");
+    let all = tokio::process::Command::new("docker")
+        .args(["ps", "-aq", "--filter", &label])
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&all.stdout).lines().count(),
+        1,
+        "the sandbox should be kept"
+    );
+
+    c.send_message(&id, &say("history")).await.unwrap();
+    let seen = next_turn(c, &task, slept.last().unwrap().seq).await;
+    assert!(messages(&seen).contains(&"history 2".to_string()), "{seen:#?}");
+    assert_eq!(containers_running(&label).await, 1, "the sandbox should be awake");
+
+    // Nobody writes again: it sleeps, then ends.
+    let (done, activity) = {
+        let rest = until(
+            c,
+            &task,
+            seen.last().unwrap().seq,
+            |a| matches!(a.kind, ActivityKind::RunState { state, parent: None, .. } if state.is_final()),
+        )
+        .await;
+        (c.task(&id).await.unwrap(), rest)
+    };
+    assert_eq!(done.runs[0].state, RunState::Succeeded, "{activity:#?}");
+    assert!(activity.iter().any(|a| matches!(&a.kind,
+        ActivityKind::ConversationEnded { by, .. } if by == "idle")));
+    assert!(containers_gone(&label).await, "the sandbox was not removed");
+    ofrd.stop().await;
+}
+
+/// A conversation waiting for your turn survives a restart, and the next
+/// message resumes the foreman's session.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_conversation_survives_a_restart() {
+    if !docker_available().await {
+        return;
+    }
+    let ofrd = Ofrd::start(&[]).await;
+    let f = basic("", "description: helps");
+    let task = submit(&ofrd.client, f.path(), None, "say: hi").await;
+    let id = task.id.to_string();
+    let seen = next_turn(&ofrd.client, &task, 0).await;
+    ofrd.client.send_message(&id, &say("history")).await.unwrap();
+    next_turn(&ofrd.client, &task, seen.last().unwrap().seq).await;
+    let dir = ofrd.stop().await;
+
+    let ofrd = Ofrd::start_in(dir, &[], STUB_LOGIN).await;
+    let c = &ofrd.client;
+    let waiting = c.task(&id).await.unwrap();
+    assert_eq!(waiting.state, RunState::Blocked);
+    assert_eq!(waiting.questions.iter().filter(|q| q.is_open()).count(), 1);
+    c.send_message(&id, &say("history\nend: wrapped up")).await.unwrap();
+    let (done, activity) = finish(c, &task).await;
+    assert_eq!(done.state, RunState::Succeeded, "{activity:#?}");
+    assert!(messages(&activity).contains(&"history 3".to_string()), "{activity:#?}");
+    assert_eq!(done.runs[0].result.as_deref(), Some("wrapped up"));
+    // Nothing was recorded twice.
+    assert_eq!(
+        kinds(&activity).iter().filter(|k| *k == "your_turn").count(),
+        2,
+        "{activity:#?}"
+    );
     ofrd.stop().await;
 }

@@ -3,7 +3,8 @@
 //! Every run gets its own URL and a random bearer token, valid only while the
 //! run is in progress. The harness sees the server under the reserved name
 //! `ofr`. With a blueprint, the tools are `finish_stage` and `open_gate`, and
-//! core starts every child run (§5.2, §5.3); without one, `spawn_worker`.
+//! core starts every child run (§5.2, §5.3); without one, `spawn_worker`. The
+//! foreman of a conversation also gets `end_task` (ofr's choice).
 
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
@@ -41,6 +42,8 @@ pub(crate) struct RunControl {
     pub worker: String,
     /// Whether the factory has a blueprint, which decides the tool set.
     pub blueprint: bool,
+    /// The run is a conversation's foreman, so it gets `end_task`.
+    pub conversation: bool,
     /// Where the run is in the blueprint, shared with the scope driver.
     pub point: Arc<Mutex<Point>>,
 }
@@ -61,6 +64,10 @@ pub(crate) struct Point {
     pub drive: Option<Drive>,
     /// The edge named during the current turn.
     pub finished: Option<Finish>,
+    /// Set once the conversation is past any blueprint, so `end_task` may end it.
+    pub chat: bool,
+    /// The summary given to `end_task` during the current turn.
+    pub ended: Option<String>,
 }
 
 /// The edge choice a scope's worker owes.
@@ -170,6 +177,24 @@ impl Point {
             "Edge `{}` → `{to}` taken. End your turn now; ofr runs what comes next.",
             drive.from
         ))
+    }
+
+    fn end_task(&mut self, blueprint: bool, args: &serde_json::Map<String, Value>) -> Result<String, String> {
+        if blueprint && !self.chat {
+            return Err(
+                "the blueprint is still running: finish its stages first; you can end the task once \
+                        it has reached `end`"
+                    .into(),
+            );
+        }
+        let summary = args
+            .get("summary")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or("end_task needs `summary`: what was done, for the person")?;
+        self.ended = Some(summary.to_string());
+        Ok("The task ends when this turn does. End your turn now.".into())
     }
 
     fn open_gate(&mut self, args: &serde_json::Map<String, Value>) -> Result<String, String> {
@@ -383,6 +408,22 @@ fn open_gate_tool() -> Tool {
     )
 }
 
+fn end_task_tool() -> Tool {
+    Tool::new(
+        "end_task",
+        "End this task once the work is done and the person needs nothing more from you. Without it, the \
+         task stays open after your turn as a conversation, waiting for the person's next message.",
+        object_schema(json!({
+            "type": "object",
+            "properties": {
+                "summary": {"type": "string", "description": "What was done, in a few sentences, for the person."}
+            },
+            "required": ["summary"],
+            "additionalProperties": false
+        })),
+    )
+}
+
 fn tool_error(message: impl Into<String>) -> CallToolResponse {
     CallToolResult::error(vec![ContentBlock::text(message.into())]).into()
 }
@@ -400,11 +441,14 @@ impl ServerHandler for RunTools {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
-        let tools = if self.control.blueprint {
+        let mut tools = if self.control.blueprint {
             vec![finish_stage_tool(), open_gate_tool()]
         } else {
             vec![spawn_worker_tool()]
         };
+        if self.control.conversation {
+            tools.push(end_task_tool());
+        }
         Ok(ListToolsResult::with_all_items(tools))
     }
 
@@ -423,6 +467,18 @@ impl ServerHandler for RunTools {
                 } else {
                     point.open_gate(&args)
                 };
+                return Ok(match result {
+                    Ok(text) => CallToolResult::success(vec![ContentBlock::text(text)]).into(),
+                    Err(text) => tool_error(text),
+                });
+            }
+            "end_task" if self.control.conversation => {
+                let result = self
+                    .control
+                    .point
+                    .lock()
+                    .unwrap()
+                    .end_task(self.control.blueprint, &args);
                 return Ok(match result {
                     Ok(text) => CallToolResult::success(vec![ContentBlock::text(text)]).into(),
                     Err(text) => tool_error(text),

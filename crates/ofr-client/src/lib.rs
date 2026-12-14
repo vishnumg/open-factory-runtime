@@ -439,6 +439,27 @@ impl Client {
             .await
     }
 
+    /// `POST /v1/tasks/{id}/messages`: a person's next message to the foreman
+    /// of a conversation.
+    pub async fn send_message(&self, task: &str, message: &ofr_types::SendMessage) -> Result<TaskView> {
+        self.call(
+            Method::POST,
+            &format!("/v1/tasks/{}/messages", encode(task)),
+            Self::json(message),
+        )
+        .await
+    }
+
+    /// `POST /v1/tasks/{id}/end`: end a conversation; the task ends SUCCEEDED.
+    pub async fn end_task(&self, task: &str, end: &ofr_types::EndTask) -> Result<TaskView> {
+        self.call(
+            Method::POST,
+            &format!("/v1/tasks/{}/end", encode(task)),
+            Self::json(end),
+        )
+        .await
+    }
+
     /// `POST /v1/tasks/{id}/gates/{stage}/{gate}`: a person answers a gate.
     pub async fn answer_gate(&self, task: &str, stage: &str, gate: &str, answer: &Answer) -> Result<QuestionView> {
         self.call(

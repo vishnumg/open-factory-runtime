@@ -255,6 +255,20 @@ impl Runner for DockerRunner {
         }
     }
 
+    async fn stop(&self, id: &str) -> anyhow::Result<()> {
+        match self
+            .docker
+            .stop_container(id, None::<bollard::query_parameters::StopContainerOptions>)
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(bollard::errors::Error::DockerResponseServerError {
+                status_code: 304 | 404, ..
+            }) => Ok(()),
+            Err(e) => Err(e).context("stopping the container"),
+        }
+    }
+
     async fn cleanup(&self, keep: &[String]) -> anyhow::Result<()> {
         let options = ListContainersOptions {
             all: true,

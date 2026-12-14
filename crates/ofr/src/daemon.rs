@@ -13,7 +13,7 @@ use futures::StreamExt;
 use ofr_client::{ActivityQuery, Client, Error, Host, TaskQuery};
 use ofr_types::{
     Activity, ActivityKind, Answer, AutomationView, DeliveryOutcome, DeliveryView, FactoryView, FireAutomation,
-    QuestionView, RunId, RunState, SubmitTask, Target, TaskView,
+    QuestionKind, QuestionView, RunId, RunState, SubmitTask, Target, TaskView,
 };
 use serde_json::json;
 use tokio::io::AsyncBufReadExt;
@@ -470,7 +470,7 @@ pub async fn answer(
     let open: Vec<&QuestionView> = task
         .questions
         .iter()
-        .filter(|q| q.is_open())
+        .filter(|q| q.is_open() && q.kind != QuestionKind::Reply)
         .filter(|q| stage.is_none_or(|s| q.stage == s))
         .filter(|q| gate.is_none_or(|g| q.gate.as_deref() == Some(g)))
         .collect();
@@ -518,6 +518,45 @@ pub async fn answer(
         }
         Err(e) => ctx.api_fail(&e),
     }
+}
+
+pub async fn say(ctx: &Ctx, id: &str, text: &str, by: Option<&str>) -> u8 {
+    let client = match connect(ctx).await {
+        Ok(c) => c,
+        Err(e) => return ctx.fail(&e),
+    };
+    let body = ofr_types::SendMessage {
+        text: text.to_string(),
+        by: answerer(by),
+    };
+    match client.send_message(id, &body).await {
+        Ok(task) if ctx.json => println!("{}", serde_json::to_string(&task).unwrap()),
+        Ok(task) => println!(
+            "sent to the foreman of task {} (if it is working, it gets the message when its turn ends); \
+             follow it with `ofr attach {}`",
+            task.id.short(),
+            task.id.short()
+        ),
+        Err(e) => return ctx.api_fail(&e),
+    }
+    OK
+}
+
+pub async fn end(ctx: &Ctx, id: &str, by: Option<&str>) -> u8 {
+    let client = match connect(ctx).await {
+        Ok(c) => c,
+        Err(e) => return ctx.fail(&e),
+    };
+    let body = ofr_types::EndTask { by: answerer(by) };
+    match client.end_task(id, &body).await {
+        Ok(task) if ctx.json => println!("{}", serde_json::to_string(&task).unwrap()),
+        Ok(task) => println!(
+            "ending task {} (if the foreman is working, when its turn ends)",
+            task.id.short()
+        ),
+        Err(e) => return ctx.api_fail(&e),
+    }
+    OK
 }
 
 pub async fn cancel(ctx: &Ctx, id: &str) -> u8 {
@@ -655,7 +694,15 @@ async fn follow(ctx: &Ctx, client: &Client, task: &TaskView) -> u8 {
                         ActivityKind::DecisionAsked { question, stage, prompt } => {
                             open.push(question_of(&a, *question, stage, None, prompt));
                         }
+                        ActivityKind::YourTurn { question, message } => {
+                            let mut q = question_of(&a, *question, "", None, message);
+                            q.kind = QuestionKind::Reply;
+                            open.push(q);
+                        }
                         ActivityKind::Answered { question, .. } => open.retain(|q| q.id != *question),
+                        ActivityKind::UserMessage { queued: false, .. } | ActivityKind::ConversationEnded { .. } => {
+                            open.retain(|q| q.kind != QuestionKind::Reply);
+                        }
                         ActivityKind::RunState { state, .. } if a.run == root && state.is_final() => {
                             return if *state == RunState::Succeeded { OK } else { NOT_OK };
                         }
@@ -663,6 +710,9 @@ async fn follow(ctx: &Ctx, client: &Client, task: &TaskView) -> u8 {
                     }
                     if interactive && !open.is_empty() && matches!(a.kind, ActivityKind::GateOpened { .. } | ActivityKind::DecisionAsked { .. }) {
                         eprintln!("type the answer to {} and press Enter:", describe(&open[0]));
+                    }
+                    if interactive && matches!(a.kind, ActivityKind::YourTurn { .. }) {
+                        eprintln!("your turn: type your message and press Enter (`ofr end {short}` ends the task)");
                     }
                 }
                 Some(Err(e)) => return ctx.fail(&e.to_string()),
@@ -674,7 +724,13 @@ async fn follow(ctx: &Ctx, client: &Client, task: &TaskView) -> u8 {
                 if line.is_empty() {
                     continue;
                 }
-                if let Err(e) = post_answer(client, &task.id.to_string(), &open[0], line, None).await {
+                let sent = if open[0].kind == QuestionKind::Reply {
+                    let body = ofr_types::SendMessage { text: line.to_string(), by: answerer(None) };
+                    client.send_message(&task.id.to_string(), &body).await.map(|_| ())
+                } else {
+                    post_answer(client, &task.id.to_string(), &open[0], line, None).await.map(|_| ())
+                };
+                if let Err(e) = sent {
                     eprintln!("error: {e}");
                 }
             }
@@ -702,6 +758,11 @@ fn question_of(
         id,
         task: a.task,
         run: a.run.unwrap_or_default(),
+        kind: if gate.is_some() {
+            QuestionKind::Gate
+        } else {
+            QuestionKind::Decision
+        },
         stage: stage.to_string(),
         gate: gate.cloned(),
         prompt: prompt.to_string(),
@@ -850,6 +911,28 @@ impl Printer {
                 prompt.trim(),
                 self.task
             ),
+            ActivityKind::YourTurn { .. } => self.bold("your turn"),
+            ActivityKind::UserMessage { text, by, queued } => format!(
+                "{}{}: {}",
+                self.bold(&format!("message from {}", by.as_deref().unwrap_or("you"))),
+                if *queued {
+                    self.dim(" (for the foreman's next turn)")
+                } else {
+                    String::new()
+                },
+                text.trim()
+            ),
+            ActivityKind::ConversationEnded { by, summary } => {
+                let who = match by.as_str() {
+                    "foreman" => "the foreman ended the task".to_string(),
+                    "idle" => "nobody wrote for too long, so the task ended".to_string(),
+                    b => format!("{b} ended the task"),
+                };
+                match summary {
+                    Some(s) => format!("{}: {}", self.bold(&who), s.trim()),
+                    None => self.bold(&who),
+                }
+            }
             ActivityKind::Answered { gate, answer, by, .. } => format!(
                 "answered{}{}: {}",
                 gate.as_ref().map(|g| format!(" gate {g}")).unwrap_or_default(),

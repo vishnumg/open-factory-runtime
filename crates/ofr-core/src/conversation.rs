@@ -6,12 +6,15 @@
 //! posts and reactions there, in order: 👀 when it starts, each gate and
 //! question, answers given elsewhere, and the result or the reason it ended.
 //! Replies in the thread answer its open questions through the same path as
-//! `ofr answer`. Tasks started anywhere else post nothing.
+//! `ofr answer`. In a conversation with the foreman, its messages are posted
+//! and every other reply is your next message, as with `ofr say`. Tasks
+//! started anywhere else post nothing.
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use ofr_types::{ActivityKind, Answer, RunState, TaskId, ThreadRef};
+use ofr_types::{ActivityKind, Answer, QuestionKind, RunState, SendMessage, TaskId, ThreadRef};
 use tokio::sync::mpsc;
 
 use crate::adapters::{Integration, Secrets, Store};
@@ -36,6 +39,9 @@ enum Out {
 pub(crate) struct Outbox {
     pub thread: ThreadRef,
     tx: mpsc::UnboundedSender<Out>,
+    /// A person ended the conversation, so the result, already posted as the
+    /// foreman's last message, is not posted again.
+    ended_by_person: AtomicBool,
 }
 
 impl Outbox {
@@ -78,7 +84,11 @@ impl Outbox {
                 }
             }
         });
-        Some(Self { thread, tx })
+        Some(Self {
+            thread,
+            tx,
+            ended_by_person: AtomicBool::new(false),
+        })
     }
 
     fn send(&self, out: Out) {
@@ -134,6 +144,26 @@ impl Outbox {
                 let by = by.as_deref().unwrap_or("someone");
                 self.post(format!("_{what} was answered by {by}:_ {answer}"));
             }
+            ActivityKind::YourTurn { message, .. } => {
+                let text = if message.trim().is_empty() {
+                    "Your turn."
+                } else {
+                    message.as_str()
+                };
+                self.post(cut(text));
+            }
+            ActivityKind::UserMessage { text, by, .. } if !by.as_deref().is_some_and(|b| b.starts_with("slack:")) => {
+                let by = by.as_deref().unwrap_or("someone");
+                self.post(cut(&format!("_{by} wrote:_ {text}")));
+            }
+            ActivityKind::ConversationEnded { by, .. } if by != "foreman" => {
+                self.ended_by_person.store(true, Ordering::SeqCst);
+                self.post(if by == crate::chat::IDLE {
+                    "_Nobody wrote for a while, so the task ended._".to_string()
+                } else {
+                    format!("_{by} ended the task._")
+                });
+            }
             ActivityKind::RunState {
                 state,
                 parent: None,
@@ -143,7 +173,9 @@ impl Outbox {
                 let message = self.thread.message.clone();
                 if *state == RunState::Succeeded {
                     self.react(&message, "white_check_mark");
-                    self.send(Out::Result);
+                    if !self.ended_by_person.load(Ordering::SeqCst) {
+                        self.send(Out::Result);
+                    }
                 } else {
                     self.react(&message, "x");
                     let why = reason.as_deref().map(|r| format!(": {r}")).unwrap_or_default();
@@ -178,8 +210,9 @@ fn without_mentions(text: &str) -> &str {
 
 impl Runtime {
     /// Take a reply in a thread as the answer to an open question of a task
-    /// that started there. `None` when no task in the thread waits for an
-    /// answer, so the reply is an ordinary event; otherwise what happened.
+    /// that started there, or else as the next message of a conversation
+    /// there. `None` when no task in the thread takes it, so the reply is an
+    /// ordinary event; otherwise what happened.
     pub(crate) fn answer_from_thread(&self, factory: &str, thread: &ThreadRef, reply: &Reply) -> Option<String> {
         let key = (factory.to_string(), thread.channel.clone(), thread.thread.clone());
         let ids = self
@@ -192,22 +225,46 @@ impl Runtime {
             .unwrap_or_default();
         let mut open = vec![];
         let mut outbox = None;
+        let mut chat = None;
         for id in ids {
             let Some(ctx) = self.inner.task_ctx(id) else { continue };
             let Ok(Some(task)) = self.inner.adapters.store.task(id) else {
                 continue;
             };
-            for q in task.questions.into_iter().filter(|q| q.is_open()) {
+            for q in task
+                .questions
+                .into_iter()
+                .filter(|q| q.is_open() && q.kind != QuestionKind::Reply)
+            {
                 open.push((id, q));
+            }
+            if ctx.conversation {
+                chat = Some(id);
             }
             outbox = outbox.or(Some(ctx));
         }
         let ctx = outbox?;
-        if open.is_empty() {
-            return None;
-        }
         let out = ctx.outbox.as_ref()?;
         let text = without_mentions(&reply.text);
+        let by = format!("slack:{}", reply.user);
+        if open.is_empty() {
+            // The next message of the conversation in the thread, if any.
+            let task = chat?;
+            if text.is_empty() {
+                return Some("the reply is empty".into());
+            }
+            let message = SendMessage {
+                text: text.to_string(),
+                by: Some(by),
+            };
+            return Some(match self.message(&task.to_string(), message) {
+                Ok(_) => {
+                    out.react(&reply.message, "eyes");
+                    format!("sent to the foreman of task {}", task.short())
+                }
+                Err(e) => format!("could not send to the foreman: {e}"),
+            });
+        }
         let name = |q: &ofr_types::QuestionView| q.gate.clone().unwrap_or_else(|| q.stage.clone());
         // "approve-plan: yes" names the question; with one open, any reply answers it.
         let named = text.split_once(':').and_then(|(n, rest)| {
@@ -231,7 +288,6 @@ impl Runtime {
         if answer.is_empty() {
             return Some("the reply is empty".into());
         }
-        let by = format!("slack:{}", reply.user);
         match self.answer(
             &task.to_string(),
             &q.stage,

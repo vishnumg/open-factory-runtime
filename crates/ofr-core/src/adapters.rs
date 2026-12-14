@@ -179,6 +179,11 @@ pub trait Runner: Send + Sync {
     async fn attach(&self, id: &str) -> Result<Arc<dyn Sandbox>, String>;
     /// Remove a sandbox by its id, if it still exists.
     async fn remove(&self, id: &str) -> anyhow::Result<()>;
+    /// Stop a sandbox but keep it, to [`Runner::attach`] later: an idle
+    /// conversation's sandbox sleeps. Runners that cannot stop one keep it running.
+    async fn stop(&self, _id: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
     /// Remove sandboxes an earlier ofrd left behind, except those in `keep`,
     /// which tasks being recovered still use.
     async fn cleanup(&self, keep: &[String]) -> anyhow::Result<()>;

@@ -108,6 +108,16 @@ answers, such as `--by "claude for vishnu"`.
 When no edge's condition holds, the worker asks you instead of guessing, and
 `ofr answer` replies the same way.
 
+A task the foreman runs, started with `ofr run` or in a Slack thread, is a
+conversation: after the foreman's turn (or, with a blueprint, once the blueprint
+reaches `end`) the task waits for you, "your turn", with the foreman's message.
+Type your next message in the terminal, or send it with `ofr say TASK "text"`; it
+continues the same session in the same sandbox. A message sent while the foreman
+works goes in when its turn ends. `ofr end TASK` ends the conversation, and the
+foreman can end it with its `end_task` tool; both end the task SUCCEEDED. Tasks
+aimed at another worker, and tasks from schedules, webhooks and forge events, end
+after their turn as before.
+
 Other commands: `ofr ps` lists unfinished tasks, newest first (`-a` for all,
 `--factory NAME` for one factory), `ofr attach TASK` follows a task from its start, `ofr cancel TASK`
 cancels it (a unique prefix of the id is enough), and `ofr factory add DIR` and
@@ -254,6 +264,9 @@ api_token_secret = "OFRD_API_TOKEN"       # env var holding the bearer token; re
 api_tls_cert = "/etc/ofr/cert.pem"        # with api_tls_key: TLS; required for a non-loopback api_listen
 api_tls_key = "/etc/ofr/key.pem"
 api_cors_origins = ["http://localhost:5173"]  # browser apps allowed to call it; default none
+
+conversation_sleep_minutes = 30           # an idle conversation's sandbox stops; your next message wakes it
+conversation_end_days = 7                 # an idle conversation ends SUCCEEDED
 
 [forges.github]
 token_secret = "GITHUB_TOKEN"             # the secret that clones private repositories
@@ -426,6 +439,23 @@ Running choices (phase 2):
     still answers there. Anyone who can reply in the thread can answer, recorded
     as `slack:<user id>`; per-factory approvers are on the later list. An answer
     given with `ofr answer` is posted in the thread too.
+- **Conversations with the foreman** (the spec has no follow-ups; Warp's
+  follow-ups continue the same conversation):
+  - A task is a conversation when the foreman runs it and a person can reply:
+    started by hand, or by an automation in a chat thread. After each of the
+    foreman's turns, or after its blueprint reaches `end`, the root run is BLOCKED
+    on a question of kind `reply` whose prompt is the foreman's message.
+  - `POST /v1/tasks/{id}/messages {text, by}` answers it and is the next turn in
+    the same session. While the foreman works, a message waits and goes in when
+    its turn ends; several go in together.
+  - The foreman ends the task with the `end_task` tool (its summary becomes the
+    result); `POST /v1/tasks/{id}/end` ends it at once, or when the current turn
+    ends. Both end SUCCEEDED; cancel still cancels.
+  - After `conversation_sleep_minutes` with no message the session ends and the
+    container stops (kept); the next message starts it and resumes the session.
+    After `conversation_end_days` the task ends SUCCEEDED.
+  - In a Slack thread, the foreman's messages are posted there, and a reply that
+    answers no open gate is the next message.
 - **Restart recovery** (the spec and Warp's docs are silent, beyond Warp ending
   an infrastructure-killed task as ERROR, not retryable):
   - Each task keeps a journal of the steps whose outcome came from outside:

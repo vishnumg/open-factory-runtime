@@ -12,8 +12,8 @@ use jiff::Timestamp;
 use ofr_ofs::RunSpec;
 use ofr_ofs::model::{AuthSource, InstanceShape, LinuxPlatform, Os, Platform, RunnerFile};
 use ofr_types::{
-    ACTIVITY_SCHEMA, Activity, ActivityKind, Answer, FactoryView, QuestionId, QuestionView, RunId, RunState, RunView,
-    SubmitTask, TaskId, TaskView,
+    ACTIVITY_SCHEMA, Activity, ActivityKind, Answer, EndTask, FactoryView, QuestionId, QuestionKind, QuestionView,
+    RunId, RunState, RunView, SendMessage, SubmitTask, TaskId, TaskView,
 };
 use serde_json::{Map, Value};
 use tokio::sync::broadcast;
@@ -38,6 +38,11 @@ pub struct RuntimeConfig {
     pub control_listen: Option<SocketAddr>,
     /// The name sandboxes use for the control server's host. `None` asks the runner.
     pub control_host: Option<String>,
+    /// How long a conversation waits for your message before its sandbox
+    /// sleeps (stopped, kept; the next message wakes it).
+    pub conversation_sleep: std::time::Duration,
+    /// How long a conversation waits for your message before it ends.
+    pub conversation_end: std::time::Duration,
 }
 
 impl Default for RuntimeConfig {
@@ -47,6 +52,8 @@ impl Default for RuntimeConfig {
             default_image: "ubuntu:24.04".into(),
             control_listen: None,
             control_host: None,
+            conversation_sleep: std::time::Duration::from_secs(30 * 60),
+            conversation_end: std::time::Duration::from_secs(7 * 24 * 3600),
         }
     }
 }
@@ -131,7 +138,7 @@ pub(crate) struct TaskCtx {
     pub waiters: Mutex<HashMap<QuestionId, tokio::sync::oneshot::Sender<QuestionView>>>,
     /// After a restart, answers to questions that were open, taken before
     /// replay reaches them, so a person can answer as soon as ofrd is up.
-    early: Mutex<HashMap<QuestionId, tokio::sync::oneshot::Receiver<QuestionView>>>,
+    pub(crate) early: Mutex<HashMap<QuestionId, tokio::sync::oneshot::Receiver<QuestionView>>>,
     /// The innermost blueprint stage, and its displayName.
     pub position: Mutex<(Option<String>, Option<String>)>,
     /// Repositories requested at launch, or by the automation that started
@@ -151,6 +158,13 @@ pub(crate) struct TaskCtx {
     pub outbox: Option<crate::conversation::Outbox>,
     /// The task's flow, aborted when ofrd stops while the task waits.
     flow: Mutex<Option<tokio::task::AbortHandle>>,
+    /// The task is a conversation with the foreman: it waits for your next
+    /// message after each of the foreman's turns (ofr's choice).
+    pub conversation: bool,
+    /// Messages sent while the foreman was working, for its next turn.
+    pub inbox: Mutex<Vec<(String, Option<String>)>>,
+    /// Set when a person ends the conversation, with who did.
+    pub end_requested: Mutex<Option<Option<String>>>,
 }
 
 impl TaskCtx {
@@ -224,8 +238,8 @@ pub(crate) struct Start {
 
 pub(crate) struct Inner {
     pub adapters: Adapters,
-    config: RuntimeConfig,
-    control: Arc<ControlServer>,
+    pub(crate) config: RuntimeConfig,
+    pub(crate) control: Arc<ControlServer>,
     pub factories: RwLock<HashMap<String, Arc<LoadedFactory>>>,
     /// Schedules by factory, automation and schedule name, with their next fire.
     pub schedules: Mutex<HashMap<crate::automations::ScheduleKey, crate::automations::ScheduleState>>,
@@ -564,6 +578,7 @@ impl Runtime {
         store.put_recovery(task_id, &serde_json::to_value(&recovery).map_err(anyhow::Error::from)?)?;
 
         let thread = request.trigger.as_ref().and_then(|t| t.thread.clone());
+        let conversation = is_conversation(loaded, &worker, request.trigger.as_ref());
         let ctx = new_ctx(
             &self.inner,
             task_id,
@@ -572,6 +587,7 @@ impl Runtime {
             request.root_spec,
             request.payload,
             thread,
+            conversation,
         );
         self.inner.tasks.lock().unwrap().insert(task_id, ctx.clone());
         emit(
@@ -631,7 +647,8 @@ impl Runtime {
             .trigger
             .as_ref()
             .and_then(|t| loaded.factory.automation_run_spec(&t.automation));
-        let (_, entry) = plan(&loaded, &task.target, &task.prompt).map_err(|e| e.to_string())?;
+        let (worker, entry) = plan(&loaded, &task.target, &task.prompt).map_err(|e| e.to_string())?;
+        let conversation = is_conversation(&loaded, &worker, task.trigger.as_ref());
         let root = task
             .runs
             .iter()
@@ -649,6 +666,7 @@ impl Runtime {
             root_spec,
             recovery.payload,
             thread,
+            conversation,
         );
         *ctx.journal_sandboxes.lock().unwrap() = crate::journal::sandboxes(steps.iter().map(|(_, s)| s));
         for q in task.questions.iter().filter(|q| q.is_open()) {
@@ -684,7 +702,7 @@ impl Runtime {
         let open = task
             .questions
             .iter()
-            .find(|q| q.is_open() && q.stage == stage && q.gate.as_deref() == gate)
+            .find(|q| q.is_open() && q.kind != QuestionKind::Reply && q.stage == stage && q.gate.as_deref() == gate)
             .cloned();
         let Some(mut q) = open else {
             // 404 for what the blueprint lacks, 409 for what is not waiting.
@@ -734,6 +752,116 @@ impl Runtime {
         );
         let _ = waiter.send(q.clone());
         Ok(q)
+    }
+
+    /// A person's message to the foreman of a conversation: the answer to
+    /// "your turn", or, while the foreman works, its next turn.
+    pub fn message(&self, id: &str, message: SendMessage) -> Result<TaskView, RuntimeError> {
+        let id = self.resolve_task(id)?;
+        let text = message.text.trim().to_string();
+        if text.is_empty() {
+            return Err(RuntimeError::Invalid("the message is empty".into()));
+        }
+        let by = message.by.filter(|b| !b.trim().is_empty());
+        let ctx = self.conversation(id)?;
+        if ctx.end_requested.lock().unwrap().is_some() {
+            return Err(RuntimeError::Conflict(format!("task {} is ending", id.short())));
+        }
+        let root = self
+            .task(&id.to_string())?
+            .runs
+            .into_iter()
+            .find(|r| r.parent.is_none());
+        let open = self.open_reply(id)?;
+        let waiter = open.as_ref().and_then(|q| ctx.waiters.lock().unwrap().remove(&q.id));
+        match (open, waiter) {
+            (Some(mut q), Some(waiter)) => {
+                q.answer = Some(text.clone());
+                q.answered_by = by.clone();
+                q.answered_at = Some(Timestamp::now());
+                self.inner.adapters.store.put_question(&q)?;
+                emit(
+                    &self.inner,
+                    &ctx,
+                    Some(q.run),
+                    ActivityKind::UserMessage {
+                        text,
+                        by,
+                        queued: false,
+                    },
+                );
+                let _ = waiter.send(q);
+            }
+            _ => {
+                ctx.inbox.lock().unwrap().push((text.clone(), by.clone()));
+                emit(
+                    &self.inner,
+                    &ctx,
+                    root.map(|r| r.id),
+                    ActivityKind::UserMessage { text, by, queued: true },
+                );
+            }
+        }
+        self.task(&id.to_string())
+    }
+
+    /// End a conversation: now if it waits for your turn, else when the
+    /// foreman's turn ends. The task ends SUCCEEDED.
+    pub fn end(&self, id: &str, end: EndTask) -> Result<TaskView, RuntimeError> {
+        let id = self.resolve_task(id)?;
+        let by = end
+            .by
+            .filter(|b| !b.trim().is_empty())
+            .unwrap_or_else(|| "a person".into());
+        let ctx = self.conversation(id)?;
+        let open = self.open_reply(id)?;
+        let waiter = open.as_ref().and_then(|q| ctx.waiters.lock().unwrap().remove(&q.id));
+        match (open, waiter) {
+            (Some(mut q), Some(waiter)) => {
+                // Marks the task as ending, so no message is taken meanwhile.
+                *ctx.end_requested.lock().unwrap() = Some(Some(by.clone()));
+                q.answer = Some(String::new());
+                q.answered_by = Some(by);
+                q.answered_at = Some(Timestamp::now());
+                self.inner.adapters.store.put_question(&q)?;
+                let _ = waiter.send(q);
+            }
+            _ => *ctx.end_requested.lock().unwrap() = Some(Some(by)),
+        }
+        self.task(&id.to_string())
+    }
+
+    /// A live conversation task.
+    fn conversation(&self, id: TaskId) -> Result<Arc<TaskCtx>, RuntimeError> {
+        let task = self.task(&id.to_string())?;
+        let root_ended = task.runs.iter().any(|r| r.parent.is_none() && r.state.is_final());
+        if task.state.is_final() || root_ended {
+            return Err(RuntimeError::Conflict(format!(
+                "task {} already ended {}",
+                id.short(),
+                task.state
+            )));
+        }
+        match self.inner.task_ctx(id) {
+            Some(ctx) if ctx.conversation => Ok(ctx),
+            Some(_) => Err(RuntimeError::Conflict(format!(
+                "task {} is not a conversation: only tasks the foreman runs, started by hand or in a thread, are",
+                id.short()
+            ))),
+            None => Err(RuntimeError::Conflict(format!(
+                "task {} is not running in this ofrd yet; try again in a moment",
+                id.short()
+            ))),
+        }
+    }
+
+    /// The task's open "your turn", if it waits for one.
+    fn open_reply(&self, id: TaskId) -> Result<Option<QuestionView>, RuntimeError> {
+        Ok(self
+            .task(&id.to_string())?
+            .questions
+            .into_iter()
+            .find(|q| q.is_open() && q.kind == QuestionKind::Reply))
     }
 
     /// A task by id, or by a unique prefix of its hex form.
@@ -915,6 +1043,7 @@ fn plan(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn new_ctx(
     inner: &Inner,
     id: TaskId,
@@ -923,6 +1052,7 @@ fn new_ctx(
     root_spec: Option<RunSpec>,
     payload: Option<Value>,
     thread: Option<ofr_types::ThreadRef>,
+    conversation: bool,
 ) -> Arc<TaskCtx> {
     let outbox = thread.and_then(|t| {
         crate::conversation::Outbox::open(
@@ -958,7 +1088,17 @@ fn new_ctx(
         journal_sandboxes: Mutex::new(vec![]),
         active: AtomicUsize::new(0),
         flow: Mutex::new(None),
+        conversation,
+        inbox: Mutex::new(vec![]),
+        end_requested: Mutex::new(None),
     })
+}
+
+/// Whether a task is a conversation with the foreman: the foreman runs it, and
+/// a person can reply, because it was started by hand or in a chat thread.
+/// Tasks from schedules, webhooks and forge events end after their turn (ofr's choice).
+fn is_conversation(loaded: &LoadedFactory, worker: &str, trigger: Option<&ofr_types::TriggerView>) -> bool {
+    worker == loaded.view.foreman && trigger.is_none_or(|t| t.thread.is_some())
 }
 
 /// Run a task to its end, then record that and release its sandboxes.
@@ -970,7 +1110,20 @@ fn spawn_flow(inner: &Arc<Inner>, ctx: Arc<TaskCtx>, root: RunView, entry: Optio
             Some(entry) => crate::scope::run_task(&inner, &ctx, root, entry).await,
             None => {
                 let spec = ctx.run_spec(&root.worker);
-                execute_run(&inner, &ctx, root, spec, &prompt).await
+                if ctx.conversation {
+                    match open_run(&inner, &ctx, root, &spec).await {
+                        Err(run) => *run,
+                        Ok(mut live) => {
+                            let r = match send(&inner, &ctx, &mut live, &prompt).await {
+                                Ok(_) => crate::chat::converse(&inner, &ctx, &mut live).await,
+                                Err(stop) => Err(stop),
+                            };
+                            close_run(&inner, &ctx, live, r).await
+                        }
+                    }
+                } else {
+                    execute_run(&inner, &ctx, root, spec, &prompt).await
+                }
             }
         };
         ctx.go_live();
@@ -1372,12 +1525,40 @@ pub(crate) struct Live {
     pub run: RunView,
     session: Option<Box<dyn Session>>,
     /// The sandbox and session to resume before the next turn.
-    resume: Option<Resume>,
+    pub(crate) resume: Option<Resume>,
+    /// Where the session lives, to resume it after its sandbox slept.
+    pub(crate) home: Option<Resume>,
     pub point: Arc<Mutex<Point>>,
 }
 
-/// Where a run's session lives, to resume it after a restart.
-struct Resume {
+impl Live {
+    /// Whether the run's harness session is running.
+    pub fn awake(&self) -> bool {
+        self.session.is_some()
+    }
+
+    /// End the session and stop its sandbox, keeping both to resume on the
+    /// next turn. Returns the sandbox's id.
+    pub(crate) async fn sleep(&mut self, inner: &Inner, ctx: &TaskCtx) -> Option<String> {
+        let home = self.home.clone()?;
+        let session = self.session.take()?;
+        session.close().await;
+        inner.control.close(self.run.id);
+        ctx.sandboxes.lock().unwrap().retain(|s| s.id() != home.sandbox);
+        // Removed with the task's other sandboxes if the task ends asleep.
+        ctx.journal_sandboxes.lock().unwrap().push(home.sandbox.clone());
+        if let Err(e) = inner.adapters.runner.stop(&home.sandbox).await {
+            tracing::warn!(task = %ctx.id, error = %format!("{e:#}"), "could not stop a sandbox");
+        }
+        let id = home.sandbox.clone();
+        self.resume = Some(home);
+        Some(id)
+    }
+}
+
+/// Where a run's session lives, to resume it after a restart or a sleep.
+#[derive(Clone)]
+pub(crate) struct Resume {
     spec: RunSpec,
     sandbox: String,
     user: AgentUser,
@@ -1385,7 +1566,7 @@ struct Resume {
 }
 
 /// A journal that does not match the task's course.
-fn off_course(ctx: &TaskCtx, step: Option<Step>, expected: &str) -> Stop {
+pub(crate) fn off_course(ctx: &TaskCtx, step: Option<Step>, expected: &str) -> Stop {
     ctx.go_live();
     Stop::error(format!(
         "could not continue after ofrd restarted: the journal has {step:?} where {expected} was expected"
@@ -1405,6 +1586,7 @@ pub(crate) async fn open_run(
         run,
         session: None,
         resume: None,
+        home: None,
         point: point.clone(),
     };
     if ctx.replaying() {
@@ -1425,12 +1607,14 @@ pub(crate) async fn open_run(
                             stored.state = RunState::Inprogress;
                         }
                         let mut l = live(stored);
-                        l.resume = Some(Resume {
+                        let home = Resume {
                             spec: spec.clone(),
                             sandbox,
                             user,
                             workdir,
-                        });
+                        };
+                        l.resume = Some(home.clone());
+                        l.home = Some(home);
                         return Ok(l);
                     }
                     Some(Step::OpenFailed { .. }) => return Err(Box::new(stored)),
@@ -1474,8 +1658,18 @@ pub(crate) async fn open_run(
     match opened {
         Ok((session, opened)) => {
             record(inner, ctx, run.id, &opened);
+            let home = match &opened {
+                Step::Opened { sandbox, user, workdir } => Some(Resume {
+                    spec: spec.clone(),
+                    sandbox: sandbox.clone(),
+                    user: user.clone(),
+                    workdir: workdir.clone(),
+                }),
+                _ => None,
+            };
             Ok(Live {
                 session: Some(session),
+                home,
                 ..live(run)
             })
         }
@@ -1512,9 +1706,11 @@ pub(crate) async fn send(
                     cost_usd,
                     finished,
                     opened,
+                    ended,
                 }) => {
                     // What the agent did through the control server, again.
                     let mut p = live.point.lock().unwrap();
+                    p.ended = ended;
                     for (gate, note) in opened {
                         p.answered.remove(&gate);
                         p.open.push(gate.clone());
@@ -1570,6 +1766,7 @@ pub(crate) async fn send(
                         cost_usd: o.cost_usd,
                         finished: p.finished.clone(),
                         opened: p.opened.clone(),
+                        ended: p.ended.clone(),
                     }
                 }
                 Err(stop) => Step::TurnFailed {
@@ -1836,7 +2033,8 @@ async fn resume(
         .runner
         .attach(&r.sandbox)
         .await
-        .map_err(|e| Stop::error(format!("could not continue after ofrd restarted: {e}")))?;
+        .map_err(|e| Stop::error(format!("could not resume the run's sandbox: {e}")))?;
+    ctx.journal_sandboxes.lock().unwrap().retain(|id| id != sandbox.id());
     ctx.sandboxes.lock().unwrap().push(sandbox.clone());
     start_session(inner, ctx, run, &r.spec, c, sandbox, r.user, r.workdir, point, true).await
 }
@@ -2024,6 +2222,7 @@ async fn start_session(
             run: run.id,
             worker: run.worker.clone(),
             blueprint: ctx.factory.factory.manifest().blueprint.is_some(),
+            conversation: ctx.conversation && run.parent.is_none(),
             point,
         },
     );

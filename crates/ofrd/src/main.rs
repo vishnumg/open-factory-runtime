@@ -75,6 +75,7 @@ async fn run(config: Config) -> anyhow::Result<()> {
     let _lock = ofrd::lock_data_dir(&config.data_dir())?;
     let socket = config.socket();
     let listener = ofrd::bind_socket(&socket).await?;
+    let ingress = ofrd::bind_ingress(&config).await?;
     let runtime = ofrd::runtime(&config).await?;
     tracing::info!(socket = %socket.display(), "ofrd listening");
     let shutdown = async {
@@ -85,7 +86,7 @@ async fn run(config: Config) -> anyhow::Result<()> {
         }
         tracing::info!("shutting down");
     };
-    let result = ofrd::serve(runtime, listener, shutdown).await;
+    let result = ofrd::serve(runtime, listener, ingress, shutdown).await;
     let _ = std::fs::remove_file(&socket);
     result
 }

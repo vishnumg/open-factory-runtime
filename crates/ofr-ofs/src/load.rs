@@ -160,6 +160,12 @@ impl Factory {
         format!("{file}:{}", self.pos(file, pointer).line)
     }
 
+    /// An error at `pointer` in `file`, for checks the runtime adds on top of
+    /// the spec's own, such as its event catalogs (§5.4).
+    pub fn error_at(&self, file: &str, pointer: &str, rule: &str, message: impl Into<String>) -> Diagnostic {
+        Diagnostic::error(file, rule, message).at(self.pos(file, pointer))
+    }
+
     pub fn manifest(&self) -> &FactoryFile {
         self.manifest.as_ref().expect("a valid factory has a manifest")
     }

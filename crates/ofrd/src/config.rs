@@ -54,6 +54,12 @@ pub struct Config {
     pub control_host: Option<String>,
     /// Code forges. Default: `github`, with the `GITHUB_TOKEN` secret when set.
     pub forges: Option<Forges>,
+    /// Where the ingress listener accepts webhook deliveries (§5.6), such as
+    /// `127.0.0.1:8088`. Off when absent. It serves only `/hooks/...`, never `/v1`.
+    pub ingress_listen: Option<SocketAddr>,
+    /// The public base URL senders use to reach the ingress, such as a tunnel's
+    /// `https://ofr.example.com`. Default: `http://` and `ingress_listen`.
+    pub ingress_url: Option<String>,
 }
 
 fn home() -> PathBuf {
@@ -93,6 +99,14 @@ impl Config {
 
     pub fn parse(text: &str) -> anyhow::Result<Self> {
         let config: Self = toml::from_str(text).map_err(|e| anyhow!("{}", e.to_string().trim_end()))?;
+        if config.ingress_url.is_some() && config.ingress_listen.is_none() {
+            return Err(anyhow!("ingress_url needs ingress_listen: the ingress listener is off"));
+        }
+        if let Some(u) = &config.ingress_url
+            && !(u.starts_with("https://") || u.starts_with("http://"))
+        {
+            return Err(anyhow!("ingress_url must start with https:// or http://"));
+        }
         if let Some(s) = &config.default_shape
             && (s.vcpus == 0 || s.memory_gb == 0)
         {
@@ -112,6 +126,12 @@ impl Config {
             .and_then(|f| f.github.as_ref())
             .and_then(|g| g.token_secret.as_deref())
             .unwrap_or(ofr_forge_github::DEFAULT_TOKEN_SECRET)
+    }
+
+    /// The ingress listener's public base URL, when it is on.
+    pub fn ingress_base_url(&self) -> Option<String> {
+        let listen = self.ingress_listen?;
+        Some(self.ingress_url.clone().unwrap_or_else(|| format!("http://{listen}")))
     }
 
     pub fn data_dir(&self) -> PathBuf {
@@ -142,6 +162,8 @@ default_image = "debian:bookworm"
 default_shape = { vcpus = 4, memory_gb = 8 }
 control_listen = "172.17.0.1:7777"
 control_host = "host.docker.internal"
+ingress_listen = "127.0.0.1:8088"
+ingress_url = "https://ofr.example.com"
 
 [forges.github]
 token_secret = "OFR_CLONE_TOKEN"
@@ -153,5 +175,15 @@ token_secret = "OFR_CLONE_TOKEN"
         assert_eq!(c.github_token_secret(), "OFR_CLONE_TOKEN");
         assert_eq!(Config::default().github_token_secret(), "GITHUB_TOKEN");
         assert!(Config::parse("default_shape = { vcpus = 0, memory_gb = 1 }").is_err());
+        assert_eq!(c.ingress_base_url().as_deref(), Some("https://ofr.example.com"));
+        assert_eq!(
+            Config::parse("ingress_listen = \"0.0.0.0:9000\"")
+                .unwrap()
+                .ingress_base_url()
+                .as_deref(),
+            Some("http://0.0.0.0:9000")
+        );
+        assert_eq!(Config::default().ingress_base_url(), None);
+        assert!(Config::parse("ingress_url = \"https://x\"").is_err());
     }
 }

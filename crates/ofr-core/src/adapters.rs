@@ -14,7 +14,7 @@ use bytes::Bytes;
 use futures::Stream;
 use ofr_ofs::RunSpec;
 use ofr_ofs::model::{InstanceShape, RunnerFile};
-use ofr_types::{Activity, ActivityKind, FactoryView, QuestionView, RunId, RunView, TaskId, TaskView};
+use ofr_types::{Activity, ActivityKind, DeliveryView, FactoryView, QuestionView, RunId, RunView, TaskId, TaskView};
 use serde_json::{Map, Value};
 use tokio::io::AsyncWrite;
 
@@ -41,6 +41,13 @@ pub trait Store: Send + Sync {
     fn append_activity(&self, activity: &mut Activity) -> anyhow::Result<()>;
     /// Recorded activity after `after`, oldest first.
     fn activity(&self, filter: &ActivityFilter, after: u64, limit: usize) -> anyhow::Result<Vec<Activity>>;
+    /// Record a delivery to the ingress, keeping only the most recent ones per
+    /// factory and source.
+    fn put_delivery(&self, delivery: &DeliveryView) -> anyhow::Result<()>;
+    /// The id of an accepted delivery with this key, if one is still kept.
+    fn accepted_delivery(&self, factory: &str, source: &str, key: &str) -> anyhow::Result<Option<String>>;
+    /// A factory's recent deliveries, newest first.
+    fn deliveries(&self, factory: &str, limit: usize) -> anyhow::Result<Vec<DeliveryView>>;
     /// Runs not in a final state, left by an earlier ofrd process.
     fn unfinished_runs(&self) -> anyhow::Result<Vec<RunView>>;
     /// Where run blobs, such as raw harness output, are kept.

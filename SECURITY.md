@@ -6,9 +6,23 @@ through GitHub's security advisories for this repository.
 
 ## The control socket
 
-`ofrd` serves its API only on a Unix socket. The socket's directory is mode 0700 and
+`ofrd` serves its API on a Unix socket. The socket's directory is mode 0700 and
 the socket 0600, so only the user who runs `ofrd` can submit tasks, cancel them or
-read activity. There is no TCP listener for the API and no accounts.
+read activity. There are no accounts.
+
+## The TCP listener
+
+The `/v1` API is also served on TCP only when `api_listen` is set, like dockerd's
+`-H tcp://`. Holding its token is the same as owning the socket:
+
+- Every request needs `Authorization: Bearer <token>`, compared in constant time;
+  anything else gets 401. The token comes from the environment variable that
+  `api_token_secret` names, never from the config file, and ofrd will not start
+  without it.
+- A non-loopback `api_listen` needs `api_tls_cert` and `api_tls_key`. Plain HTTP is
+  allowed only on loopback, for a TLS proxy or tunnel in front.
+- Browsers may call it cross-origin only from `api_cors_origins`. The list is empty
+  by default, and `*` is not accepted.
 
 ## Webhook ingress
 
@@ -58,9 +72,10 @@ starts every child run itself.
 
 ## Gate answers
 
-Gates and questions are answered only through the owner-only control socket. The
-`by` an answer records is the name the caller gives (`ofr answer --by`, else `$USER`), a
-label rather than authentication, since anyone who can use the socket is the owner.
+Gates and questions are answered only through the `/v1` API: the owner-only socket,
+or the TCP listener with its token. The `by` an answer records is the name the caller
+gives (`ofr answer --by`, else `$USER`), a label rather than authentication, since
+anyone who can use the API is the owner.
 An answer is passed to the agent as a message, like any other untrusted text.
 
 ## Secrets

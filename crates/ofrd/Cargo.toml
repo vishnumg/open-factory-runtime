@@ -14,6 +14,7 @@ path = "src/main.rs"
 [dependencies]
 anyhow.workspace = true
 axum.workspace = true
+axum-server.workspace = true
 clap.workspace = true
 futures.workspace = true
 ofr-core.workspace = true
@@ -24,12 +25,18 @@ ofr-runner-docker.workspace = true
 ofr-secrets-env.workspace = true
 ofr-store-sqlite.workspace = true
 ofr-types.workspace = true
+rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+subtle.workspace = true
 tokio.workspace = true
 toml.workspace = true
+tower-http.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
+ofr-client.workspace = true
+rcgen.workspace = true
 tempfile.workspace = true
+tower.workspace = true

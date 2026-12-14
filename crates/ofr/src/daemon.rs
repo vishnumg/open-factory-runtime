@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use futures::StreamExt;
-use ofr_client::{ActivityQuery, Client, Error};
+use ofr_client::{ActivityQuery, Client, Error, Host};
 use ofr_types::{
     Activity, ActivityKind, Answer, AutomationView, DeliveryOutcome, DeliveryView, FactoryView, FireAutomation,
     QuestionView, RunId, RunState, SubmitTask, Target, TaskView,
@@ -23,15 +23,14 @@ pub const NOT_OK: u8 = 1;
 pub const COULD_NOT: u8 = 2;
 
 pub struct Ctx {
-    pub socket: PathBuf,
+    /// Where ofrd is: its Unix socket, or a TCP listener (`--host`, `$OFR_HOST`).
+    pub host: Host,
+    /// The TCP listener's bearer token (`$OFR_TOKEN`).
+    pub token: Option<String>,
     pub json: bool,
 }
 
 impl Ctx {
-    fn client(&self) -> Client {
-        Client::new(&self.socket)
-    }
-
     fn fail(&self, message: &str) -> u8 {
         if self.json {
             println!("{}", json!({"error": message}));
@@ -59,14 +58,15 @@ impl Ctx {
     }
 }
 
-/// A client whose ofrd is running, starting one when none answers.
+/// A client whose ofrd is running, starting one on the Unix socket when none
+/// answers there. A remote ofrd is never started.
 async fn connect(ctx: &Ctx) -> Result<Client, String> {
-    let client = ctx.client();
-    match client.version().await {
-        Ok(_) => return Ok(client),
-        Err(Error::Unavailable { .. }) => {}
-        Err(e) => return Err(e.to_string()),
-    }
+    let client = Client::connect(ctx.host.clone(), ctx.token.clone()).map_err(|e| e.to_string())?;
+    let socket = match (client.version().await, &ctx.host) {
+        (Ok(_), _) => return Ok(client),
+        (Err(Error::Unavailable { .. }), Host::Unix(socket)) => socket.clone(),
+        (Err(e), _) => return Err(e.to_string()),
+    };
     let ofrd = find_ofrd().ok_or("ofrd is not running and no `ofrd` binary was found next to ofr or on PATH")?;
     let log = log_path();
     if let Some(dir) = log.parent() {
@@ -82,7 +82,7 @@ async fn connect(ctx: &Ctx) -> Result<Client, String> {
     }
     let mut cmd = std::process::Command::new(&ofrd);
     cmd.arg("--socket")
-        .arg(&ctx.socket)
+        .arg(&socket)
         .stdin(std::process::Stdio::null())
         .stdout(log_file.try_clone().map_err(|e| e.to_string())?)
         .stderr(log_file);
@@ -360,7 +360,8 @@ pub async fn attach(ctx: &Ctx, id: &str) -> u8 {
 }
 
 /// Who is answering: `--by` when given, else the OS user. It is a label the
-/// socket's owner gives, not an identity ofr proves (the socket is owner-only).
+/// caller gives, not an identity ofr proves: the socket is owner-only, and the
+/// TCP listener knows only that the caller holds its token.
 fn answerer(by: Option<&str>) -> Option<String> {
     match by.map(str::trim) {
         Some(b) if !b.is_empty() => Some(b.to_string()),

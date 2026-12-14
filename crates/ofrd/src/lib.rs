@@ -2,8 +2,10 @@
 //!
 //! It is the only process that runs factories and the only writer to the
 //! store. It serves the `/v1` API on an owner-only Unix socket, like Docker's;
-//! the `ofr` CLI and any other tool are its clients. When `ingress_listen` is
-//! set, a separate TCP listener takes webhook deliveries (§5.6).
+//! the `ofr` CLI and any other tool are its clients. When `api_listen` is set,
+//! the same API is also served on TCP, with a bearer token and optional TLS,
+//! like dockerd's `-H tcp://`. When `ingress_listen` is set, a separate TCP
+//! listener takes webhook deliveries (§5.6).
 
 pub mod api;
 pub mod config;
@@ -145,15 +147,95 @@ pub async fn bind_ingress(config: &Config) -> anyhow::Result<Option<Ingress>> {
     Ok(Some(Ingress { listener, url }))
 }
 
-/// Serve the API on `listener`, and webhook deliveries on `ingress` when it is
-/// on, until `shutdown` resolves, then stop the runtime.
+/// The opt-in TCP listener for the `/v1` API.
+pub struct TcpApi {
+    pub listener: std::net::TcpListener,
+    /// Every request must carry `Authorization: Bearer <token>`.
+    pub token: String,
+    pub tls: Option<axum_server::tls_rustls::RustlsConfig>,
+    /// Browser origins allowed to call it (CORS).
+    pub cors_origins: Vec<String>,
+}
+
+/// Bind the TCP listener, when the config turns it on. The token comes from
+/// ofrd's environment, named by `api_token_secret`.
+pub async fn bind_api(config: &Config) -> anyhow::Result<Option<TcpApi>> {
+    let Some(addr) = config.api_listen else {
+        return Ok(None);
+    };
+    let name = config.api_token_secret.as_deref().unwrap_or_default();
+    let token = std::env::var(name)
+        .ok()
+        .filter(|t| !t.trim().is_empty())
+        .ok_or_else(|| anyhow!("api_listen needs a token, but ${name} (api_token_secret) is not set"))?;
+    let tls = match (&config.api_tls_cert, &config.api_tls_key) {
+        (Some(cert), Some(key)) => {
+            let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+            let tls = axum_server::tls_rustls::RustlsConfig::from_pem_file(cert, key)
+                .await
+                .with_context(|| {
+                    format!(
+                        "reading the TLS certificate {} and key {}",
+                        cert.display(),
+                        key.display()
+                    )
+                })?;
+            Some(tls)
+        }
+        _ => None,
+    };
+    let listener = std::net::TcpListener::bind(addr).with_context(|| format!("listening for the /v1 API on {addr}"))?;
+    listener.set_nonblocking(true)?;
+    Ok(Some(TcpApi {
+        listener,
+        token: token.trim().to_string(),
+        tls,
+        cors_origins: config.api_cors_origins.clone(),
+    }))
+}
+
+/// Serve the API on `listener`, on TCP when `tcp` is on, and webhook
+/// deliveries on `ingress` when it is on, until `shutdown` resolves, then stop
+/// the runtime.
 pub async fn serve(
     rt: Runtime,
     listener: tokio::net::UnixListener,
+    tcp: Option<TcpApi>,
     ingress: Option<Ingress>,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> anyhow::Result<()> {
     let app = api::router(rt.clone(), ingress.as_ref().map(|i| i.url.clone()));
+    if let Some(t) = tcp {
+        let app = api::tcp_router(app.clone(), t.token, &t.cors_origins)?;
+        let addr = t.listener.local_addr()?;
+        let handle = axum_server::Handle::new();
+        let stopping = handle.clone();
+        let stop = rt.stopped();
+        tokio::spawn(async move {
+            stop.await;
+            stopping.graceful_shutdown(Some(STOP_GRACE));
+        });
+        let service = app.into_make_service();
+        let server = match t.tls {
+            Some(tls) => {
+                tracing::info!(%addr, tls = true, "API listening on TCP");
+                tokio::spawn(
+                    axum_server::from_tcp_rustls(t.listener, tls)?
+                        .handle(handle)
+                        .serve(service),
+                )
+            }
+            None => {
+                tracing::info!(%addr, tls = false, "API listening on TCP");
+                tokio::spawn(axum_server::from_tcp(t.listener)?.handle(handle).serve(service))
+            }
+        };
+        tokio::spawn(async move {
+            if let Ok(Err(e)) = server.await {
+                tracing::error!(error = %e, "the TCP API listener stopped");
+            }
+        });
+    }
     if let Some(i) = ingress {
         let app = ingress::router(rt.clone());
         let stop = rt.stopped();

@@ -1,9 +1,11 @@
 //! The `/v1` API: HTTP and JSON, activity as server-sent events.
 
 use std::convert::Infallible;
+use std::sync::Arc;
 
-use axum::extract::{Path, Query, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::extract::{Path, Query, Request, State};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
+use axum::middleware::Next;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -12,6 +14,8 @@ use futures::{Stream, StreamExt};
 use ofr_core::{ActivityFilter, Runtime, RuntimeError};
 use ofr_types::{API_VERSION, AddFactory, Answer, ErrorBody, FireAutomation, QuestionView, SubmitTask, VersionView};
 use serde::Deserialize;
+use subtle::ConstantTimeEq;
+use tower_http::cors::{AllowOrigin, CorsLayer};
 
 /// The router for the control socket. `ingress_url` is the ingress
 /// listener's public base URL, when it is on, for automations' URLs.
@@ -33,6 +37,56 @@ pub fn router(rt: Runtime, ingress_url: Option<String>) -> Router {
         .route("/v1/tasks/{id}/stages/{stage}/decision", post(answer_decision))
         .route("/v1/activity", get(activity))
         .with_state(rt)
+}
+
+/// The router for the TCP listener: the same API behind a bearer token, with
+/// CORS for the listed browser origins. Preflight requests carry no token, so
+/// CORS sits outside the token check.
+pub fn tcp_router(api: Router, token: String, cors_origins: &[String]) -> anyhow::Result<Router> {
+    let token: Arc<[u8]> = Arc::from(token.into_bytes());
+    let app = api.layer(axum::middleware::from_fn(move |req: Request, next: Next| {
+        let token = token.clone();
+        async move {
+            let given = req
+                .headers()
+                .get(header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.strip_prefix("Bearer "))
+                .map(str::as_bytes)
+                .unwrap_or_default();
+            if bool::from(given.ct_eq(&token)) {
+                next.run(req).await
+            } else {
+                let body = ErrorBody {
+                    error: "a valid bearer token is required".into(),
+                    diagnostics: vec![],
+                };
+                (
+                    StatusCode::UNAUTHORIZED,
+                    [(header::WWW_AUTHENTICATE, "Bearer")],
+                    Json(body),
+                )
+                    .into_response()
+            }
+        }
+    }));
+    if cors_origins.is_empty() {
+        return Ok(app);
+    }
+    let origins = cors_origins
+        .iter()
+        .map(|o| HeaderValue::from_str(o))
+        .collect::<Result<Vec<_>, _>>()?;
+    let cors = CorsLayer::new()
+        .allow_origin(AllowOrigin::list(origins))
+        .allow_methods([Method::GET, Method::POST, Method::DELETE])
+        .allow_headers([
+            header::AUTHORIZATION,
+            header::CONTENT_TYPE,
+            HeaderName::from_static("last-event-id"),
+        ])
+        .max_age(std::time::Duration::from_secs(600));
+    Ok(app.layer(cors))
 }
 
 struct ApiError(RuntimeError);
@@ -188,4 +242,93 @@ async fn activity(
             Ok(Event::default().id(a.seq.to_string()).event("activity").data(data))
         });
     Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::body::Body;
+    use tower::ServiceExt;
+
+    use super::*;
+
+    fn app(origins: &[&str]) -> Router {
+        let origins: Vec<String> = origins.iter().map(|o| o.to_string()).collect();
+        let api = Router::new().route("/v1/version", get(|| async { "ok" }));
+        tcp_router(api, "s3cret-token".into(), &origins).unwrap()
+    }
+
+    async fn call(app: Router, req: axum::http::Request<Body>) -> Response {
+        app.oneshot(req).await.unwrap()
+    }
+
+    fn get_version(auth: Option<&str>, origin: Option<&str>) -> axum::http::Request<Body> {
+        let mut req = axum::http::Request::get("/v1/version");
+        if let Some(a) = auth {
+            req = req.header(header::AUTHORIZATION, a);
+        }
+        if let Some(o) = origin {
+            req = req.header(header::ORIGIN, o);
+        }
+        req.body(Body::empty()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn tcp_requests_need_the_bearer_token() {
+        let ok = call(app(&[]), get_version(Some("Bearer s3cret-token"), None)).await;
+        assert_eq!(ok.status(), StatusCode::OK);
+        for auth in [
+            None,
+            Some("Bearer wrong"),
+            Some("s3cret-token"),
+            Some("Bearer s3cret-token "),
+        ] {
+            let resp = call(app(&[]), get_version(auth, None)).await;
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "{auth:?}");
+            assert_eq!(resp.headers()[header::WWW_AUTHENTICATE], "Bearer");
+        }
+    }
+
+    #[tokio::test]
+    async fn cors_answers_only_listed_origins() {
+        let preflight = |origin: &str| {
+            axum::http::Request::options("/v1/version")
+                .header(header::ORIGIN, origin)
+                .header(header::ACCESS_CONTROL_REQUEST_METHOD, "GET")
+                .header(header::ACCESS_CONTROL_REQUEST_HEADERS, "authorization")
+                .body(Body::empty())
+                .unwrap()
+        };
+        let app = || app(&["http://localhost:5173"]);
+        // A preflight carries no token, and still gets its answer.
+        let resp = call(app(), preflight("http://localhost:5173")).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN],
+            "http://localhost:5173"
+        );
+        let allowed = resp.headers()[header::ACCESS_CONTROL_ALLOW_HEADERS].to_str().unwrap();
+        assert!(allowed.contains("authorization"), "{allowed}");
+
+        let resp = call(app(), preflight("https://evil.example")).await;
+        assert!(resp.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none());
+
+        let resp = call(
+            app(),
+            get_version(Some("Bearer s3cret-token"), Some("http://localhost:5173")),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN],
+            "http://localhost:5173"
+        );
+
+        // Without listed origins, no CORS headers at all.
+        let resp = call(
+            self::app(&[]),
+            get_version(Some("Bearer s3cret-token"), Some("http://localhost:5173")),
+        )
+        .await;
+        assert!(resp.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none());
+    }
 }

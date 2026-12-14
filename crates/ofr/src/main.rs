@@ -34,8 +34,13 @@ struct Cli {
     #[arg(long, global = true)]
     json: bool,
     /// ofrd's control socket. Default: $OFR_SOCKET, else $XDG_RUNTIME_DIR/ofr/ofrd.sock.
-    #[arg(long, global = true)]
+    #[arg(long, global = true, conflicts_with = "host")]
     socket: Option<PathBuf>,
+    /// Where ofrd is, like DOCKER_HOST: unix:///path, tcp://host:port or
+    /// https://host:port. Default: $OFR_HOST, else the control socket. A TCP
+    /// host needs the token in $OFR_TOKEN.
+    #[arg(long, global = true, value_name = "URL")]
+    host: Option<ofr_client::Host>,
     #[command(subcommand)]
     command: Command,
 }
@@ -190,8 +195,21 @@ fn main() -> ExitCode {
         Command::Validate { dir } => validate(dir, cli.json),
         Command::Config { dir, names } => config(dir, names, cli.json),
         other => {
+            let host = match (&cli.host, &cli.socket, std::env::var("OFR_HOST")) {
+                (Some(h), _, _) => h.clone(),
+                (None, Some(s), _) => ofr_client::Host::Unix(s.clone()),
+                (None, None, Ok(h)) if !h.is_empty() => match h.parse() {
+                    Ok(h) => h,
+                    Err(e) => {
+                        eprintln!("error: OFR_HOST: {e}");
+                        return ExitCode::from(2);
+                    }
+                },
+                _ => ofr_client::Host::Unix(ofr_types::default_socket_path()),
+            };
             let ctx = daemon::Ctx {
-                socket: cli.socket.clone().unwrap_or_else(ofr_types::default_socket_path),
+                host,
+                token: std::env::var("OFR_TOKEN").ok().filter(|t| !t.is_empty()),
                 json: cli.json,
             };
             let rt = tokio::runtime::Builder::new_current_thread()

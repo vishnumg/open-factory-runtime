@@ -127,8 +127,9 @@ pub fn mcp_config(servers: &Map<String, Value>) -> Value {
     json!({ "mcpServers": out })
 }
 
-/// The command line for one session.
-pub fn command(session_id: &str, model: &str, effort: Option<&str>) -> Vec<String> {
+/// The command line for one session. `resume` continues the session's
+/// earlier conversation, kept in the sandbox, after ofrd restarted.
+pub fn command(session_id: &str, model: &str, effort: Option<&str>, resume: bool) -> Vec<String> {
     let mut argv: Vec<String> = [
         CLAUDE_IN_SANDBOX,
         "-p",
@@ -154,7 +155,7 @@ pub fn command(session_id: &str, model: &str, effort: Option<&str>) -> Vec<Strin
             "--mcp-config",
             &format!("{OFR_DIR}/mcp.json"),
             "--strict-mcp-config",
-            "--session-id",
+            if resume { "--resume" } else { "--session-id" },
             session_id,
             // The sandbox is the boundary, so claude asks no permission (ofr's choice).
             "--permission-mode",
@@ -380,6 +381,7 @@ impl Harness for ClaudeCli {
             &s.run.to_string(),
             &s.spec.harness.model,
             s.spec.harness.reasoning_level.as_deref(),
+            s.resume,
         );
         let options = ExecOptions {
             user: Some(user.into()),
@@ -584,10 +586,13 @@ mod tests {
 
     #[test]
     fn command_and_mcp_config() {
-        let argv = command("sid", "", Some("high"));
+        let argv = command("sid", "", Some("high"), false);
         assert!(!argv.contains(&"--model".to_string()));
         assert!(argv.windows(2).any(|w| w == ["--effort", "high"]));
         assert!(argv.windows(2).any(|w| w == ["--session-id", "sid"]));
+        let resumed = command("sid", "", None, true);
+        assert!(resumed.windows(2).any(|w| w == ["--resume", "sid"]));
+        assert!(!resumed.contains(&"--session-id".to_string()));
         let servers = json!({
             "ofr": {"url": "http://host.docker.internal:1/mcp/x", "headers": {"Authorization": "Bearer t"}},
             "linear": {"url": "https://mcp.linear.app/sse"},

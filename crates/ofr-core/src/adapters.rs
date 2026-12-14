@@ -48,8 +48,16 @@ pub trait Store: Send + Sync {
     fn accepted_delivery(&self, factory: &str, source: &str, key: &str) -> anyhow::Result<Option<String>>;
     /// A factory's recent deliveries, newest first.
     fn deliveries(&self, factory: &str, limit: usize) -> anyhow::Result<Vec<DeliveryView>>;
-    /// Runs not in a final state, left by an earlier ofrd process.
-    fn unfinished_runs(&self) -> anyhow::Result<Vec<RunView>>;
+    /// Tasks not in a final state, oldest first.
+    fn unfinished_tasks(&self) -> anyhow::Result<Vec<TaskId>>;
+    /// What ofrd needs to pick a task up again after a restart.
+    fn put_recovery(&self, task: TaskId, recovery: &Value) -> anyhow::Result<()>;
+    fn recovery(&self, task: TaskId) -> anyhow::Result<Option<Value>>;
+    /// Append one step of a task's journal: what its runs did, in order, so a
+    /// restarted ofrd can replay the task to where it was waiting.
+    fn put_step(&self, task: TaskId, run: RunId, step: &Value) -> anyhow::Result<()>;
+    /// A task's journal, oldest first.
+    fn steps(&self, task: TaskId) -> anyhow::Result<Vec<(RunId, Value)>>;
     /// Where run blobs, such as raw harness output, are kept.
     fn blob_dir(&self) -> PathBuf;
 }
@@ -141,8 +149,14 @@ pub trait Runner: Send + Sync {
         request: SandboxRequest,
         notice: &(dyn Fn(String) + Send + Sync),
     ) -> Result<Arc<dyn Sandbox>, String>;
-    /// Remove sandboxes an earlier ofrd left behind.
-    async fn cleanup(&self) -> anyhow::Result<()>;
+    /// A sandbox this runner created earlier, by its id, started again if it
+    /// stopped, as after the host restarted. Used to resume a task after ofrd restarts.
+    async fn attach(&self, id: &str) -> Result<Arc<dyn Sandbox>, String>;
+    /// Remove a sandbox by its id, if it still exists.
+    async fn remove(&self, id: &str) -> anyhow::Result<()>;
+    /// Remove sandboxes an earlier ofrd left behind, except those in `keep`,
+    /// which tasks being recovered still use.
+    async fn cleanup(&self, keep: &[String]) -> anyhow::Result<()>;
 }
 
 /// Options for a process in a sandbox.
@@ -178,7 +192,7 @@ pub struct Process {
 }
 
 /// The non-root user a run's agent works as.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct AgentUser {
     pub name: String,
     pub home: String,
@@ -187,6 +201,8 @@ pub struct AgentUser {
 /// One run's sandbox.
 #[async_trait]
 pub trait Sandbox: Send + Sync {
+    /// The runner's id for this sandbox, for `Runner::attach`.
+    fn id(&self) -> &str;
     /// The image or OS it runs.
     fn image(&self) -> &str;
     /// The working directory runs start in.
@@ -227,6 +243,9 @@ pub struct HarnessSession {
     /// or `url`/`headers`), with secrets expanded and ofr's control server added.
     pub mcp_servers: Map<String, Value>,
     pub auth: HarnessAuthValue,
+    /// Continue the run's earlier session, whose state is in the sandbox,
+    /// instead of starting a new one: ofrd restarted while the run waited.
+    pub resume: bool,
     pub emit: Arc<dyn Fn(ActivityKind) + Send + Sync>,
     /// One line of the harness's raw output, kept as a blob.
     pub raw: Arc<dyn Fn(&str) + Send + Sync>,

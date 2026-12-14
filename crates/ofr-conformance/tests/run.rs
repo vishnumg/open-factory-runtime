@@ -1,6 +1,6 @@
 //! Execution conformance cases: worker runs, spawn_worker, blueprints with
-//! stages, edges, gates and nested scopes, repository checkout, and
-//! automations started by schedules, webhooks and GitHub events.
+//! stages, edges, gates and nested scopes, repository checkout, automations
+//! started by schedules, webhooks and GitHub events, and restart recovery.
 //!
 //! Each case writes a factory, runs it through ofrd's `/v1` API on a Unix
 //! socket, with real Docker containers and a stub harness that speaks claude's
@@ -60,6 +60,7 @@ struct Ofrd {
     stop: tokio::sync::oneshot::Sender<()>,
     server: tokio::task::JoinHandle<Result<(), String>>,
     data: PathBuf,
+    rt: Runtime,
 }
 
 impl Ofrd {
@@ -69,9 +70,14 @@ impl Ofrd {
 
     /// `login` stands in for the Claude credentials in ofrd's environment.
     async fn start_with_login(secrets: &[(&str, &str)], login: &[(&str, &str)]) -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        Self::start_in(tempfile::tempdir().unwrap(), secrets, login).await
+    }
+
+    /// Start ofrd on the data an earlier one left in `dir`.
+    async fn start_in(dir: tempfile::TempDir, secrets: &[(&str, &str)], login: &[(&str, &str)]) -> Self {
         let data = dir.path().join("data");
         let runtime = runtime(&data, secrets, login).await;
+        let rt = runtime.clone();
         let socket = dir.path().join("ofrd.sock");
         let listener = ofrd::bind_socket(&socket).await.unwrap();
         let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -95,7 +101,16 @@ impl Ofrd {
             stop,
             server,
             data,
+            rt,
         }
+    }
+
+    /// Stop ofrd as if its process died: nothing more is recorded.
+    async fn crash(self) -> tempfile::TempDir {
+        self.rt.halt();
+        self.server.abort();
+        let _ = self.server.await;
+        self._dir
     }
 
     /// Stop ofrd; the returned directory keeps its data until dropped.
@@ -908,10 +923,11 @@ async fn cancel_stops_a_task() {
     ofrd.stop().await;
 }
 
-/// Stopping ofrd while a client follows a run fails the run (it was not
-/// cancelled by anyone), ends the stream, and removes the sandbox.
+/// Stopping ofrd while a client follows a run interrupts its turn: the run
+/// ends as ERROR (ofr's choice, as Warp ends infrastructure-killed tasks), the
+/// stream ends, and the sandbox is removed.
 #[tokio::test(flavor = "multi_thread")]
-async fn stopping_ofrd_fails_running_runs() {
+async fn stopping_ofrd_interrupts_running_turns() {
     if !docker_available().await {
         return;
     }
@@ -944,19 +960,16 @@ async fn stopping_ofrd_fails_running_runs() {
         matches!(
             &last,
             Some(ActivityKind::RunState {
-                state: RunState::Failed,
+                state: RunState::Error,
                 ..
             })
         ),
-        "the stream should end on the failed run, got {last:?}"
+        "the stream should end on the interrupted run, got {last:?}"
     );
     let store = ofr_store_sqlite::SqliteStore::open(&data.join("ofr.db"), &data.join("blobs")).unwrap();
     let stored = ofr_core::Store::task(&store, task.id).unwrap().unwrap();
-    assert_eq!(stored.state, RunState::Failed);
-    assert_eq!(
-        stored.runs[0].reason.as_deref(),
-        Some("ofrd stopped while the run was in progress")
-    );
+    assert_eq!(stored.state, RunState::Error);
+    assert_eq!(stored.runs[0].reason.as_deref(), Some(INTERRUPTED));
     let label = format!("label=ofr.run={}", stored.runs[0].id);
     assert!(containers_gone(&label).await, "the sandbox was not removed");
 }
@@ -1599,17 +1612,347 @@ async fn containers_gone(filter: &str) -> bool {
     false
 }
 
-/// Runs an earlier ofrd left in progress are FAILED when ofrd starts again,
-/// and its containers removed (restart recovery proper is phase 3).
+/// Why a run cut off by ofrd stopping ended.
+const INTERRUPTED: &str = "interrupted: ofrd stopped during this turn";
+
+/// A blueprint whose one stage opens a gate once its work is done (§5.3), for
+/// restart cases. Answering the gate with a script makes the stage's worker
+/// run it in the same session.
+fn gated() -> tempfile::TempDir {
+    with_blueprint(
+        "  worker: foreman
+  start:
+    to: review
+  stages:
+    review:
+      worker: rev
+      prompt: |
+        history
+      gates:
+        approval:
+          prompt: Approve?
+          outputs: \"'yes'\"
+      to: end
+",
+        &["rev"],
+    )
+}
+
+async fn containers_running(filter: &str) -> usize {
+    let ps = tokio::process::Command::new("docker")
+        .args(["ps", "-q", "--filter", filter])
+        .output()
+        .await
+        .unwrap();
+    String::from_utf8_lossy(&ps.stdout).lines().count()
+}
+
+/// Restart recovery (ofr's choice; the spec is silent): a task waiting at a
+/// gate when ofrd stops keeps waiting, with its sandbox, under the factory it
+/// started with. The next ofrd takes the answer and the stage's worker carries
+/// on in the same session, with its whole conversation.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_restart_fails_interrupted_runs() {
+async fn a_gate_is_answerable_after_a_restart() {
+    if !docker_available().await {
+        return;
+    }
+    let ofrd = Ofrd::start(&[]).await;
+    let f = gated();
+    let task = submit_to(&ofrd.client, f.path(), Target::default(), "finish: review | | look").await;
+    let id = task.id.to_string();
+    let seen = until(&ofrd.client, &task, 0, is_question).await;
+    assert!(messages(&seen).contains(&"history 1".to_string()), "{seen:#?}");
+    let dir = ofrd.stop().await;
+    let label = format!("label=ofr.task={id}");
+    assert_eq!(containers_running(&label).await, 2, "the sandboxes should stay");
+
+    // An edit on disk, added again, reaches new tasks only: in it, `review`
+    // leads to a stage the waiting task's blueprint does not have.
+    std::fs::write(
+        f.path().join("factory.yaml"),
+        manifest(
+            "blueprint:
+  worker: foreman
+  start:
+    to: review
+  stages:
+    review:
+      worker: rev
+      prompt: |
+        say: finish: wrap | | wrap it
+      to: wrap
+    wrap:
+      worker: foreman
+      prompt: |
+        finish: end | wrapped
+      to: end
+",
+        ),
+    )
+    .unwrap();
+
+    let ofrd = Ofrd::start_in(dir, &[], STUB_LOGIN).await;
+    let c = &ofrd.client;
+    let waiting = c.task(&id).await.unwrap();
+    assert_eq!(waiting.state, RunState::Blocked);
+    assert_eq!(waiting.stage.as_deref(), Some("review"));
+    assert!(waiting.questions[0].is_open());
+    c.add_factory(&f.path().to_string_lossy()).await.unwrap();
+    c.answer_gate(
+        &id,
+        "review",
+        "approval",
+        &answer("history\nsay: finish: end | shipped"),
+    )
+    .await
+    .unwrap();
+    let (done, activity) = finish(c, &task).await;
+    assert_eq!(done.state, RunState::Succeeded, "{activity:#?}");
+    assert_eq!(done.runs[0].result.as_deref(), Some("shipped"));
+    assert!(
+        kinds(&activity).contains(&"task_recovered".to_string()),
+        "{activity:#?}"
+    );
+    // The resumed session remembers its first message: this is its second.
+    assert!(messages(&activity).contains(&"history 2".to_string()), "{activity:#?}");
+    // Nothing was recorded twice.
+    assert_eq!(edges(&activity), ["start->review", "review->end"]);
+    assert!(containers_gone(&label).await, "the sandboxes were not removed");
+
+    // A new task runs the factory as added again.
+    let fresh = submit_to(c, f.path(), Target::default(), "finish: review | | look").await;
+    let (fresh, activity) = finish(c, &fresh).await;
+    assert_eq!(fresh.state, RunState::Succeeded, "{activity:#?}");
+    assert_eq!(fresh.runs[0].result.as_deref(), Some("wrapped"));
+    ofrd.stop().await;
+}
+
+/// After a crash and a host restart, which stops every container, a waiting
+/// task's sandbox is started again and its session resumed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_gate_survives_a_crash_and_a_stopped_container() {
+    if !docker_available().await {
+        return;
+    }
+    let ofrd = Ofrd::start(&[]).await;
+    let f = gated();
+    let task = submit_to(&ofrd.client, f.path(), Target::default(), "finish: review | | look").await;
+    let id = task.id.to_string();
+    until(&ofrd.client, &task, 0, is_question).await;
+    let dir = ofrd.crash().await;
+    let label = format!("label=ofr.task={id}");
+    let stopped = tokio::process::Command::new("sh")
+        .args(["-c", &format!("docker stop -t 1 $(docker ps -q --filter {label})")])
+        .output()
+        .await
+        .unwrap();
+    assert!(stopped.status.success(), "{}", String::from_utf8_lossy(&stopped.stderr));
+    assert_eq!(containers_running(&label).await, 0);
+
+    let ofrd = Ofrd::start_in(dir, &[], STUB_LOGIN).await;
+    let c = &ofrd.client;
+    assert_eq!(c.task(&id).await.unwrap().state, RunState::Blocked);
+    c.answer_gate(
+        &id,
+        "review",
+        "approval",
+        &answer("history\nsay: finish: end | shipped"),
+    )
+    .await
+    .unwrap();
+    let (done, activity) = finish(c, &task).await;
+    assert_eq!(done.state, RunState::Succeeded, "{activity:#?}");
+    assert!(messages(&activity).contains(&"history 2".to_string()), "{activity:#?}");
+    assert!(containers_gone(&label).await, "the sandboxes were not removed");
+    ofrd.stop().await;
+}
+
+/// Replay through a nested scope: a gate checked by the enclosing scope's
+/// worker, then a question when no edge held, each across a restart (one
+/// graceful, one a crash). The task ends as it would have without them, with
+/// nothing recorded twice.
+#[tokio::test(flavor = "multi_thread")]
+async fn nested_scopes_and_questions_survive_restarts() {
+    if !docker_available().await {
+        return;
+    }
+    let ofrd = Ofrd::start(&[]).await;
+    let f = with_blueprint(
+        "  worker: foreman
+  start:
+    to: group
+  stages:
+    group:
+      worker: lead
+      start:
+        to: inner
+      gates:
+        signoff:
+          when: The group finished.
+          prompt: Sign off on the group?
+          outputs: \"'yes'\"
+      stages:
+        inner:
+          worker: dev
+          prompt: |
+            say: finish: end | gate: signoff~finish: wrap
+          to: end
+      to: wrap
+    wrap:
+      worker: foreman
+      prompt: |
+        say: Which way now?
+      to: end
+",
+        &["lead", "dev"],
+    );
+    let task = submit_to(
+        &ofrd.client,
+        f.path(),
+        Target::default(),
+        "finish: group | | finish: inner | | x",
+    )
+    .await;
+    let id = task.id.to_string();
+    until(&ofrd.client, &task, 0, is_question).await;
+    let ofrd = Ofrd::start_in(ofrd.stop().await, &[], STUB_LOGIN).await;
+    let c = &ofrd.client;
+    c.answer_gate(&id, "group", "signoff", &answer("finish: wrap"))
+        .await
+        .unwrap();
+    let seen = until(c, &task, 0, |a| matches!(a.kind, ActivityKind::DecisionAsked { .. })).await;
+    let after = seen.last().unwrap().seq;
+
+    let ofrd = Ofrd::start_in(ofrd.crash().await, &[], STUB_LOGIN).await;
+    let c = &ofrd.client;
+    assert_eq!(c.task(&id).await.unwrap().state, RunState::Blocked);
+    c.answer_decision(&id, "wrap", &answer("finish: end | done after asking"))
+        .await
+        .unwrap();
+    let (done, activity) = finish(c, &task).await;
+    assert_eq!(done.state, RunState::Succeeded, "{activity:#?}");
+    assert_eq!(done.runs[0].result.as_deref(), Some("done after asking"));
+    assert_eq!(done.runs.len(), 3);
+    assert!(
+        done.runs.iter().all(|r| r.state == RunState::Succeeded),
+        "{:#?}",
+        done.runs
+    );
+    assert_eq!(
+        edges(&activity),
+        ["start->group", "start->inner", "inner->end", "group->wrap", "wrap->end"]
+    );
+    assert_eq!(kinds(&activity).iter().filter(|k| *k == "task_recovered").count(), 2);
+    assert_eq!(activity.iter().filter(|a| a.seq > after && is_question(a)).count(), 0);
+    assert!(containers_gone(&format!("label=ofr.task={id}")).await);
+    ofrd.stop().await;
+}
+
+/// A turn ofrd's crash cut off is not run again (no automatic retries): the
+/// next ofrd ends it as ERROR, and the task with it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_cut_off_by_a_crash_ends_in_error() {
+    if !docker_available().await {
+        return;
+    }
+    let ofrd = Ofrd::start(&[]).await;
+    let f = basic("", "description: helps");
+    let task = submit(&ofrd.client, f.path(), Some("helper"), "say: waiting\nsleep: 120").await;
+    until(&ofrd.client, &task, 0, |a| {
+        matches!(a.kind, ActivityKind::Message { .. })
+    })
+    .await;
+    let dir = ofrd.crash().await;
+
+    let ofrd = Ofrd::start_in(dir, &[], STUB_LOGIN).await;
+    let (done, activity) = finish(&ofrd.client, &task).await;
+    assert_eq!(done.state, RunState::Error, "{activity:#?}");
+    assert_eq!(done.runs[0].reason.as_deref(), Some(INTERRUPTED));
+    assert!(kinds(&activity).contains(&"task_recovered".to_string()));
+    let label = format!("label=ofr.task={}", task.id);
+    assert!(containers_gone(&label).await, "the sandbox was not removed");
+    ofrd.stop().await;
+}
+
+/// A task that had not started when ofrd stopped starts when ofrd is back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_queued_task_survives_a_restart() {
+    if !docker_available().await {
+        return;
+    }
+    use ofr_core::Store;
+    let ofrd = Ofrd::start(&[]).await;
+    let f = basic("", "description: helps");
+    ofrd.client.add_factory(&f.path().to_string_lossy()).await.unwrap();
+    let data = ofrd.data.clone();
+    let dir = ofrd.crash().await;
+    // What ofrd records before a task's first run starts.
+    let copy = std::fs::read_dir(data.join("blobs/factories"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let store = ofr_store_sqlite::SqliteStore::open(&data.join("ofr.db"), &data.join("blobs")).unwrap();
+    let now = "2026-12-14T10:00:00Z".parse().unwrap();
+    let task = TaskView {
+        id: ofr_types::TaskId::new(),
+        factory: "case".into(),
+        target: Target {
+            worker: Some("helper".into()),
+            stage: None,
+        },
+        prompt: "say: hello after the restart".into(),
+        state: RunState::Queued,
+        created_at: now,
+        finished_at: None,
+        runs: vec![],
+        stage: None,
+        stage_display: None,
+        questions: vec![],
+        trigger: None,
+    };
+    store.put_task(&task).unwrap();
+    let root = ofr_types::RunView {
+        id: ofr_types::RunId::new(),
+        task: task.id,
+        parent: None,
+        worker: "helper".into(),
+        state: RunState::Queued,
+        reason: None,
+        created_at: now,
+        finished_at: None,
+        result: None,
+        cost_usd: None,
+        stage: None,
+    };
+    store.put_run(&root).unwrap();
+    store
+        .put_recovery(task.id, &serde_json::json!({"factory": copy}))
+        .unwrap();
+    drop(store);
+
+    let ofrd = Ofrd::start_in(dir, &[], STUB_LOGIN).await;
+    let task = TaskView {
+        runs: vec![root],
+        ..task
+    };
+    let (done, activity) = finish(&ofrd.client, &task).await;
+    assert_eq!(done.state, RunState::Succeeded, "{activity:#?}");
+    assert_eq!(done.runs[0].result.as_deref(), Some("hello after the restart"));
+    ofrd.stop().await;
+}
+
+/// A task an ofrd without a journal left in progress cannot be picked up: it
+/// ends as ERROR, and its container is removed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_task_without_a_journal_ends_in_error() {
     if !docker_available().await {
         return;
     }
     use ofr_core::Store;
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path().join("data");
-    // What a crashed ofrd leaves: a run in progress and its container.
     let store = ofr_store_sqlite::SqliteStore::open(&data.join("ofr.db"), &data.join("blobs")).unwrap();
     let now = "2026-12-13T10:00:00Z".parse().unwrap();
     let task = TaskView {
@@ -1652,10 +1995,14 @@ async fn a_restart_fails_interrupted_runs() {
 
     let rt = runtime(&data, &[], STUB_LOGIN).await;
     let t = rt.task(&task.id.to_string()).unwrap();
-    assert_eq!(t.state, RunState::Failed);
-    assert_eq!(t.runs[0].state, RunState::Failed);
+    assert_eq!(t.state, RunState::Error);
+    assert_eq!(t.runs[0].state, RunState::Error);
     assert!(
-        t.runs[0].reason.as_deref().unwrap().contains("ofrd restarted"),
+        t.runs[0]
+            .reason
+            .as_deref()
+            .unwrap()
+            .contains("could not continue after ofrd restarted"),
         "{:?}",
         t.runs[0]
     );

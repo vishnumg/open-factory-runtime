@@ -18,6 +18,11 @@
 //! - `gate: NAME | NOTE`: the agent calls `open_gate`.
 //! - `visit`: the agent writes `visit N`, counting the messages that asked so in
 //!   this process, which shows a session was continued.
+//! - `history`: the agent writes `history N`, counting every message of this
+//!   session, across processes, as `claude --resume` keeps a conversation.
+//!
+//! Like claude, it keeps each session's messages in its home directory, and
+//! `--resume ID` continues session ID; resuming a session it never saw fails.
 //!
 //! In `say`, `spawn` and `finish` text, `;` stands for a line break and `~` for
 //! a `;`, so one instruction can carry a script for the next stage, and that
@@ -52,7 +57,19 @@ fn say(session: &str, text: &str) {
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let session = arg(&args, "--session-id").unwrap_or_default();
+    let resume = arg(&args, "--resume");
+    let session = resume
+        .clone()
+        .or_else(|| arg(&args, "--session-id"))
+        .unwrap_or_default();
+    let history = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/tmp".into()))
+        .join(".stub-claude")
+        .join(&session);
+    if resume.is_some() && !history.exists() {
+        eprintln!("No conversation found with session ID: {session}");
+        std::process::exit(1);
+    }
+    let _ = std::fs::create_dir_all(history.parent().unwrap());
     let model = arg(&args, "--model").unwrap_or_else(|| "default".into());
     let mcp: Value = arg(&args, "--mcp-config")
         .and_then(|p| std::fs::read_to_string(p).ok())
@@ -83,6 +100,13 @@ async fn main() {
             .unwrap_or_default()
             .to_string();
         turns += 1;
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&history)
+            .unwrap();
+        writeln!(file, "{}", prompt.lines().next().unwrap_or_default()).unwrap();
+        drop(file);
         let (last, is_error) = turn(&session, &mcp, &prompt, &mut n).await;
         out(
             json!({"type": "result", "subtype": "success", "is_error": is_error, "result": last,
@@ -176,6 +200,13 @@ async fn turn(session: &str, mcp: &Value, prompt: &str, n: &mut u32) -> (String,
                     input["note"] = note.into();
                 }
                 last = tool(session, mcp, n, "open_gate", input).await;
+            }
+            "history" => {
+                let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
+                let file = std::path::Path::new(&home).join(".stub-claude").join(session);
+                let count = std::fs::read_to_string(file).map(|s| s.lines().count()).unwrap_or(0);
+                last = format!("history {count}");
+                say(session, &last);
             }
             "visit" => {
                 let v = VISITS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;

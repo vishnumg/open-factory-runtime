@@ -15,7 +15,10 @@ use ofr_types::{ActivityKind, QuestionId, QuestionView, RunState};
 
 use crate::blueprint::{self, END, Kind, START, Scope};
 use crate::control::{Drive, Finish};
-use crate::runtime::{Inner, Live, Stop, TaskCtx, ask, close_run, emit, new_run, open_run, refresh_task, send};
+use crate::journal::Step;
+use crate::runtime::{
+    Inner, Live, Stop, TaskCtx, ask, close_run, emit, new_run, open_run, record, refresh_task, save_run, send,
+};
 
 /// Where a scope is entered.
 pub(crate) enum Entry {
@@ -82,7 +85,7 @@ async fn walk(
         let kind = scope.kind(stage);
         set_position(inner, ctx, &current, stage.display_name.as_deref());
         driver.run.stage = Some(current.clone());
-        let _ = inner.adapters.store.put_run(&driver.run);
+        save_run(inner, ctx, &driver.run);
         emit(
             inner,
             ctx,
@@ -114,7 +117,7 @@ async fn walk(
                 let child = match children.remove(&stage.worker) {
                     Some(c) => c,
                     None => {
-                        let run = new_run(ctx.id, Some(driver.run.id), &stage.worker, Some(&current));
+                        let run = child_run(inner, ctx, driver, &stage.worker, &current)?;
                         let spec = factory.worker_run_spec(&stage.worker);
                         open_run(inner, ctx, run, &spec)
                             .await
@@ -123,7 +126,7 @@ async fn walk(
                 };
                 let mut child = child;
                 child.run.stage = Some(current.clone());
-                let _ = inner.adapters.store.put_run(&child.run);
+                save_run(inner, ctx, &child.run);
                 let done = if kind == Kind::Child {
                     let message = blueprint::child_message(factory, &current, stage, scope.worker, inputs.as_deref());
                     child_stage(inner, ctx, &mut child, &current, gates.clone(), message).await
@@ -135,7 +138,7 @@ async fn walk(
                     // The nested scope's driver returns the scope's result.
                     if let Ok(o) = &done {
                         child.run.result = Some(o.clone());
-                        let _ = inner.adapters.store.put_run(&child.run);
+                        save_run(inner, ctx, &child.run);
                     }
                     done.map(|o| (o, vec![]))
                 };
@@ -179,6 +182,44 @@ async fn walk(
         current = finish.to;
         inputs = finish.inputs;
     }
+}
+
+/// A new child run of the scope's worker for a stage, or, while replaying the
+/// journal after a restart, the one created before.
+fn child_run(
+    inner: &Arc<Inner>,
+    ctx: &Arc<TaskCtx>,
+    driver: &Live,
+    worker: &str,
+    stage: &str,
+) -> Result<ofr_types::RunView, Stop> {
+    if ctx.replaying() {
+        match ctx.next_step(driver.run.id) {
+            None => {}
+            Some(Step::Child { run }) => {
+                let stored = inner
+                    .adapters
+                    .store
+                    .task(ctx.id)
+                    .ok()
+                    .flatten()
+                    .and_then(|t| t.runs.into_iter().find(|r| r.id == run));
+                return stored.ok_or_else(|| {
+                    ctx.go_live();
+                    Stop::error("could not continue after ofrd restarted: a child run in the journal is missing")
+                });
+            }
+            other => {
+                ctx.go_live();
+                return Err(Stop::error(format!(
+                    "could not continue after ofrd restarted: the journal has {other:?} where a child run was expected"
+                )));
+            }
+        }
+    }
+    let run = new_run(ctx.id, Some(driver.run.id), worker, Some(stage));
+    record(inner, ctx, driver.run.id, &Step::Child { run: run.id });
+    Ok(run)
 }
 
 fn stage_failed(stage: &str, worker: &str, state: RunState, reason: Option<String>) -> Stop {

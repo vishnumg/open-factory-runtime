@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::Write as _;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use futures::Stream;
@@ -20,6 +21,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::adapters::*;
 use crate::control::{CONTROL_SERVER_NAME, ControlServer, Point, RunControl};
+use crate::journal::{INTERRUPTED, Recovery, Replay, Step};
 use crate::scope::Entry;
 
 /// Where a run finds the payload of the event that started its task.
@@ -107,6 +109,9 @@ pub(crate) struct TaskCtx {
     secret_values: RwLock<HashSet<String>>,
     /// Runs waiting for a person, by question.
     pub waiters: Mutex<HashMap<QuestionId, tokio::sync::oneshot::Sender<QuestionView>>>,
+    /// After a restart, answers to questions that were open, taken before
+    /// replay reaches them, so a person can answer as soon as ofrd is up.
+    early: Mutex<HashMap<QuestionId, tokio::sync::oneshot::Receiver<QuestionView>>>,
     /// The innermost blueprint stage, and its displayName.
     pub position: Mutex<(Option<String>, Option<String>)>,
     /// Repositories requested at launch, or by the automation that started
@@ -116,6 +121,14 @@ pub(crate) struct TaskCtx {
     pub root_spec: Option<RunSpec>,
     /// The event that started the task, written into every run's sandbox.
     pub payload: Option<Value>,
+    /// The journal being replayed after a restart; `None` once the task is live.
+    replay: Mutex<Option<Replay>>,
+    /// Sandboxes the journal shows, which a recovered task removes when it ends.
+    journal_sandboxes: Mutex<Vec<String>>,
+    /// Turns and sandbox preparations in progress, which a stop interrupts.
+    active: AtomicUsize,
+    /// The task's flow, aborted when ofrd stops while the task waits.
+    flow: Mutex<Option<tokio::task::AbortHandle>>,
 }
 
 impl TaskCtx {
@@ -126,6 +139,54 @@ impl TaskCtx {
             Some(s) if s.worker == worker => s.clone(),
             _ => self.factory.factory.worker_run_spec(worker),
         }
+    }
+
+    /// Whether the task is replaying its journal after a restart.
+    pub fn replaying(&self) -> bool {
+        self.replay.lock().unwrap().is_some()
+    }
+
+    /// The run's next journal step while replaying. When the journal has no
+    /// more for this run, replay ends and the task is live from here on.
+    pub fn next_step(&self, run: RunId) -> Option<Step> {
+        let mut replay = self.replay.lock().unwrap();
+        let step = replay.as_mut().and_then(|r| r.next(run));
+        if step.is_none() {
+            *replay = None;
+        }
+        step
+    }
+
+    /// End replay: from here on, steps are done, recorded and broadcast.
+    pub fn go_live(&self) {
+        *self.replay.lock().unwrap() = None;
+    }
+}
+
+/// Append a step to the task's journal. Replayed steps are not recorded again.
+pub(crate) fn record(inner: &Inner, ctx: &TaskCtx, run: RunId, step: &Step) {
+    if ctx.replaying() {
+        return;
+    }
+    let value = serde_json::to_value(step).unwrap_or(Value::Null);
+    if let Err(e) = inner.adapters.store.put_step(ctx.id, run, &value) {
+        tracing::error!(task = %ctx.id, error = %format!("{e:#}"), "could not record a journal step");
+    }
+}
+
+/// Counts a turn or a sandbox preparation in progress while it lives.
+pub(crate) struct Busy<'a>(&'a AtomicUsize);
+
+impl<'a> Busy<'a> {
+    pub fn new(ctx: &'a TaskCtx) -> Self {
+        ctx.active.fetch_add(1, Ordering::SeqCst);
+        Self(&ctx.active)
+    }
+}
+
+impl Drop for Busy<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -155,8 +216,13 @@ pub(crate) struct Inner {
     activity_lock: Mutex<()>,
     bus: broadcast::Sender<Activity>,
     pub shutdown: CancellationToken,
-    /// Set before tasks are cancelled, so their runs read as stopped, not cancelled.
-    stopping: std::sync::atomic::AtomicBool,
+    /// Cancelled when ofrd stops: turns in progress end as ERROR (interrupted).
+    interrupt: CancellationToken,
+    /// Serializes making factory copies with removing unused ones.
+    copies: Mutex<()>,
+    /// Set once restart recovery has picked up every task, so the copies
+    /// those tasks use are not removed before.
+    recovered: std::sync::atomic::AtomicBool,
     me: Weak<Inner>,
 }
 
@@ -184,21 +250,16 @@ impl Runtime {
         };
         let control = ControlServer::start(listen, hostname, shutdown.child_token()).await?;
 
-        // Restart recovery is phase 3; for now an interrupted run has failed.
-        for mut run in adapters.store.unfinished_runs()? {
-            run.state = RunState::Failed;
-            run.reason = Some("ofrd restarted while the run was in progress".into());
-            run.finished_at = Some(Timestamp::now());
-            adapters.store.put_run(&run)?;
-            if run.parent.is_none()
-                && let Some(mut task) = adapters.store.task(run.task)?
-            {
-                task.state = RunState::Failed;
-                task.finished_at = run.finished_at;
-                adapters.store.put_task(&task)?;
-            }
+        // Sandboxes that unfinished tasks still use stay; any other an earlier
+        // ofrd left behind goes.
+        let unfinished = adapters.store.unfinished_tasks()?;
+        let mut keep = vec![];
+        for id in &unfinished {
+            keep.extend(crate::journal::sandboxes(
+                journal(adapters.store.as_ref(), *id)?.iter().map(|(_, s)| s),
+            ));
         }
-        if let Err(e) = adapters.runner.cleanup().await {
+        if let Err(e) = adapters.runner.cleanup(&keep).await {
             tracing::warn!(error = %format!("{e:#}"), "could not clean up old sandboxes");
         }
 
@@ -215,7 +276,9 @@ impl Runtime {
             activity_lock: Mutex::new(()),
             bus,
             shutdown,
-            stopping: Default::default(),
+            interrupt: CancellationToken::new(),
+            copies: Mutex::new(()),
+            recovered: Default::default(),
             me: me.clone(),
         });
         let rt = Self { inner };
@@ -224,6 +287,11 @@ impl Runtime {
                 tracing::warn!(factory = %view.name, error = %e, "factory not loaded");
             }
         }
+        for id in unfinished {
+            rt.recover(id);
+        }
+        rt.inner.recovered.store(true, Ordering::SeqCst);
+        rt.inner.prune_copies();
         tokio::spawn(crate::automations::schedule_loop(rt.inner.clone()));
         Ok(rt)
     }
@@ -234,15 +302,34 @@ impl Runtime {
         async move { token.cancelled().await }
     }
 
-    /// Cancel every task and stop the control server.
+    /// Stop. Turns in progress end as ERROR (interrupted), and their tasks end;
+    /// tasks waiting for a person are left as they are, with their sandboxes,
+    /// for the next ofrd to pick up.
     pub async fn shutdown(&self) {
-        self.inner.stopping.store(true, std::sync::atomic::Ordering::SeqCst);
-        let tasks: Vec<_> = self.inner.tasks.lock().unwrap().values().cloned().collect();
-        for t in &tasks {
-            t.cancel.cancel();
+        let busy: Vec<TaskId> = {
+            let tasks = self.inner.tasks.lock().unwrap();
+            tasks
+                .values()
+                .filter(|t| t.active.load(Ordering::SeqCst) > 0)
+                .map(|t| t.id)
+                .collect()
+        };
+        self.inner.interrupt.cancel();
+        // The interrupted tasks end and release their sandboxes.
+        while busy.iter().any(|id| self.inner.tasks.lock().unwrap().contains_key(id)) {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
+        self.halt();
+    }
+
+    /// Stop at once, as if the process had died: nothing more is recorded, and
+    /// every task is left for the next ofrd to recover.
+    pub fn halt(&self) {
+        let tasks: Vec<_> = self.inner.tasks.lock().unwrap().drain().map(|(_, t)| t).collect();
         for t in tasks {
-            release_sandboxes(&t).await;
+            if let Some(flow) = t.flow.lock().unwrap().take() {
+                flow.abort();
+            }
         }
         self.inner.shutdown.cancel();
     }
@@ -279,6 +366,23 @@ impl Runtime {
                 diagnostics: catalog.iter().map(|d| d.to_string()).collect(),
             });
         }
+        // Tasks run from a copy of the factory as it was added, so an edit on
+        // disk reaches only tasks started after the factory is added again,
+        // and a task ofrd recovers after a restart runs the factory it started with.
+        let _copies = self.inner.copies.lock().unwrap();
+        let copy = self.inner.copies_dir().join(uuid::Uuid::new_v4().simple().to_string());
+        let factory = crate::journal::copy_factory(&root, &copy)
+            .map_err(|e| anyhow::anyhow!("copying the factory to {}: {e}", copy.display()))
+            .and_then(|()| ofr_ofs::load(&copy).map_err(|e| anyhow::anyhow!("{e}")))
+            .ok()
+            .and_then(|r| (r.errors() == 0).then_some(r.factory).flatten())
+            .ok_or_else(|| {
+                let _ = std::fs::remove_dir_all(&copy);
+                RuntimeError::Invalid(format!(
+                    "the factory at {} changed while it was being added; add it again",
+                    root.display()
+                ))
+            })?;
         let manifest = factory.manifest();
         let root_str = root.to_string_lossy().into_owned();
         let mut factories = self.inner.factories.write().unwrap();
@@ -290,17 +394,10 @@ impl Runtime {
                 manifest.name, existing.view.path
             )));
         }
-        let view = FactoryView {
-            name: manifest.name.clone(),
-            path: root_str,
-            description: manifest.description.clone(),
-            workers: factory.workers.keys().cloned().collect(),
-            foreman: factory.foreman().map(|w| w.name.clone()).unwrap_or_default(),
-            has_blueprint: manifest.blueprint.is_some(),
-            added_at: added_at
-                .or_else(|| factories.get(&manifest.name).map(|f| f.view.added_at))
-                .unwrap_or_else(Timestamp::now),
-        };
+        let added_at = added_at
+            .or_else(|| factories.get(&manifest.name).map(|f| f.view.added_at))
+            .unwrap_or_else(Timestamp::now);
+        let view = view_of(&factory, root_str, added_at);
         self.inner.adapters.store.put_factory(&view)?;
         factories.insert(
             view.name.clone(),
@@ -310,6 +407,8 @@ impl Runtime {
             }),
         );
         drop(factories);
+        drop(_copies);
+        self.inner.prune_copies();
         self.inner.schedule_wake.notify_one();
         Ok(view)
     }
@@ -373,59 +472,13 @@ impl Runtime {
 
     /// Start a task: check its target, record it and run it.
     pub(crate) fn start_task(&self, loaded: &Arc<LoadedFactory>, request: Start) -> Result<TaskView, RuntimeError> {
-        let f = &loaded.factory;
-        let factory = loaded.view.name.as_str();
-        let blueprint = f.manifest().blueprint.is_some();
-        // The root run, and where a blueprint is entered.
-        let (worker, entry) = match (&request.target.worker, &request.target.stage) {
-            (Some(_), Some(_)) => {
-                return Err(RuntimeError::Invalid(
-                    "a target is a worker or a stage, not both (§5.4)".into(),
-                ));
-            }
-            (_, Some(stage)) => {
-                let Some(bp) = f.manifest().blueprint.as_ref() else {
-                    return Err(RuntimeError::Invalid(format!(
-                        "stage `{stage}`: factory `{factory}` has no blueprint, so it has no stages (§5.4)"
-                    )));
-                };
-                // The worker driving the stage's scope enters it at that stage (ofr's choice).
-                let Some(scope) = crate::blueprint::Scope::root(bp).containing(stage) else {
-                    return Err(RuntimeError::NotFound(format!(
-                        "factory `{factory}` has no blueprint stage `{stage}`"
-                    )));
-                };
-                (
-                    scope.worker.to_string(),
-                    Some(Entry::At {
-                        stage: stage.clone(),
-                        inputs: request.prompt.clone(),
-                    }),
-                )
-            }
-            (Some(w), None) => {
-                if !f.workers.contains_key(w) {
-                    return Err(RuntimeError::NotFound(format!(
-                        "factory `{factory}` has no worker `{w}`; it has {}",
-                        loaded.view.workers.join(", ")
-                    )));
-                }
-                // With a blueprint, the foreman's task is the blueprint (§5.3).
-                let entry = (blueprint && *w == loaded.view.foreman).then(|| Entry::Start(request.prompt.clone()));
-                (w.clone(), entry)
-            }
-            (None, None) => (
-                loaded.view.foreman.clone(),
-                blueprint.then(|| Entry::Start(request.prompt.clone())),
-            ),
-        };
-
+        let (worker, entry) = plan(loaded, &request.target, &request.prompt)?;
         let now = Timestamp::now();
         let task_id = TaskId::new();
         let root = new_run(task_id, None, &worker, None);
         let task = TaskView {
             id: task_id,
-            factory: factory.to_string(),
+            factory: loaded.view.name.clone(),
             target: request.target.clone(),
             prompt: request.prompt.clone(),
             state: RunState::Queued,
@@ -440,19 +493,20 @@ impl Runtime {
         let store = &self.inner.adapters.store;
         store.put_task(&task)?;
         store.put_run(&root)?;
+        let recovery = Recovery {
+            factory: loaded.factory.root.clone(),
+            launch_repos: request.launch_repos.clone(),
+            payload: request.payload.clone(),
+        };
+        store.put_recovery(task_id, &serde_json::to_value(&recovery).map_err(anyhow::Error::from)?)?;
 
-        let ctx = Arc::new(TaskCtx {
-            id: task_id,
-            factory: loaded.clone(),
-            cancel: self.inner.shutdown.child_token(),
-            sandboxes: Mutex::new(vec![]),
-            secret_values: RwLock::new(HashSet::new()),
-            waiters: Mutex::new(HashMap::new()),
-            position: Mutex::new((None, None)),
-            launch_repos: request.launch_repos,
-            root_spec: request.root_spec,
-            payload: request.payload,
-        });
+        let ctx = new_ctx(
+            task_id,
+            loaded.clone(),
+            request.launch_repos,
+            request.root_spec,
+            request.payload,
+        );
         self.inner.tasks.lock().unwrap().insert(task_id, ctx.clone());
         emit(
             &self.inner,
@@ -465,27 +519,73 @@ impl Runtime {
             },
         );
         emit_state(&self.inner, &ctx, &root);
-
-        let inner = self.inner.clone();
-        let prompt = request.prompt;
-        tokio::spawn(async move {
-            let finished = match entry {
-                Some(entry) => crate::scope::run_task(&inner, &ctx, root, entry).await,
-                None => {
-                    let spec = ctx.run_spec(&root.worker);
-                    execute_run(&inner, &ctx, root, spec, &prompt).await
-                }
-            };
-            if let Ok(Some(mut task)) = inner.adapters.store.task(ctx.id) {
-                task.state = finished.state;
-                task.finished_at = finished.finished_at;
-                let _ = inner.adapters.store.put_task(&task);
-            }
-            ctx.cancel.cancel();
-            release_sandboxes(&ctx).await;
-            inner.tasks.lock().unwrap().remove(&ctx.id);
-        });
+        spawn_flow(&self.inner, ctx, root, entry, request.prompt);
         Ok(task)
+    }
+
+    /// Pick up a task an earlier ofrd left unfinished: replay its journal to
+    /// where it was. A task that cannot be picked up ends as ERROR.
+    fn recover(&self, id: TaskId) {
+        if let Err(why) = self.try_recover(id) {
+            tracing::warn!(task = %id, reason = %why, "could not recover a task");
+            end_unrecoverable(&self.inner, id, &why);
+        }
+    }
+
+    fn try_recover(&self, id: TaskId) -> Result<(), String> {
+        let store = &self.inner.adapters.store;
+        let task = store
+            .task(id)
+            .map_err(|e| format!("{e:#}"))?
+            .ok_or("its row is missing")?;
+        let recovery: Recovery = store
+            .recovery(id)
+            .map_err(|e| format!("{e:#}"))?
+            .ok_or("it was started by an ofrd without restart recovery")
+            .and_then(|v| serde_json::from_value(v).map_err(|_| "its recovery record is unreadable"))?;
+        let factory = ofr_ofs::load(&recovery.factory)
+            .ok()
+            .and_then(|r| (r.errors() == 0).then_some(r.factory).flatten())
+            .ok_or_else(|| {
+                format!(
+                    "its copy of the factory at {} is gone or unreadable",
+                    recovery.factory.display()
+                )
+            })?;
+        let view = match self.inner.factories.read().unwrap().get(&task.factory) {
+            Some(f) => f.view.clone(),
+            None => view_of(
+                &factory,
+                recovery.factory.to_string_lossy().into_owned(),
+                task.created_at,
+            ),
+        };
+        let loaded = Arc::new(LoadedFactory { view, factory });
+        let root_spec = task
+            .trigger
+            .as_ref()
+            .and_then(|t| loaded.factory.automation_run_spec(&t.automation));
+        let (_, entry) = plan(&loaded, &task.target, &task.prompt).map_err(|e| e.to_string())?;
+        let root = task
+            .runs
+            .iter()
+            .find(|r| r.parent.is_none())
+            .cloned()
+            .ok_or("it has no root run")?;
+        let steps = journal(store.as_ref(), id).map_err(|e| format!("its journal is unreadable: {e:#}"))?;
+
+        let ctx = new_ctx(id, loaded, recovery.launch_repos, root_spec, recovery.payload);
+        *ctx.journal_sandboxes.lock().unwrap() = crate::journal::sandboxes(steps.iter().map(|(_, s)| s));
+        for q in task.questions.iter().filter(|q| q.is_open()) {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            ctx.waiters.lock().unwrap().insert(q.id, tx);
+            ctx.early.lock().unwrap().insert(q.id, rx);
+        }
+        self.inner.tasks.lock().unwrap().insert(id, ctx.clone());
+        emit(&self.inner, &ctx, None, ActivityKind::TaskRecovered);
+        *ctx.replay.lock().unwrap() = Some(Replay::new(steps));
+        spawn_flow(&self.inner, ctx, root, entry, task.prompt);
+        Ok(())
     }
 
     /// A person answers a gate (`gate` set) or a run's question when no edge
@@ -683,6 +783,228 @@ impl Runtime {
     }
 }
 
+/// The root run's worker and where a blueprint is entered, for a target (§5.4).
+fn plan(
+    loaded: &LoadedFactory,
+    target: &ofr_types::Target,
+    prompt: &str,
+) -> Result<(String, Option<Entry>), RuntimeError> {
+    let f = &loaded.factory;
+    let factory = loaded.view.name.as_str();
+    let blueprint = f.manifest().blueprint.is_some();
+    Ok(match (&target.worker, &target.stage) {
+        (Some(_), Some(_)) => {
+            return Err(RuntimeError::Invalid(
+                "a target is a worker or a stage, not both (§5.4)".into(),
+            ));
+        }
+        (_, Some(stage)) => {
+            let Some(bp) = f.manifest().blueprint.as_ref() else {
+                return Err(RuntimeError::Invalid(format!(
+                    "stage `{stage}`: factory `{factory}` has no blueprint, so it has no stages (§5.4)"
+                )));
+            };
+            // The worker driving the stage's scope enters it at that stage (ofr's choice).
+            let Some(scope) = crate::blueprint::Scope::root(bp).containing(stage) else {
+                return Err(RuntimeError::NotFound(format!(
+                    "factory `{factory}` has no blueprint stage `{stage}`"
+                )));
+            };
+            (
+                scope.worker.to_string(),
+                Some(Entry::At {
+                    stage: stage.clone(),
+                    inputs: prompt.to_string(),
+                }),
+            )
+        }
+        (Some(w), None) => {
+            if !f.workers.contains_key(w) {
+                return Err(RuntimeError::NotFound(format!(
+                    "factory `{factory}` has no worker `{w}`; it has {}",
+                    loaded.view.workers.join(", ")
+                )));
+            }
+            // With a blueprint, the foreman's task is the blueprint (§5.3).
+            let entry = (blueprint && *w == loaded.view.foreman).then(|| Entry::Start(prompt.to_string()));
+            (w.clone(), entry)
+        }
+        (None, None) => (
+            loaded.view.foreman.clone(),
+            blueprint.then(|| Entry::Start(prompt.to_string())),
+        ),
+    })
+}
+
+fn new_ctx(
+    id: TaskId,
+    factory: Arc<LoadedFactory>,
+    launch_repos: Vec<ofr_ofs::ResolvedRepo>,
+    root_spec: Option<RunSpec>,
+    payload: Option<Value>,
+) -> Arc<TaskCtx> {
+    Arc::new(TaskCtx {
+        id,
+        factory,
+        cancel: CancellationToken::new(),
+        sandboxes: Mutex::new(vec![]),
+        secret_values: RwLock::new(HashSet::new()),
+        waiters: Mutex::new(HashMap::new()),
+        early: Mutex::new(HashMap::new()),
+        position: Mutex::new((None, None)),
+        launch_repos,
+        root_spec,
+        payload,
+        replay: Mutex::new(None),
+        journal_sandboxes: Mutex::new(vec![]),
+        active: AtomicUsize::new(0),
+        flow: Mutex::new(None),
+    })
+}
+
+/// Run a task to its end, then record that and release its sandboxes.
+fn spawn_flow(inner: &Arc<Inner>, ctx: Arc<TaskCtx>, root: RunView, entry: Option<Entry>, prompt: String) {
+    let inner = inner.clone();
+    let task = ctx.clone();
+    let handle = tokio::spawn(async move {
+        let finished = match entry {
+            Some(entry) => crate::scope::run_task(&inner, &ctx, root, entry).await,
+            None => {
+                let spec = ctx.run_spec(&root.worker);
+                execute_run(&inner, &ctx, root, spec, &prompt).await
+            }
+        };
+        ctx.go_live();
+        // Runs the flow did not reach, such as children a cut-off turn had
+        // spawned, end with the task.
+        if let Ok(Some(task)) = inner.adapters.store.task(ctx.id) {
+            for mut run in task.runs.into_iter().filter(|r| !r.state.is_final()) {
+                run.state = RunState::Error;
+                run.reason = Some(INTERRUPTED.into());
+                run.finished_at = Some(Timestamp::now());
+                put_state(&inner, &ctx, &run);
+            }
+        }
+        if let Ok(Some(mut task)) = inner.adapters.store.task(ctx.id) {
+            task.state = finished.state;
+            task.finished_at = finished.finished_at;
+            let _ = inner.adapters.store.put_task(&task);
+        }
+        ctx.cancel.cancel();
+        release_sandboxes(&inner, &ctx).await;
+        inner.tasks.lock().unwrap().remove(&ctx.id);
+        inner.prune_copies();
+    });
+    *task.flow.lock().unwrap() = Some(handle.abort_handle());
+}
+
+/// End a task that cannot be recovered, and every unfinished run in it, as ERROR.
+fn end_unrecoverable(inner: &Arc<Inner>, id: TaskId, why: &str) {
+    let store = &inner.adapters.store;
+    let Ok(Some(mut task)) = store.task(id) else { return };
+    let now = Timestamp::now();
+    let reason = format!("could not continue after ofrd restarted: {why}");
+    for mut run in task.runs.clone().into_iter().filter(|r| !r.state.is_final()) {
+        run.state = RunState::Error;
+        run.reason = Some(reason.clone());
+        run.finished_at = Some(now);
+        let _ = store.put_run(&run);
+        let mut a = Activity {
+            schema: ACTIVITY_SCHEMA,
+            seq: 0,
+            time: now,
+            factory: task.factory.clone(),
+            task: id,
+            run: Some(run.id),
+            kind: ActivityKind::RunState {
+                worker: run.worker.clone(),
+                state: run.state,
+                parent: run.parent,
+                reason: run.reason.clone(),
+            },
+        };
+        let _lock = inner.activity_lock.lock().unwrap();
+        if store.append_activity(&mut a).is_ok() {
+            let _ = inner.bus.send(a);
+        }
+    }
+    task.state = RunState::Error;
+    task.finished_at = Some(now);
+    let _ = store.put_task(&task);
+    if let Ok(steps) = journal(store.as_ref(), id) {
+        let runner = inner.adapters.runner.clone();
+        let ids = crate::journal::sandboxes(steps.iter().map(|(_, s)| s));
+        tokio::spawn(async move {
+            for sandbox in ids {
+                let _ = runner.remove(&sandbox).await;
+            }
+        });
+    }
+}
+
+/// How ofrd shows a factory.
+fn view_of(factory: &ofr_ofs::Factory, path: String, added_at: Timestamp) -> FactoryView {
+    let manifest = factory.manifest();
+    FactoryView {
+        name: manifest.name.clone(),
+        path,
+        description: manifest.description.clone(),
+        workers: factory.workers.keys().cloned().collect(),
+        foreman: factory.foreman().map(|w| w.name.clone()).unwrap_or_default(),
+        has_blueprint: manifest.blueprint.is_some(),
+        added_at,
+    }
+}
+
+/// A task's journal, as steps.
+fn journal(store: &dyn Store, task: TaskId) -> anyhow::Result<Vec<(RunId, Step)>> {
+    store
+        .steps(task)?
+        .into_iter()
+        .map(|(run, v)| Ok((run, serde_json::from_value(v)?)))
+        .collect()
+}
+
+impl Inner {
+    /// Where factory copies are kept.
+    fn copies_dir(&self) -> PathBuf {
+        self.adapters.store.blob_dir().join("factories")
+    }
+
+    /// Remove factory copies that no factory or task uses any more.
+    pub(crate) fn prune_copies(&self) {
+        if !self.recovered.load(Ordering::SeqCst) {
+            return;
+        }
+        let _copies = self.copies.lock().unwrap();
+        let mut used: HashSet<PathBuf> = self
+            .factories
+            .read()
+            .unwrap()
+            .values()
+            .map(|f| f.factory.root.clone())
+            .collect();
+        used.extend(
+            self.tasks
+                .lock()
+                .unwrap()
+                .values()
+                .map(|t| t.factory.factory.root.clone()),
+        );
+        let Ok(entries) = std::fs::read_dir(self.copies_dir()) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !used.contains(&path)
+                && let Err(e) = std::fs::remove_dir_all(&path)
+            {
+                tracing::warn!(path = %path.display(), error = %e, "could not remove an unused factory copy");
+            }
+        }
+    }
+}
+
 /// A stream fed by a task that sends into a channel.
 fn async_stream<F, Fut>(f: F) -> impl Stream<Item = Activity> + Send + 'static
 where
@@ -694,17 +1016,29 @@ where
     tokio_stream::wrappers::ReceiverStream::new(rx)
 }
 
-async fn release_sandboxes(ctx: &TaskCtx) {
+async fn release_sandboxes(inner: &Inner, ctx: &TaskCtx) {
     let sandboxes: Vec<_> = std::mem::take(&mut *ctx.sandboxes.lock().unwrap());
+    let mut left: Vec<String> = std::mem::take(&mut *ctx.journal_sandboxes.lock().unwrap());
     for s in sandboxes {
+        left.retain(|id| id != s.id());
         if let Err(e) = s.release().await {
             tracing::warn!(task = %ctx.id, error = %format!("{e:#}"), "could not release a sandbox");
+        }
+    }
+    // Sandboxes from before a restart that this ofrd never attached.
+    for id in left {
+        if let Err(e) = inner.adapters.runner.remove(&id).await {
+            tracing::warn!(task = %ctx.id, error = %format!("{e:#}"), "could not remove a sandbox");
         }
     }
 }
 
 /// Record an activity item, then broadcast it. Secret values are redacted.
 pub(crate) fn emit(inner: &Inner, ctx: &TaskCtx, run: Option<RunId>, kind: ActivityKind) {
+    // A replayed step was recorded and broadcast the first time.
+    if ctx.replaying() {
+        return;
+    }
     let kind = redact(kind, &ctx.secret_values.read().unwrap());
     let mut a = Activity {
         schema: ACTIVITY_SCHEMA,
@@ -810,8 +1144,19 @@ pub(crate) fn new_run(task: TaskId, parent: Option<RunId>, worker: &str, stage: 
     }
 }
 
+/// Save a run's row, except while replaying, which leaves the rows as they are.
+pub(crate) fn save_run(inner: &Inner, ctx: &TaskCtx, run: &RunView) {
+    if !ctx.replaying() {
+        let _ = inner.adapters.store.put_run(run);
+    }
+}
+
 /// Save a run's row, say so on the activity stream, and keep the task's row in step.
 pub(crate) fn put_state(inner: &Inner, ctx: &TaskCtx, run: &RunView) {
+    // Replay leaves the rows as the earlier ofrd wrote them.
+    if ctx.replaying() {
+        return;
+    }
     let _ = inner.adapters.store.put_run(run);
     emit_state(inner, ctx, run);
     refresh_task(inner, ctx);
@@ -820,6 +1165,9 @@ pub(crate) fn put_state(inner: &Inner, ctx: &TaskCtx, run: &RunView) {
 /// The task's row shows its root run's state, BLOCKED while any of its runs
 /// waits for a person, and its blueprint position.
 pub(crate) fn refresh_task(inner: &Inner, ctx: &TaskCtx) {
+    if ctx.replaying() {
+        return;
+    }
     let store = &inner.adapters.store;
     let Ok(Some(mut task)) = store.task(ctx.id) else { return };
     if task.state.is_final() {
@@ -903,11 +1251,29 @@ pub(crate) async fn execute_run(
     }
 }
 
-/// A run whose harness session is open.
+/// A run whose harness session is open, or, after a restart, can be resumed.
 pub(crate) struct Live {
     pub run: RunView,
     session: Option<Box<dyn Session>>,
+    /// The sandbox and session to resume before the next turn.
+    resume: Option<Resume>,
     pub point: Arc<Mutex<Point>>,
+}
+
+/// Where a run's session lives, to resume it after a restart.
+struct Resume {
+    spec: RunSpec,
+    sandbox: String,
+    user: AgentUser,
+    workdir: String,
+}
+
+/// A journal that does not match the task's course.
+fn off_course(ctx: &TaskCtx, step: Option<Step>, expected: &str) -> Stop {
+    ctx.go_live();
+    Stop::error(format!(
+        "could not continue after ofrd restarted: the journal has {step:?} where {expected} was expected"
+    ))
 }
 
 /// Prepare a run's sandbox and start its harness session. On failure the run
@@ -918,24 +1284,97 @@ pub(crate) async fn open_run(
     mut run: RunView,
     spec: &RunSpec,
 ) -> Result<Live, Box<RunView>> {
-    run.state = RunState::Inprogress;
-    put_state(inner, ctx, &run);
     let point = Arc::new(Mutex::new(Point::default()));
-    let opened = tokio::select! {
-        r = prepare(inner, ctx, &run, spec, point.clone()) => r,
-        _ = ctx.cancel.cancelled() => Err(Stop::cancelled()),
-    };
-    let live = Live {
+    let live = |run: RunView| Live {
         run,
         session: None,
-        point,
+        resume: None,
+        point: point.clone(),
+    };
+    if ctx.replaying() {
+        match ctx.next_step(run.id) {
+            None => {}
+            Some(Step::Opening) => {
+                let stored = inner
+                    .adapters
+                    .store
+                    .task(ctx.id)
+                    .ok()
+                    .flatten()
+                    .and_then(|t| t.runs.into_iter().find(|r| r.id == run.id));
+                let mut stored = stored.unwrap_or(run);
+                match ctx.next_step(stored.id) {
+                    Some(Step::Opened { sandbox, user, workdir }) => {
+                        if !stored.state.is_final() {
+                            stored.state = RunState::Inprogress;
+                        }
+                        let mut l = live(stored);
+                        l.resume = Some(Resume {
+                            spec: spec.clone(),
+                            sandbox,
+                            user,
+                            workdir,
+                        });
+                        return Ok(l);
+                    }
+                    Some(Step::OpenFailed { .. }) => return Err(Box::new(stored)),
+                    // Preparing the sandbox was cut off.
+                    None => {
+                        let stop = Stop::error(INTERRUPTED);
+                        record(
+                            inner,
+                            ctx,
+                            stored.id,
+                            &Step::OpenFailed {
+                                state: stop.state,
+                                reason: stop.reason.clone(),
+                            },
+                        );
+                        return Err(Box::new(close_run(inner, ctx, live(stored), Err(stop)).await));
+                    }
+                    other => {
+                        let stop = off_course(ctx, other, "the sandbox");
+                        return Err(Box::new(close_run(inner, ctx, live(stored), Err(stop)).await));
+                    }
+                }
+            }
+            other => {
+                let stop = off_course(ctx, other, "the run opening");
+                return Err(Box::new(close_run(inner, ctx, live(run), Err(stop)).await));
+            }
+        }
+    }
+    run.state = RunState::Inprogress;
+    put_state(inner, ctx, &run);
+    record(inner, ctx, run.id, &Step::Opening);
+    let opened = {
+        let _busy = Busy::new(ctx);
+        tokio::select! {
+            r = prepare(inner, ctx, &run, spec, point.clone()) => r,
+            _ = ctx.cancel.cancelled() => Err(Stop::cancelled()),
+            _ = inner.interrupt.cancelled() => Err(Stop::error(INTERRUPTED)),
+        }
     };
     match opened {
-        Ok(session) => Ok(Live {
-            session: Some(session),
-            ..live
-        }),
-        Err(stop) => Err(Box::new(close_run(inner, ctx, live, Err(stop)).await)),
+        Ok((session, opened)) => {
+            record(inner, ctx, run.id, &opened);
+            Ok(Live {
+                session: Some(session),
+                ..live(run)
+            })
+        }
+        Err(stop) => {
+            record(
+                inner,
+                ctx,
+                run.id,
+                &Step::OpenFailed {
+                    state: stop.state,
+                    reason: stop.reason.clone(),
+                },
+            );
+            Err(Box::new(close_run(inner, ctx, live(run), Err(stop)).await))
+        }
     }
 }
 
@@ -947,20 +1386,105 @@ pub(crate) async fn send(
     live: &mut Live,
     message: &str,
 ) -> Result<HarnessOutcome, Stop> {
-    let Some(session) = live.session.as_mut() else {
-        return Err(Stop::failed("the harness session is closed"));
+    let ended = if ctx.replaying() {
+        match ctx.next_step(live.run.id) {
+            None => None,
+            Some(Step::TurnStarted) => match ctx.next_step(live.run.id) {
+                Some(Step::TurnEnded {
+                    result,
+                    is_error,
+                    cost_usd,
+                    finished,
+                    opened,
+                }) => {
+                    // What the agent did through the control server, again.
+                    let mut p = live.point.lock().unwrap();
+                    for (gate, note) in opened {
+                        p.answered.remove(&gate);
+                        p.open.push(gate.clone());
+                        p.opened.push((gate, note));
+                    }
+                    p.finished = finished;
+                    Some(Ok(HarnessOutcome {
+                        result,
+                        is_error,
+                        cost_usd,
+                    }))
+                }
+                Some(Step::TurnFailed { state, reason }) => Some(Err(Stop { state, reason })),
+                // The turn was cut off.
+                None => {
+                    let stop = Stop::error(INTERRUPTED);
+                    record(
+                        inner,
+                        ctx,
+                        live.run.id,
+                        &Step::TurnFailed {
+                            state: stop.state,
+                            reason: stop.reason.clone(),
+                        },
+                    );
+                    Some(Err(stop))
+                }
+                other => Some(Err(off_course(ctx, other, "the end of a turn"))),
+            },
+            other => Some(Err(off_course(ctx, other, "a turn"))),
+        }
+    } else {
+        None
     };
-    let outcome = tokio::select! {
-        r = session.send(message) => r.map_err(|e| Stop::failed(format!("{e:#}"))),
-        _ = ctx.cancel.cancelled() => Err(Stop::cancelled()),
+    let outcome = match ended {
+        Some(r) => r,
+        None => {
+            record(inner, ctx, live.run.id, &Step::TurnStarted);
+            let r = {
+                let _busy = Busy::new(ctx);
+                tokio::select! {
+                    r = turn(inner, ctx, live, message) => r,
+                    _ = ctx.cancel.cancelled() => Err(Stop::cancelled()),
+                    _ = inner.interrupt.cancelled() => Err(Stop::error(INTERRUPTED)),
+                }
+            };
+            let step = match &r {
+                Ok(o) => {
+                    let p = live.point.lock().unwrap();
+                    Step::TurnEnded {
+                        result: o.result.clone(),
+                        is_error: o.is_error,
+                        cost_usd: o.cost_usd,
+                        finished: p.finished.clone(),
+                        opened: p.opened.clone(),
+                    }
+                }
+                Err(stop) => Step::TurnFailed {
+                    state: stop.state,
+                    reason: stop.reason.clone(),
+                },
+            };
+            record(inner, ctx, live.run.id, &step);
+            r
+        }
     }?;
     live.run.result = outcome.result.clone();
     live.run.cost_usd = outcome.cost_usd.or(live.run.cost_usd);
-    let _ = inner.adapters.store.put_run(&live.run);
+    save_run(inner, ctx, &live.run);
     if outcome.is_error {
         return Err(Stop::failed("the harness reported an error"));
     }
     Ok(outcome)
+}
+
+/// One turn in the run's session, resuming the session first after a restart.
+async fn turn(inner: &Arc<Inner>, ctx: &Arc<TaskCtx>, live: &mut Live, message: &str) -> Result<HarnessOutcome, Stop> {
+    if live.session.is_none()
+        && let Some(r) = live.resume.take()
+    {
+        live.session = Some(resume(inner, ctx, &live.run, r, live.point.clone()).await?);
+    }
+    let Some(session) = live.session.as_mut() else {
+        return Err(Stop::failed("the harness session is closed"));
+    };
+    session.send(message).await.map_err(|e| Stop::failed(format!("{e:#}")))
 }
 
 /// End a run's session and set its final state.
@@ -970,9 +1494,25 @@ pub(crate) async fn close_run(
     mut live: Live,
     outcome: Result<(), Stop>,
 ) -> RunView {
+    // A run that ended before the restart keeps the row it ended with.
+    if ctx.replaying()
+        && let Ok(Some(task)) = inner.adapters.store.task(ctx.id)
+        && let Some(stored) = task
+            .runs
+            .into_iter()
+            .find(|r| r.id == live.run.id && r.state.is_final())
+    {
+        return stored;
+    }
     inner.control.close(live.run.id);
+    let interrupted = matches!(&outcome, Err(stop) if stop.reason == INTERRUPTED);
     if let Some(session) = live.session.take() {
-        session.close().await;
+        // A cut-off turn is not waited for: removing its sandbox ends it.
+        if interrupted {
+            drop(session);
+        } else {
+            session.close().await;
+        }
     }
     let run = &mut live.run;
     match outcome {
@@ -982,11 +1522,7 @@ pub(crate) async fn close_run(
             run.reason = Some(stop.reason);
         }
     }
-    if inner.stopping.load(std::sync::atomic::Ordering::SeqCst) && run.state != RunState::Succeeded {
-        // ofrd stopping is not a person cancelling: the run failed, as after a restart.
-        run.state = RunState::Failed;
-        run.reason = Some("ofrd stopped while the run was in progress".into());
-    } else if ctx.cancel.is_cancelled() && run.state != RunState::Succeeded {
+    if ctx.cancel.is_cancelled() && run.state != RunState::Succeeded {
         // A task cancelled while this run was finishing still reads as cancelled.
         run.state = RunState::Cancelled;
         run.reason = Some("cancelled".into());
@@ -1004,11 +1540,50 @@ pub(crate) async fn ask(
     live: &mut Live,
     questions: Vec<QuestionView>,
 ) -> Result<Vec<QuestionView>, Stop> {
+    let mut questions = questions;
+    let mut fresh = true;
+    if ctx.replaying() {
+        match ctx.next_step(live.run.id) {
+            None => {}
+            Some(Step::Asked { questions: asked }) => {
+                // The questions as first asked, with any answer given since.
+                let stored = inner.adapters.store.task(ctx.id).ok().flatten().map(|t| t.questions);
+                questions = asked
+                    .into_iter()
+                    .map(|q| stored.iter().flatten().find(|s| s.id == q.id).cloned().unwrap_or(q))
+                    .collect();
+                fresh = false;
+            }
+            other => return Err(off_course(ctx, other, "questions")),
+        }
+    }
+    if questions.iter().all(|q| q.answer.is_some()) && !fresh {
+        live.run.state = RunState::Inprogress;
+        save_run(inner, ctx, &live.run);
+        return Ok(questions);
+    }
+    if fresh {
+        record(
+            inner,
+            ctx,
+            live.run.id,
+            &Step::Asked {
+                questions: questions.clone(),
+            },
+        );
+    }
     let mut waiting = vec![];
-    for q in &questions {
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        ctx.waiters.lock().unwrap().insert(q.id, tx);
+    for q in questions.iter().filter(|q| q.answer.is_none()) {
+        let early = ctx.early.lock().unwrap().remove(&q.id);
+        let rx = early.unwrap_or_else(|| {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            ctx.waiters.lock().unwrap().insert(q.id, tx);
+            rx
+        });
         waiting.push(rx);
+        if !fresh {
+            continue;
+        }
         inner
             .adapters
             .store
@@ -1033,6 +1608,8 @@ pub(crate) async fn ask(
     }
     live.run.state = RunState::Blocked;
     put_state(inner, ctx, &live.run);
+    // Waiting for a person: whatever follows is live.
+    ctx.go_live();
     let answers = tokio::select! {
         r = futures::future::join_all(waiting) => r,
         _ = ctx.cancel.cancelled() => {
@@ -1043,29 +1620,34 @@ pub(crate) async fn ask(
             return Err(Stop::cancelled());
         }
     };
-    let answers: Vec<QuestionView> = answers.into_iter().filter_map(Result::ok).collect();
-    if answers.len() != questions.len() {
+    let mut got: Vec<QuestionView> = answers.into_iter().filter_map(Result::ok).collect();
+    if got.len() != questions.iter().filter(|q| q.answer.is_none()).count() {
         return Err(Stop::cancelled());
     }
+    let answers = questions
+        .into_iter()
+        .map(|q| match got.iter().position(|a| a.id == q.id) {
+            Some(i) => got.remove(i),
+            None => q,
+        })
+        .collect();
     live.run.state = RunState::Inprogress;
     put_state(inner, ctx, &live.run);
     Ok(answers)
 }
 
-/// The sandbox, setup commands and harness session of a run.
-async fn prepare(
-    inner: &Arc<Inner>,
-    ctx: &Arc<TaskCtx>,
-    run: &RunView,
-    spec: &RunSpec,
-    point: Arc<Mutex<Point>>,
-) -> Result<Box<dyn Session>, Stop> {
-    let a = &inner.adapters;
-    let run_id = run.id;
-    let say = |kind: ActivityKind| emit(inner, ctx, Some(run_id), kind);
-    let notice = |message: String| say(ActivityKind::Notice { message });
+/// The run's credentials and MCP servers: what both starting and resuming a
+/// session need.
+struct Creds {
+    harness: Arc<dyn Harness>,
+    /// The run's secrets, for the sandbox's environment.
+    env: Vec<(String, String)>,
+    auth: HarnessAuthValue,
+    mcp_servers: Map<String, Value>,
+}
 
-    // What this phase cannot provide yet fails closed, or is said out loud.
+fn creds(inner: &Arc<Inner>, ctx: &Arc<TaskCtx>, run: &RunView, spec: &RunSpec) -> Result<Creds, Stop> {
+    let a = &inner.adapters;
     let harness = a.harnesses.get(&spec.harness.kind).cloned().ok_or_else(|| {
         Stop::error(format!(
             "harness `{}` is not installed in ofrd; installed: {}",
@@ -1077,6 +1659,88 @@ async fn prepare(
             }
         ))
     })?;
+    // Secrets (§5.1): only the names the run spec lists reach the sandbox.
+    let mut env = vec![];
+    let mut values: HashMap<String, String> = HashMap::new();
+    for name in &spec.secrets {
+        let value = a.secrets.get(name).ok_or_else(|| {
+            Stop::error(format!(
+                "secret `{name}` has no value; set it in ofrd's environment and try again"
+            ))
+        })?;
+        values.insert(name.clone(), value.clone());
+        env.push((name.clone(), value));
+    }
+    let auth = match &spec.harness.auth {
+        Some(auth) if auth.source == AuthSource::Secret => {
+            let name = auth.secret_name.clone().unwrap_or_default();
+            let value = a.secrets.get(&name).ok_or_else(|| {
+                Stop::error(format!(
+                    "the harness's auth secret `{name}` has no value; set it in ofrd's environment and try again"
+                ))
+            })?;
+            ctx.secret_values.write().unwrap().insert(value.clone());
+            HarnessAuthValue::Secret(value)
+        }
+        _ => HarnessAuthValue::Environment,
+    };
+    ctx.secret_values.write().unwrap().extend(values.values().cloned());
+    let mcp_servers = expand_mcp(&spec.mcp_servers, &values).map_err(Stop::error)?;
+    if mcp_servers.contains_key(CONTROL_SERVER_NAME) {
+        emit(
+            inner,
+            ctx,
+            Some(run.id),
+            ActivityKind::Notice {
+                message: format!(
+                    "the MCP server `{CONTROL_SERVER_NAME}` is reserved for ofr's control server, which replaces it in this run"
+                ),
+            },
+        );
+    }
+    Ok(Creds {
+        harness,
+        env,
+        auth,
+        mcp_servers,
+    })
+}
+
+/// Reattach a run's sandbox after a restart and resume its harness session.
+async fn resume(
+    inner: &Arc<Inner>,
+    ctx: &Arc<TaskCtx>,
+    run: &RunView,
+    r: Resume,
+    point: Arc<Mutex<Point>>,
+) -> Result<Box<dyn Session>, Stop> {
+    let c = creds(inner, ctx, run, &r.spec)?;
+    let sandbox = inner
+        .adapters
+        .runner
+        .attach(&r.sandbox)
+        .await
+        .map_err(|e| Stop::error(format!("could not continue after ofrd restarted: {e}")))?;
+    ctx.sandboxes.lock().unwrap().push(sandbox.clone());
+    start_session(inner, ctx, run, &r.spec, c, sandbox, r.user, r.workdir, point, true).await
+}
+
+/// The sandbox, setup commands and harness session of a run, and the journal
+/// step that says where the session lives.
+async fn prepare(
+    inner: &Arc<Inner>,
+    ctx: &Arc<TaskCtx>,
+    run: &RunView,
+    spec: &RunSpec,
+    point: Arc<Mutex<Point>>,
+) -> Result<(Box<dyn Session>, Step), Stop> {
+    let a = &inner.adapters;
+    let run_id = run.id;
+    let say = |kind: ActivityKind| emit(inner, ctx, Some(run_id), kind);
+    let notice = |message: String| say(ActivityKind::Notice { message });
+
+    // What this phase cannot provide yet fails closed, or is said out loud.
+    let c = creds(inner, ctx, run, spec)?;
     if spec.network_policy.is_some() {
         return Err(Stop::error(
             "this run has a networkPolicy, and ofr enforces network policies from phase 4; \
@@ -1113,39 +1777,6 @@ async fn prepare(
         checkouts.push((r.owner.clone(), r.name.clone(), forge));
     }
 
-    // Secrets (§5.1): only the names the run spec lists reach the sandbox.
-    let mut env = vec![];
-    let mut values: HashMap<String, String> = HashMap::new();
-    for name in &spec.secrets {
-        let value = a.secrets.get(name).ok_or_else(|| {
-            Stop::error(format!(
-                "secret `{name}` has no value; set it in ofrd's environment and try again"
-            ))
-        })?;
-        values.insert(name.clone(), value.clone());
-        env.push((name.clone(), value));
-    }
-    let auth = match &spec.harness.auth {
-        Some(auth) if auth.source == AuthSource::Secret => {
-            let name = auth.secret_name.clone().unwrap_or_default();
-            let value = a.secrets.get(&name).ok_or_else(|| {
-                Stop::error(format!(
-                    "the harness's auth secret `{name}` has no value; set it in ofrd's environment and try again"
-                ))
-            })?;
-            ctx.secret_values.write().unwrap().insert(value.clone());
-            HarnessAuthValue::Secret(value)
-        }
-        _ => HarnessAuthValue::Environment,
-    };
-    ctx.secret_values.write().unwrap().extend(values.values().cloned());
-    let mut mcp_servers = expand_mcp(&spec.mcp_servers, &values).map_err(Stop::error)?;
-    if mcp_servers.contains_key(CONTROL_SERVER_NAME) {
-        notice(format!(
-            "the MCP server `{CONTROL_SERVER_NAME}` is reserved for ofr's control server, which replaces it in this run"
-        ));
-    }
-
     // The sandbox.
     let (runner_name, runner_spec) = match &spec.runner {
         Some(r) => (r.name.clone(), r.spec.clone()),
@@ -1177,9 +1808,9 @@ async fn prepare(
             .clone()
             .unwrap_or_else(|| inner.config.default_shape.clone()),
         spec: runner_spec.clone(),
-        env,
+        env: c.env.clone(),
         mounts: {
-            let mut m = harness.mounts();
+            let mut m = c.harness.mounts();
             for (_, _, forge) in &checkouts {
                 for mount in forge.mounts() {
                     if !m.contains(&mount) {
@@ -1244,6 +1875,31 @@ async fn prepare(
         }
     }
 
+    let opened = Step::Opened {
+        sandbox: sandbox.id().to_string(),
+        user: user.clone(),
+        workdir: workdir.clone(),
+    };
+    let session = start_session(inner, ctx, run, spec, c, sandbox, user, workdir, point, false).await?;
+    Ok((session, opened))
+}
+
+/// Open the run's control endpoint and start, or resume, its harness session.
+#[allow(clippy::too_many_arguments)]
+async fn start_session(
+    inner: &Arc<Inner>,
+    ctx: &Arc<TaskCtx>,
+    run: &RunView,
+    spec: &RunSpec,
+    c: Creds,
+    sandbox: Arc<dyn Sandbox>,
+    user: AgentUser,
+    workdir: String,
+    point: Arc<Mutex<Point>>,
+    resume: bool,
+) -> Result<Box<dyn Session>, Stop> {
+    let run_id = run.id;
+    let mut mcp_servers = c.mcp_servers;
     // The control server, under its reserved name.
     let entry = inner.control.open(
         inner.me.clone(),
@@ -1257,7 +1913,7 @@ async fn prepare(
     );
     mcp_servers.insert(CONTROL_SERVER_NAME.into(), entry);
 
-    let blob = raw_log(&a.store.blob_dir(), run.id);
+    let blob = raw_log(&inner.adapters.store.blob_dir(), run.id);
     let raw = move |line: &str| {
         if let Some(f) = &blob {
             let _ = writeln!(f.lock().unwrap(), "{line}");
@@ -1278,11 +1934,15 @@ async fn prepare(
         user,
         workdir,
         mcp_servers,
-        auth,
+        auth: c.auth,
+        resume,
         emit: Arc::new(emit_kind),
         raw: Arc::new(raw),
     };
-    harness.start(session).await.map_err(|e| Stop::failed(format!("{e:#}")))
+    c.harness
+        .start(session)
+        .await
+        .map_err(|e| Stop::failed(format!("{e:#}")))
 }
 
 fn raw_log(dir: &std::path::Path, run: RunId) -> Option<Mutex<std::fs::File>> {

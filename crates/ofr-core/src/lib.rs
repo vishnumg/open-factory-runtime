@@ -12,12 +12,16 @@
 //! `finish_stage`, gates pause runs until a person answers, and every stage of
 //! another worker is a child run. Without one, workers hand work on with
 //! `spawn_worker` (§5.2).
+//!
+//! Each task keeps a journal, so a restarted ofrd picks up tasks that were
+//! waiting for a person where they were (see `journal`; ofr's choice).
 
 pub mod adapters;
 mod automations;
 mod blueprint;
 mod control;
 pub mod ingress;
+mod journal;
 mod runtime;
 mod scope;
 pub mod triggers;

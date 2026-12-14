@@ -3,7 +3,7 @@
 //! One run is one `claude -p` process in the run's sandbox, in streaming JSON
 //! mode. ofrd mounts the host's claude binary read-only into the sandbox, so any
 //! glibc-based image works. The worker's prompt is appended to claude's system
-//! prompt, the trigger prompt is the first user message, and every line claude
+//! prompt, each message ofr sends is one user message, and every line claude
 //! prints becomes activity.
 
 use std::path::{Path, PathBuf};
@@ -11,10 +11,15 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, anyhow};
 use async_trait::async_trait;
 use futures::StreamExt;
-use ofr_core::{ExecOptions, Harness, HarnessAuthValue, HarnessOutcome, HarnessSession, Mount, ProcessOutput};
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+
+use futures::Stream;
+use ofr_core::{ExecOptions, Harness, HarnessAuthValue, HarnessOutcome, HarnessSession, Mount, ProcessOutput, Session};
 use ofr_types::ActivityKind;
 use serde_json::{Map, Value, json};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncWrite, AsyncWriteExt};
 
 /// The `harness.type` this adapter serves.
 pub const HARNESS_TYPE: &str = "claude-code";
@@ -307,9 +312,9 @@ impl Harness for ClaudeCli {
         }]
     }
 
-    async fn run(&self, s: HarnessSession<'_>) -> anyhow::Result<HarnessOutcome> {
+    async fn start(&self, s: HarnessSession) -> anyhow::Result<Box<dyn Session>> {
         let user = s.user.name.as_str();
-        let sandbox = s.sandbox;
+        let sandbox = s.sandbox.as_ref();
 
         // The session's files. mcp.json holds credentials, so only the agent reads it.
         sandbox
@@ -364,77 +369,122 @@ impl Harness for ClaudeCli {
             workdir: Some(sandbox.workspace().into()),
             env,
         };
-        let mut process = sandbox.spawn(&argv, &options).await.context("starting claude")?;
+        let process = sandbox.spawn(&argv, &options).await.context("starting claude")?;
+        Ok(Box::new(ClaudeSession {
+            stdin: Some(process.stdin),
+            output: process.output,
+            exit: Some(process.exit),
+            pending: Vec::new(),
+            stderr: Vec::new(),
+            emit: s.emit,
+            raw: s.raw,
+        }))
+    }
+}
 
-        let mut line = user_message(s.prompt);
-        line.push('\n');
-        process
-            .stdin
-            .write_all(line.as_bytes())
-            .await
-            .context("sending the prompt to claude")?;
-        process.stdin.flush().await?;
-        let mut stdin = Some(process.stdin);
+/// One `claude -p` process. Its streaming JSON input takes one user message per
+/// line and answers each with a turn that ends in a `result` line; the process
+/// keeps running, waiting for the next message, until stdin closes.
+struct ClaudeSession {
+    stdin: Option<Pin<Box<dyn AsyncWrite + Send>>>,
+    output: Pin<Box<dyn Stream<Item = ProcessOutput> + Send>>,
+    exit: Option<Pin<Box<dyn Future<Output = Option<i64>> + Send>>>,
+    pending: Vec<u8>,
+    stderr: Vec<u8>,
+    emit: Arc<dyn Fn(ActivityKind) + Send + Sync>,
+    raw: Arc<dyn Fn(&str) + Send + Sync>,
+}
 
-        let mut outcome: Option<HarnessOutcome> = None;
-        let mut pending = Vec::<u8>::new();
-        let mut stderr = Vec::<u8>::new();
-        while let Some(chunk) = process.output.next().await {
-            match chunk {
+impl ClaudeSession {
+    /// Read output until a turn's result, or until the process ends.
+    async fn read_turn(&mut self) -> Option<HarnessOutcome> {
+        loop {
+            while let Some(i) = self.pending.iter().position(|c| *c == b'\n') {
+                let raw: Vec<u8> = self.pending.drain(..=i).collect();
+                let text = String::from_utf8_lossy(&raw);
+                let text = text.trim();
+                if text.is_empty() {
+                    continue;
+                }
+                (self.raw)(text);
+                let Ok(v) = serde_json::from_str::<Value>(text) else {
+                    tracing::debug!(line = %text, "claude printed a line that is not JSON");
+                    continue;
+                };
+                match map_line(&v) {
+                    Line::Activity(items) => items.into_iter().for_each(|k| (self.emit)(k)),
+                    Line::Result(o, kind) => {
+                        (self.emit)(kind);
+                        return Some(o);
+                    }
+                    Line::Ignored => {}
+                }
+            }
+            match self.output.next().await? {
                 ProcessOutput::Stderr(b) => {
-                    stderr.extend_from_slice(&b);
-                    if stderr.len() > 16 * 1024 {
-                        stderr.drain(..stderr.len() - 16 * 1024);
+                    self.stderr.extend_from_slice(&b);
+                    if self.stderr.len() > 16 * 1024 {
+                        self.stderr.drain(..self.stderr.len() - 16 * 1024);
                     }
                 }
-                ProcessOutput::Stdout(b) => {
-                    pending.extend_from_slice(&b);
-                    while let Some(i) = pending.iter().position(|c| *c == b'\n') {
-                        let raw: Vec<u8> = pending.drain(..=i).collect();
-                        let text = String::from_utf8_lossy(&raw);
-                        let text = text.trim();
-                        if text.is_empty() {
-                            continue;
-                        }
-                        (s.raw)(text);
-                        let Ok(v) = serde_json::from_str::<Value>(text) else {
-                            tracing::debug!(line = %text, "claude printed a line that is not JSON");
-                            continue;
-                        };
-                        match map_line(&v) {
-                            Line::Activity(items) => items.into_iter().for_each(|k| (s.emit)(k)),
-                            Line::Result(o, kind) => {
-                                (s.emit)(kind);
-                                outcome = Some(o);
-                                // One turn per run: closing stdin lets claude exit.
-                                if let Some(mut w) = stdin.take() {
-                                    let _ = w.shutdown().await;
-                                }
-                            }
-                            Line::Ignored => {}
-                        }
+                ProcessOutput::Stdout(b) => self.pending.extend_from_slice(&b),
+            }
+        }
+    }
+}
+
+#[async_trait]
+impl Session for ClaudeSession {
+    async fn send(&mut self, message: &str) -> anyhow::Result<HarnessOutcome> {
+        let mut line = user_message(message);
+        line.push('\n');
+        let stdin = self.stdin.as_mut().ok_or_else(|| anyhow!("the session is closed"))?;
+        // A process that has exited fails the write; the read below says why.
+        let written = async {
+            stdin.write_all(line.as_bytes()).await?;
+            stdin.flush().await
+        }
+        .await;
+        if written.is_ok()
+            && let Some(o) = self.read_turn().await
+        {
+            return Ok(o);
+        }
+        let code = match self.exit.take() {
+            Some(exit) => exit.await,
+            None => None,
+        };
+        let err = String::from_utf8_lossy(&self.stderr);
+        let err = err.trim();
+        Err(anyhow!(
+            "claude exited{} before giving a result{}",
+            code.map(|c| format!(" with {c}")).unwrap_or_default(),
+            if err.is_empty() {
+                String::new()
+            } else {
+                format!(": {}", clip(err.to_string(), 2000))
+            }
+        ))
+    }
+
+    async fn close(mut self: Box<Self>) {
+        // Closing stdin lets claude exit; what it prints on the way out is still kept.
+        if let Some(mut w) = self.stdin.take() {
+            let _ = w.shutdown().await;
+        }
+        let drain = async {
+            while let Some(chunk) = self.output.next().await {
+                if let ProcessOutput::Stdout(b) = chunk {
+                    for line in String::from_utf8_lossy(&b).lines() {
+                        (self.raw)(line.trim());
                     }
                 }
             }
-        }
-        drop(stdin);
-        let code = process.exit.await;
-        match outcome {
-            Some(o) => Ok(o),
-            None => {
-                let err = String::from_utf8_lossy(&stderr);
-                let err = err.trim();
-                Err(anyhow!(
-                    "claude exited{} before giving a result{}",
-                    code.map(|c| format!(" with {c}")).unwrap_or_default(),
-                    if err.is_empty() {
-                        String::new()
-                    } else {
-                        format!(": {}", clip(err.to_string(), 2000))
-                    }
-                ))
+            if let Some(exit) = self.exit.take() {
+                exit.await;
             }
-        }
+        };
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(30), drain).await;
     }
 }
 

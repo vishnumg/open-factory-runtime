@@ -9,10 +9,11 @@ use std::sync::Mutex;
 use anyhow::Context;
 use jiff::Timestamp;
 use ofr_core::{ActivityFilter, Store};
-use ofr_types::{Activity, FactoryView, RunId, RunState, RunView, Target, TaskId, TaskView};
+use ofr_types::{Activity, FactoryView, QuestionView, RunId, RunState, RunView, Target, TaskId, TaskView};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
-const MIGRATIONS: &[&str] = &[r#"
+const MIGRATIONS: &[&str] = &[
+    r#"
 CREATE TABLE factories (
     name TEXT PRIMARY KEY,
     path TEXT NOT NULL,
@@ -49,7 +50,20 @@ CREATE TABLE activity (
     body TEXT NOT NULL
 );
 CREATE INDEX activity_task ON activity (task, seq);
-"#];
+"#,
+    r#"
+ALTER TABLE runs ADD COLUMN stage TEXT;
+ALTER TABLE tasks ADD COLUMN stage TEXT;
+ALTER TABLE tasks ADD COLUMN stage_display TEXT;
+CREATE TABLE questions (
+    id TEXT PRIMARY KEY,
+    task TEXT NOT NULL REFERENCES tasks (id),
+    body TEXT NOT NULL,
+    opened_at TEXT NOT NULL
+);
+CREATE INDEX questions_task ON questions (task, opened_at);
+"#,
+];
 
 /// The SQLite store.
 pub struct SqliteStore {
@@ -117,6 +131,7 @@ fn run_from_row(r: &Row<'_>) -> rusqlite::Result<RunView> {
         finished_at: parse_ts(r.get("finished_at")?)?,
         result: r.get("result")?,
         cost_usd: r.get("cost_usd")?,
+        stage: r.get("stage")?,
     })
 }
 
@@ -133,6 +148,9 @@ fn task_from_row(r: &Row<'_>) -> rusqlite::Result<TaskView> {
         created_at: parse_ts(Some(r.get("created_at")?))?.unwrap(),
         finished_at: parse_ts(r.get("finished_at")?)?,
         runs: vec![],
+        stage: r.get("stage")?,
+        stage_display: r.get("stage_display")?,
+        questions: vec![],
     })
 }
 
@@ -142,6 +160,15 @@ impl SqliteStore {
             conn.prepare_cached("SELECT * FROM runs WHERE task = ?1 ORDER BY parent IS NOT NULL, created_at, id")?;
         let rows = stmt.query_map([task.to_string()], run_from_row)?;
         rows.collect()
+    }
+
+    fn questions_of(conn: &Connection, task: TaskId) -> anyhow::Result<Vec<QuestionView>> {
+        let mut stmt = conn.prepare_cached("SELECT body FROM questions WHERE task = ?1 ORDER BY opened_at, id")?;
+        let rows = stmt
+            .query_map([task.to_string()], |r| r.get::<_, String>(0))?
+            .map(|b| Ok(serde_json::from_str(&b?)?))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        Ok(rows)
     }
 }
 
@@ -167,9 +194,10 @@ impl Store for SqliteStore {
 
     fn put_task(&self, t: &TaskView) -> anyhow::Result<()> {
         self.conn.lock().unwrap().execute(
-            "INSERT INTO tasks (id, hex, factory, target, prompt, state, created_at, finished_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-             ON CONFLICT (id) DO UPDATE SET state = excluded.state, finished_at = excluded.finished_at",
+            "INSERT INTO tasks (id, hex, factory, target, prompt, state, created_at, finished_at, stage, stage_display)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT (id) DO UPDATE SET state = excluded.state, finished_at = excluded.finished_at,
+                stage = excluded.stage, stage_display = excluded.stage_display",
             params![
                 t.id.to_string(),
                 t.id.0.simple().to_string(),
@@ -179,6 +207,8 @@ impl Store for SqliteStore {
                 t.state.as_str(),
                 ts(&t.created_at),
                 t.finished_at.as_ref().map(ts),
+                t.stage,
+                t.stage_display,
             ],
         )?;
         Ok(())
@@ -186,10 +216,11 @@ impl Store for SqliteStore {
 
     fn put_run(&self, r: &RunView) -> anyhow::Result<()> {
         self.conn.lock().unwrap().execute(
-            "INSERT INTO runs (id, task, parent, worker, state, reason, created_at, finished_at, result, cost_usd)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+            "INSERT INTO runs (id, task, parent, worker, state, reason, created_at, finished_at, result, cost_usd, stage)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
              ON CONFLICT (id) DO UPDATE SET state = excluded.state, reason = excluded.reason,
-                finished_at = excluded.finished_at, result = excluded.result, cost_usd = excluded.cost_usd",
+                finished_at = excluded.finished_at, result = excluded.result, cost_usd = excluded.cost_usd,
+                stage = excluded.stage",
             params![
                 r.id.to_string(),
                 r.task.to_string(),
@@ -201,6 +232,7 @@ impl Store for SqliteStore {
                 r.finished_at.as_ref().map(ts),
                 r.result,
                 r.cost_usd,
+                r.stage,
             ],
         )?;
         Ok(())
@@ -213,7 +245,22 @@ impl Store for SqliteStore {
             .optional()?;
         let Some(mut task) = task else { return Ok(None) };
         task.runs = Self::runs_of(&conn, id)?;
+        task.questions = Self::questions_of(&conn, id)?;
         Ok(Some(task))
+    }
+
+    fn put_question(&self, q: &QuestionView) -> anyhow::Result<()> {
+        self.conn.lock().unwrap().execute(
+            "INSERT INTO questions (id, task, body, opened_at) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (id) DO UPDATE SET body = excluded.body",
+            params![
+                q.id.to_string(),
+                q.task.to_string(),
+                serde_json::to_string(q)?,
+                ts(&q.opened_at)
+            ],
+        )?;
+        Ok(())
     }
 
     fn task_ids_with_prefix(&self, prefix: &str) -> anyhow::Result<Vec<TaskId>> {
@@ -236,6 +283,7 @@ impl Store for SqliteStore {
             .collect::<rusqlite::Result<Vec<_>>>()?;
         for t in &mut tasks {
             t.runs = Self::runs_of(&conn, t.id)?;
+            t.questions = Self::questions_of(&conn, t.id)?;
         }
         Ok(tasks)
     }
@@ -316,6 +364,9 @@ mod tests {
             created_at: Timestamp::now(),
             finished_at: None,
             runs: vec![],
+            stage: None,
+            stage_display: None,
+            questions: vec![],
         }
     }
 
@@ -331,6 +382,7 @@ mod tests {
             finished_at: None,
             result: None,
             cost_usd: None,
+            stage: None,
         }
     }
 
@@ -348,13 +400,33 @@ mod tests {
         child.result = Some("done".into());
         store.put_run(&child).unwrap();
         t.state = RunState::Inprogress;
+        t.stage = Some("review".into());
         store.put_task(&t).unwrap();
+        let mut q = QuestionView {
+            id: ofr_types::QuestionId::new(),
+            task: t.id,
+            run: root.id,
+            stage: "review".into(),
+            gate: Some("approval".into()),
+            prompt: "Approve?".into(),
+            outputs: Some("'approved'".into()),
+            note: None,
+            opened_at: Timestamp::now(),
+            answer: None,
+            answered_by: None,
+            answered_at: None,
+        };
+        store.put_question(&q).unwrap();
+        q.answer = Some("approved".into());
+        store.put_question(&q).unwrap();
 
         let got = store.task(t.id).unwrap().unwrap();
         assert_eq!(got.state, RunState::Inprogress);
         assert_eq!(got.runs.len(), 2);
         assert_eq!(got.runs[0].id, root.id);
         assert_eq!(got.runs[1].result.as_deref(), Some("done"));
+        assert_eq!(got.stage.as_deref(), Some("review"));
+        assert_eq!(got.questions, vec![q]);
 
         let hex = t.id.0.simple().to_string();
         assert_eq!(store.task_ids_with_prefix(&hex[..12]).unwrap(), vec![t.id]);

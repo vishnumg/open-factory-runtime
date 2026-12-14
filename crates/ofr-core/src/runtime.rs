@@ -11,14 +11,16 @@ use jiff::Timestamp;
 use ofr_ofs::RunSpec;
 use ofr_ofs::model::{AuthSource, InstanceShape, LinuxPlatform, Os, Platform, RunnerFile};
 use ofr_types::{
-    ACTIVITY_SCHEMA, Activity, ActivityKind, FactoryView, RunId, RunState, RunView, SubmitTask, TaskId, TaskView,
+    ACTIVITY_SCHEMA, Activity, ActivityKind, Answer, FactoryView, QuestionId, QuestionView, RunId, RunState, RunView,
+    SubmitTask, TaskId, TaskView,
 };
 use serde_json::{Map, Value};
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
 use crate::adapters::*;
-use crate::control::{CONTROL_SERVER_NAME, ControlServer, RunControl};
+use crate::control::{CONTROL_SERVER_NAME, ControlServer, Point, RunControl};
+use crate::scope::Entry;
 
 /// ofr's own settings (ofrd config). The spec sets none of these.
 #[derive(Debug, Clone)]
@@ -91,17 +93,21 @@ pub(crate) struct LoadedFactory {
 }
 
 /// One task in progress.
-struct TaskCtx {
-    id: TaskId,
-    factory: Arc<LoadedFactory>,
-    cancel: CancellationToken,
+pub(crate) struct TaskCtx {
+    pub id: TaskId,
+    pub factory: Arc<LoadedFactory>,
+    pub cancel: CancellationToken,
     sandboxes: Mutex<Vec<Arc<dyn Sandbox>>>,
     /// Secret values seen by any of its runs, redacted from activity.
     secret_values: RwLock<HashSet<String>>,
+    /// Runs waiting for a person, by question.
+    pub waiters: Mutex<HashMap<QuestionId, tokio::sync::oneshot::Sender<QuestionView>>>,
+    /// The innermost blueprint stage, and its displayName.
+    pub position: Mutex<(Option<String>, Option<String>)>,
 }
 
 pub(crate) struct Inner {
-    adapters: Adapters,
+    pub adapters: Adapters,
     config: RuntimeConfig,
     control: Arc<ControlServer>,
     factories: RwLock<HashMap<String, Arc<LoadedFactory>>>,
@@ -276,17 +282,32 @@ impl Runtime {
         if request.prompt.trim().is_empty() {
             return Err(RuntimeError::Invalid("the prompt is empty".into()));
         }
-        let worker = match (&request.target.worker, &request.target.stage) {
+        // The root run, and where a blueprint is entered.
+        let (worker, entry) = match (&request.target.worker, &request.target.stage) {
             (Some(_), Some(_)) => {
                 return Err(RuntimeError::Invalid(
                     "a target is a worker or a stage, not both (§5.4)".into(),
                 ));
             }
             (_, Some(stage)) => {
-                return Err(RuntimeError::Invalid(format!(
-                    "stage `{stage}`: running blueprint stages arrives in the next part of phase 2; \
-                     target a worker for now"
-                )));
+                let Some(bp) = f.manifest().blueprint.as_ref() else {
+                    return Err(RuntimeError::Invalid(format!(
+                        "stage `{stage}`: factory `{factory}` has no blueprint, so it has no stages (§5.4)"
+                    )));
+                };
+                // The worker driving the stage's scope enters it at that stage (ofr's choice).
+                let Some(scope) = crate::blueprint::Scope::root(bp).containing(stage) else {
+                    return Err(RuntimeError::NotFound(format!(
+                        "factory `{factory}` has no blueprint stage `{stage}`"
+                    )));
+                };
+                (
+                    scope.worker.to_string(),
+                    Some(Entry::At {
+                        stage: stage.clone(),
+                        inputs: request.prompt.clone(),
+                    }),
+                )
             }
             (Some(w), None) => {
                 if !f.workers.contains_key(w) {
@@ -295,31 +316,19 @@ impl Runtime {
                         loaded.view.workers.join(", ")
                     )));
                 }
-                w.clone()
+                // With a blueprint, the foreman's task is the blueprint (§5.3).
+                let entry = (blueprint && *w == loaded.view.foreman).then(|| Entry::Start(request.prompt.clone()));
+                (w.clone(), entry)
             }
-            (None, None) => loaded.view.foreman.clone(),
+            (None, None) => (
+                loaded.view.foreman.clone(),
+                blueprint.then(|| Entry::Start(request.prompt.clone())),
+            ),
         };
-        if blueprint && worker == loaded.view.foreman {
-            return Err(RuntimeError::Invalid(format!(
-                "with a blueprint, the foreman `{worker}` drives the blueprint, which arrives in the next part \
-                 of phase 2; target another worker for now"
-            )));
-        }
 
         let now = Timestamp::now();
         let task_id = TaskId::new();
-        let root = RunView {
-            id: RunId::new(),
-            task: task_id,
-            parent: None,
-            worker: worker.clone(),
-            state: RunState::Queued,
-            reason: None,
-            created_at: now,
-            finished_at: None,
-            result: None,
-            cost_usd: None,
-        };
+        let root = new_run(task_id, None, &worker, None);
         let task = TaskView {
             id: task_id,
             factory: factory.to_string(),
@@ -329,6 +338,9 @@ impl Runtime {
             created_at: now,
             finished_at: None,
             runs: vec![root.clone()],
+            stage: None,
+            stage_display: None,
+            questions: vec![],
         };
         let store = &self.inner.adapters.store;
         store.put_task(&task)?;
@@ -340,6 +352,8 @@ impl Runtime {
             cancel: self.inner.shutdown.child_token(),
             sandboxes: Mutex::new(vec![]),
             secret_values: RwLock::new(HashSet::new()),
+            waiters: Mutex::new(HashMap::new()),
+            position: Mutex::new((None, None)),
         });
         self.inner.tasks.lock().unwrap().insert(task_id, ctx.clone());
         emit(
@@ -356,8 +370,13 @@ impl Runtime {
         let inner = self.inner.clone();
         let prompt = request.prompt;
         tokio::spawn(async move {
-            let spec = ctx.factory.factory.worker_run_spec(&root.worker);
-            let finished = execute_run(&inner, &ctx, root, spec, &prompt).await;
+            let finished = match entry {
+                Some(entry) => crate::scope::run_task(&inner, &ctx, root, entry).await,
+                None => {
+                    let spec = ctx.factory.factory.worker_run_spec(&root.worker);
+                    execute_run(&inner, &ctx, root, spec, &prompt).await
+                }
+            };
             if let Ok(Some(mut task)) = inner.adapters.store.task(ctx.id) {
                 task.state = finished.state;
                 task.finished_at = finished.finished_at;
@@ -368,6 +387,79 @@ impl Runtime {
             inner.tasks.lock().unwrap().remove(&ctx.id);
         });
         Ok(task)
+    }
+
+    /// A person answers a gate (`gate` set) or a run's question when no edge
+    /// held (`gate` absent) at `stage` of a task.
+    pub fn answer(
+        &self,
+        id: &str,
+        stage: &str,
+        gate: Option<&str>,
+        answer: Answer,
+    ) -> Result<QuestionView, RuntimeError> {
+        let id = self.resolve_task(id)?;
+        let task = self.task(&id.to_string())?;
+        if answer.answer.trim().is_empty() {
+            return Err(RuntimeError::Invalid("the answer is empty".into()));
+        }
+        let what = match gate {
+            Some(g) => format!("gate `{g}` of stage `{stage}`"),
+            None => format!("a question at stage `{stage}`"),
+        };
+        let open = task
+            .questions
+            .iter()
+            .find(|q| q.is_open() && q.stage == stage && q.gate.as_deref() == gate)
+            .cloned();
+        let Some(mut q) = open else {
+            // 404 for what the blueprint lacks, 409 for what is not waiting.
+            if let Ok(loaded) = self.loaded(&task.factory)
+                && let Some(bp) = loaded.factory.manifest().blueprint.as_ref()
+            {
+                let scope = crate::blueprint::Scope::root(bp).containing(stage);
+                let found = scope.and_then(|s| s.get(stage));
+                match (found, gate) {
+                    (None, _) => {
+                        return Err(RuntimeError::NotFound(format!("the blueprint has no stage `{stage}`")));
+                    }
+                    (Some(s), Some(g)) if !s.gates.contains_key(g) => {
+                        return Err(RuntimeError::NotFound(format!("stage `{stage}` has no gate `{g}`")));
+                    }
+                    _ => {}
+                }
+            }
+            return Err(RuntimeError::Conflict(format!(
+                "task {} is not waiting for an answer to {what}",
+                id.short()
+            )));
+        };
+        let ctx = self.inner.tasks.lock().unwrap().get(&id).cloned();
+        let waiter = ctx.as_ref().and_then(|c| c.waiters.lock().unwrap().remove(&q.id));
+        let (Some(ctx), Some(waiter)) = (ctx, waiter) else {
+            return Err(RuntimeError::Conflict(format!(
+                "task {} has ended, so {what} can no longer be answered",
+                id.short()
+            )));
+        };
+        q.answer = Some(answer.answer.trim().to_string());
+        q.answered_by = answer.by.filter(|b| !b.trim().is_empty());
+        q.answered_at = Some(Timestamp::now());
+        self.inner.adapters.store.put_question(&q)?;
+        emit(
+            &self.inner,
+            &ctx,
+            Some(q.run),
+            ActivityKind::Answered {
+                question: q.id,
+                stage: q.stage.clone(),
+                gate: q.gate.clone(),
+                answer: q.answer.clone().unwrap_or_default(),
+                by: q.answered_by.clone(),
+            },
+        );
+        let _ = waiter.send(q.clone());
+        Ok(q)
     }
 
     /// A task by id, or by a unique prefix of its hex form.
@@ -513,7 +605,7 @@ async fn release_sandboxes(ctx: &TaskCtx) {
 }
 
 /// Record an activity item, then broadcast it. Secret values are redacted.
-fn emit(inner: &Inner, ctx: &TaskCtx, run: Option<RunId>, kind: ActivityKind) {
+pub(crate) fn emit(inner: &Inner, ctx: &TaskCtx, run: Option<RunId>, kind: ActivityKind) {
     let kind = redact(kind, &ctx.secret_values.read().unwrap());
     let mut a = Activity {
         schema: ACTIVITY_SCHEMA,
@@ -575,24 +667,77 @@ pub(crate) fn redact(kind: ActivityKind, secrets: &HashSet<String>) -> ActivityK
 }
 
 /// Why a run did not succeed.
-struct Stop {
-    state: RunState,
-    reason: String,
+#[derive(Debug, Clone)]
+pub(crate) struct Stop {
+    pub state: RunState,
+    pub reason: String,
 }
 
 impl Stop {
-    fn error(reason: impl Into<String>) -> Self {
+    pub fn error(reason: impl Into<String>) -> Self {
         Self {
             state: RunState::Error,
             reason: reason.into(),
         }
     }
-    fn failed(reason: impl Into<String>) -> Self {
+    pub fn failed(reason: impl Into<String>) -> Self {
         Self {
             state: RunState::Failed,
             reason: reason.into(),
         }
     }
+    pub fn cancelled() -> Self {
+        Self {
+            state: RunState::Cancelled,
+            reason: "cancelled".into(),
+        }
+    }
+}
+
+/// A new run row of `task`, QUEUED.
+pub(crate) fn new_run(task: TaskId, parent: Option<RunId>, worker: &str, stage: Option<&str>) -> RunView {
+    RunView {
+        id: RunId::new(),
+        task,
+        parent,
+        worker: worker.to_string(),
+        state: RunState::Queued,
+        reason: None,
+        created_at: Timestamp::now(),
+        finished_at: None,
+        result: None,
+        cost_usd: None,
+        stage: stage.map(String::from),
+    }
+}
+
+/// Save a run's row, say so on the activity stream, and keep the task's row in step.
+pub(crate) fn put_state(inner: &Inner, ctx: &TaskCtx, run: &RunView) {
+    let _ = inner.adapters.store.put_run(run);
+    emit_state(inner, ctx, run);
+    refresh_task(inner, ctx);
+}
+
+/// The task's row shows its root run's state, BLOCKED while any of its runs
+/// waits for a person, and its blueprint position.
+pub(crate) fn refresh_task(inner: &Inner, ctx: &TaskCtx) {
+    let store = &inner.adapters.store;
+    let Ok(Some(mut task)) = store.task(ctx.id) else { return };
+    if task.state.is_final() {
+        return;
+    }
+    let root = task.runs.iter().find(|r| r.parent.is_none()).map(|r| r.state);
+    let waiting = task.runs.iter().any(|r| r.state == RunState::Blocked);
+    task.state = match root {
+        Some(s) if s.is_final() => s,
+        _ if waiting => RunState::Blocked,
+        Some(s) => s,
+        None => task.state,
+    };
+    let (stage, display) = ctx.position.lock().unwrap().clone();
+    task.stage = stage;
+    task.stage_display = display;
+    let _ = store.put_task(&task);
 }
 
 /// Start a child run of the caller's task (`spawn_worker`, no blueprint) and wait for it.
@@ -635,46 +780,104 @@ pub(crate) async fn spawn_worker(
     if prompt.trim().is_empty() {
         return Err("the prompt is empty".into());
     }
-    let run = RunView {
-        id: RunId::new(),
-        task: ctx.id,
-        parent: Some(caller.run),
-        worker: worker.to_string(),
-        state: RunState::Queued,
-        reason: None,
-        created_at: Timestamp::now(),
-        finished_at: None,
-        result: None,
-        cost_usd: None,
-    };
+    let run = new_run(ctx.id, Some(caller.run), worker, None);
     inner.adapters.store.put_run(&run).map_err(|e| format!("{e:#}"))?;
     emit_state(inner, &ctx, &run);
     let spec = f.worker_run_spec(worker);
     Ok(Box::pin(execute_run(inner, &ctx, run, spec, prompt)).await)
 }
 
-/// Run one worker to a final state. Never returns an error: failures are states.
-async fn execute_run(inner: &Arc<Inner>, ctx: &Arc<TaskCtx>, mut run: RunView, spec: RunSpec, prompt: &str) -> RunView {
-    run.state = RunState::Inprogress;
-    let _ = inner.adapters.store.put_run(&run);
-    emit_state(inner, ctx, &run);
-
-    let outcome = tokio::select! {
-        r = prepare_and_run(inner, ctx, &run, &spec, prompt) => r,
-        _ = ctx.cancel.cancelled() => Err(Stop { state: RunState::Cancelled, reason: "cancelled".into() }),
-    };
-    inner.control.close(run.id);
-    match outcome {
-        Ok(o) => {
-            run.result = o.result;
-            run.cost_usd = o.cost_usd;
-            if o.is_error {
-                run.state = RunState::Failed;
-                run.reason = Some("the harness reported an error".into());
-            } else {
-                run.state = RunState::Succeeded;
-            }
+/// Run one worker for one turn, to a final state. Never returns an error: failures are states.
+pub(crate) async fn execute_run(
+    inner: &Arc<Inner>,
+    ctx: &Arc<TaskCtx>,
+    run: RunView,
+    spec: RunSpec,
+    prompt: &str,
+) -> RunView {
+    match open_run(inner, ctx, run, &spec).await {
+        Err(run) => run,
+        Ok(mut live) => {
+            let r = send(inner, ctx, &mut live, prompt).await.map(|_| ());
+            close_run(inner, ctx, live, r).await
         }
+    }
+}
+
+/// A run whose harness session is open.
+pub(crate) struct Live {
+    pub run: RunView,
+    session: Option<Box<dyn Session>>,
+    pub point: Arc<Mutex<Point>>,
+}
+
+/// Prepare a run's sandbox and start its harness session. On failure the run
+/// is already in its final state, which is returned.
+pub(crate) async fn open_run(
+    inner: &Arc<Inner>,
+    ctx: &Arc<TaskCtx>,
+    mut run: RunView,
+    spec: &RunSpec,
+) -> Result<Live, RunView> {
+    run.state = RunState::Inprogress;
+    put_state(inner, ctx, &run);
+    let point = Arc::new(Mutex::new(Point::default()));
+    let opened = tokio::select! {
+        r = prepare(inner, ctx, &run, spec, point.clone()) => r,
+        _ = ctx.cancel.cancelled() => Err(Stop::cancelled()),
+    };
+    let live = Live {
+        run,
+        session: None,
+        point,
+    };
+    match opened {
+        Ok(session) => Ok(Live {
+            session: Some(session),
+            ..live
+        }),
+        Err(stop) => Err(close_run(inner, ctx, live, Err(stop)).await),
+    }
+}
+
+/// Send one message and wait for the turn to end. A turn that ends in an
+/// error, or a session that dies, fails the run.
+pub(crate) async fn send(
+    inner: &Arc<Inner>,
+    ctx: &Arc<TaskCtx>,
+    live: &mut Live,
+    message: &str,
+) -> Result<HarnessOutcome, Stop> {
+    let Some(session) = live.session.as_mut() else {
+        return Err(Stop::failed("the harness session is closed"));
+    };
+    let outcome = tokio::select! {
+        r = session.send(message) => r.map_err(|e| Stop::failed(format!("{e:#}"))),
+        _ = ctx.cancel.cancelled() => Err(Stop::cancelled()),
+    }?;
+    live.run.result = outcome.result.clone();
+    live.run.cost_usd = outcome.cost_usd.or(live.run.cost_usd);
+    let _ = inner.adapters.store.put_run(&live.run);
+    if outcome.is_error {
+        return Err(Stop::failed("the harness reported an error"));
+    }
+    Ok(outcome)
+}
+
+/// End a run's session and set its final state.
+pub(crate) async fn close_run(
+    inner: &Arc<Inner>,
+    ctx: &Arc<TaskCtx>,
+    mut live: Live,
+    outcome: Result<(), Stop>,
+) -> RunView {
+    inner.control.close(live.run.id);
+    if let Some(session) = live.session.take() {
+        session.close().await;
+    }
+    let run = &mut live.run;
+    match outcome {
+        Ok(()) => run.state = RunState::Succeeded,
         Err(stop) => {
             run.state = stop.state;
             run.reason = Some(stop.reason);
@@ -690,20 +893,77 @@ async fn execute_run(inner: &Arc<Inner>, ctx: &Arc<TaskCtx>, mut run: RunView, s
         run.reason = Some("cancelled".into());
     }
     run.finished_at = Some(Timestamp::now());
-    let _ = inner.adapters.store.put_run(&run);
-    emit_state(inner, ctx, &run);
-    run
+    put_state(inner, ctx, run);
+    live.run
 }
 
-async fn prepare_and_run(
+/// Put questions to a person and wait until every one is answered. The run is
+/// BLOCKED meanwhile.
+pub(crate) async fn ask(
+    inner: &Arc<Inner>,
+    ctx: &Arc<TaskCtx>,
+    live: &mut Live,
+    questions: Vec<QuestionView>,
+) -> Result<Vec<QuestionView>, Stop> {
+    let mut waiting = vec![];
+    for q in &questions {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        ctx.waiters.lock().unwrap().insert(q.id, tx);
+        waiting.push(rx);
+        inner
+            .adapters
+            .store
+            .put_question(q)
+            .map_err(|e| Stop::failed(format!("{e:#}")))?;
+        let kind = match &q.gate {
+            Some(gate) => ActivityKind::GateOpened {
+                question: q.id,
+                stage: q.stage.clone(),
+                gate: gate.clone(),
+                prompt: q.prompt.clone(),
+                outputs: q.outputs.clone().unwrap_or_default(),
+                note: q.note.clone(),
+            },
+            None => ActivityKind::DecisionAsked {
+                question: q.id,
+                stage: q.stage.clone(),
+                prompt: q.prompt.clone(),
+            },
+        };
+        emit(inner, ctx, Some(live.run.id), kind);
+    }
+    live.run.state = RunState::Blocked;
+    put_state(inner, ctx, &live.run);
+    let answers = tokio::select! {
+        r = futures::future::join_all(waiting) => r,
+        _ = ctx.cancel.cancelled() => {
+            let mut w = ctx.waiters.lock().unwrap();
+            for q in &questions {
+                w.remove(&q.id);
+            }
+            return Err(Stop::cancelled());
+        }
+    };
+    let answers: Vec<QuestionView> = answers.into_iter().filter_map(Result::ok).collect();
+    if answers.len() != questions.len() {
+        return Err(Stop::cancelled());
+    }
+    live.run.state = RunState::Inprogress;
+    put_state(inner, ctx, &live.run);
+    Ok(answers)
+}
+
+/// The sandbox, setup commands and harness session of a run.
+async fn prepare(
     inner: &Arc<Inner>,
     ctx: &Arc<TaskCtx>,
     run: &RunView,
     spec: &RunSpec,
-    prompt: &str,
-) -> Result<HarnessOutcome, Stop> {
+    point: Arc<Mutex<Point>>,
+) -> Result<Box<dyn Session>, Stop> {
     let a = &inner.adapters;
-    let say = |kind: ActivityKind| emit(inner, ctx, Some(run.id), kind);
+    let run_id = run.id;
+    let say = |kind: ActivityKind| emit(inner, ctx, Some(run_id), kind);
     let notice = |message: String| say(ActivityKind::Notice { message });
 
     // What this phase cannot provide yet fails closed, or is said out loud.
@@ -847,30 +1107,36 @@ async fn prepare_and_run(
             run: run.id,
             worker: run.worker.clone(),
             blueprint: ctx.factory.factory.manifest().blueprint.is_some(),
+            point,
         },
     );
     mcp_servers.insert(CONTROL_SERVER_NAME.into(), entry);
 
     let blob = raw_log(&a.store.blob_dir(), run.id);
-    let raw = |line: &str| {
+    let raw = move |line: &str| {
         if let Some(f) = &blob {
             let _ = writeln!(f.lock().unwrap(), "{line}");
         }
     };
-    let emit_kind = |kind: ActivityKind| say(kind);
+    let weak = inner.me.clone();
+    let task = ctx.clone();
+    let emit_kind = move |kind: ActivityKind| {
+        if let Some(inner) = weak.upgrade() {
+            emit(&inner, &task, Some(run_id), kind);
+        }
+    };
     let session = HarnessSession {
         run: run.id,
-        spec,
-        factory_root: &ctx.factory.factory.root,
-        sandbox: sandbox.as_ref(),
-        user: &user,
+        spec: spec.clone(),
+        factory_root: ctx.factory.factory.root.clone(),
+        sandbox,
+        user,
         mcp_servers,
         auth,
-        prompt,
-        emit: &emit_kind,
-        raw: &raw,
+        emit: Arc::new(emit_kind),
+        raw: Arc::new(raw),
     };
-    harness.run(session).await.map_err(|e| Stop::failed(format!("{e:#}")))
+    harness.start(session).await.map_err(|e| Stop::failed(format!("{e:#}")))
 }
 
 fn raw_log(dir: &std::path::Path, run: RunId) -> Option<Mutex<std::fs::File>> {

@@ -2,12 +2,12 @@
 //!
 //! Every run gets its own URL and a random bearer token, valid only while the
 //! run is in progress. The harness sees the server under the reserved name
-//! `ofr`. With a blueprint, the tools are `finish_stage` and `open_gate` (next
-//! part of phase 2); without one, `spawn_worker` (§5.2).
+//! `ofr`. With a blueprint, the tools are `finish_stage` and `open_gate`, and
+//! core starts every child run (§5.2, §5.3); without one, `spawn_worker`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
-use std::sync::{Arc, RwLock, Weak};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use axum::Router;
 use axum::body::Body;
@@ -41,6 +41,177 @@ pub(crate) struct RunControl {
     pub worker: String,
     /// Whether the factory has a blueprint, which decides the tool set.
     pub blueprint: bool,
+    /// Where the run is in the blueprint, shared with the scope driver.
+    pub point: Arc<Mutex<Point>>,
+}
+
+/// What a run may do in the blueprint right now, and what it did this turn.
+#[derive(Debug, Default)]
+pub(crate) struct Point {
+    /// The stage whose gates this run checks now, and those gates in order.
+    pub stage: Option<String>,
+    pub gates: Vec<(String, ofr_ofs::model::Gate)>,
+    /// Gates open and waiting for a person.
+    pub open: Vec<String>,
+    /// Gates answered during this visit of the stage.
+    pub answered: HashSet<String>,
+    /// Gates opened during the current turn, with the agent's notes.
+    pub opened: Vec<(String, Option<String>)>,
+    /// Set while this run must name an edge.
+    pub drive: Option<Drive>,
+    /// The edge named during the current turn.
+    pub finished: Option<Finish>,
+}
+
+/// The edge choice a scope's worker owes.
+#[derive(Debug, Clone)]
+pub(crate) struct Drive {
+    /// `start`, or the stage the edge leaves.
+    pub from: String,
+    /// The edge targets, in order.
+    pub edges: Vec<String>,
+    /// The stage ran inline, so its outputs come from this call.
+    pub inline: bool,
+    /// Targets that run as child runs and so need `inputs`.
+    pub child_targets: Vec<String>,
+}
+
+/// An edge named with `finish_stage`.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Finish {
+    pub to: String,
+    pub outputs: Option<String>,
+    pub inputs: Option<String>,
+}
+
+impl Point {
+    /// Reset for a new visit of `stage`, whose gates this run checks.
+    pub fn enter(&mut self, stage: Option<&str>, gates: Vec<(String, ofr_ofs::model::Gate)>, drive: Option<Drive>) {
+        self.stage = stage.map(String::from);
+        self.gates = gates;
+        self.open.clear();
+        self.answered.clear();
+        self.opened.clear();
+        self.drive = drive;
+        self.finished = None;
+    }
+
+    /// Gates without a condition that have not been answered or opened.
+    pub fn unconditional_pending(&self) -> Vec<String> {
+        self.gates
+            .iter()
+            .filter(|(n, g)| g.when.is_none() && !self.answered.contains(n) && !self.open.contains(n))
+            .map(|(n, _)| n.clone())
+            .collect()
+    }
+
+    fn finish_stage(&mut self, args: &serde_json::Map<String, Value>) -> Result<String, String> {
+        let text = |k: &str| {
+            args.get(k)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(String::from)
+        };
+        let Some(drive) = self.drive.clone() else {
+            return Err("there is no stage for you to finish now: ofr gives you a stage, or end your turn".into());
+        };
+        let Some(to) = text("to") else {
+            return Err(format!("finish_stage needs `to`: one of {}", list(&drive.edges)));
+        };
+        if !drive.edges.contains(&to) {
+            return Err(format!(
+                "`{to}` is not an edge out of `{}`; its edges are {} (§5.3)",
+                drive.from,
+                list(&drive.edges)
+            ));
+        }
+        if !self.open.is_empty() {
+            return Err(format!(
+                "gate {} is still open: end your turn and wait for the answer, then call finish_stage again",
+                list(&self.open)
+            ));
+        }
+        let pending = self.unconditional_pending();
+        if self.stage.as_deref() == Some(drive.from.as_str()) && !pending.is_empty() {
+            for g in &pending {
+                self.open.push(g.clone());
+                self.opened.push((g.clone(), None));
+            }
+            return Err(format!(
+                "gate {} has no condition, so it opens now that the stage's work is done. End your turn:                  the answer comes back as your next message. Then call finish_stage again.",
+                list(&pending)
+            ));
+        }
+        let outputs = text("outputs");
+        if outputs.is_none() && (drive.inline || to == crate::blueprint::END) {
+            return Err(if to == crate::blueprint::END {
+                "an edge to `end` needs `outputs`: the result of the scope".into()
+            } else {
+                format!(
+                    "`{}` ran in your session, so finish_stage needs its `outputs`",
+                    drive.from
+                )
+            });
+        }
+        let inputs = text("inputs");
+        if inputs.is_none() && drive.child_targets.contains(&to) {
+            return Err(format!(
+                "`{to}` runs as a child run, so finish_stage needs `inputs`: what its worker needs to know"
+            ));
+        }
+        self.finished = Some(Finish {
+            to: to.clone(),
+            outputs,
+            inputs,
+        });
+        Ok(format!(
+            "Edge `{}` → `{to}` taken. End your turn now; ofr runs what comes next.",
+            drive.from
+        ))
+    }
+
+    fn open_gate(&mut self, args: &serde_json::Map<String, Value>) -> Result<String, String> {
+        let Some(stage) = self.stage.clone() else {
+            return Err("no stage of yours has gates to open now".into());
+        };
+        let names: Vec<String> = self.gates.iter().map(|(n, _)| n.clone()).collect();
+        let Some(gate) = args.get("gate").and_then(Value::as_str) else {
+            return Err(format!("open_gate needs `gate`: one of {}", list(&names)));
+        };
+        if !names.iter().any(|n| n == gate) {
+            return Err(if names.is_empty() {
+                format!("stage `{stage}` has no gates")
+            } else {
+                format!("stage `{stage}` has no gate `{gate}`; its gates are {}", list(&names))
+            });
+        }
+        if self.finished.is_some() {
+            return Err("the stage is already finished: you named its edge".into());
+        }
+        if self.open.iter().any(|g| g == gate) {
+            return Err(format!(
+                "gate `{gate}` is already open; end your turn and wait for the answer"
+            ));
+        }
+        let note = args
+            .get("note")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+            .map(String::from);
+        self.answered.remove(gate);
+        self.open.push(gate.to_string());
+        self.opened.push((gate.to_string(), note));
+        Ok(format!(
+            "Gate `{gate}` is open and a person has been asked. End your turn now: their answer comes back as \
+             your next message."
+        ))
+    }
+}
+
+fn list(items: &[String]) -> String {
+    items.iter().map(|i| format!("`{i}`")).collect::<Vec<_>>().join(", ")
 }
 
 type Service = StreamableHttpService<RunTools, LocalSessionManager>;
@@ -161,12 +332,53 @@ fn spawn_worker_tool() -> Tool {
         "required": ["worker", "prompt"],
         "additionalProperties": false
     });
-    let Value::Object(schema) = schema else { unreachable!() };
     Tool::new(
         "spawn_worker",
         "Start another worker of this factory as a child run, in its own sandbox, and wait for its result. \
          A worker can be spawned only by the workers its spawnableBy allows (by default only the foreman).",
-        Arc::new(schema),
+        object_schema(schema),
+    )
+}
+
+fn object_schema(v: Value) -> Arc<serde_json::Map<String, Value>> {
+    let Value::Object(schema) = v else { unreachable!() };
+    Arc::new(schema)
+}
+
+fn finish_stage_tool() -> Tool {
+    Tool::new(
+        "finish_stage",
+        "Name the edge the work takes next, out of `start` or out of the stage ofr gave you (Open Factory \
+         Spec §5.3). Use the first edge whose condition holds, in order. ofr runs the next stage; end your \
+         turn after this call. If no edge's condition holds, do not call it: end your turn with your \
+         question for a person.",
+        object_schema(json!({
+            "type": "object",
+            "properties": {
+                "to": {"type": "string", "description": "The edge's target: a stage of this scope, or `end`."},
+                "outputs": {"type": "string", "description": "The stage's outputs, when you did it in this session; on an edge to `end`, the scope's result."},
+                "inputs": {"type": "string", "description": "When the next stage runs as a child run: everything its worker needs to know, since it sees nothing else."}
+            },
+            "required": ["to"],
+            "additionalProperties": false
+        })),
+    )
+}
+
+fn open_gate_tool() -> Tool {
+    Tool::new(
+        "open_gate",
+        "Open a gate of your current stage when its condition holds, to ask a person (Open Factory Spec §5.3). \
+         End your turn after this call: the answer comes back as your next message.",
+        object_schema(json!({
+            "type": "object",
+            "properties": {
+                "gate": {"type": "string", "description": "The gate's name."},
+                "note": {"type": "string", "description": "What the person should look at, such as a pull request URL."}
+            },
+            "required": ["gate"],
+            "additionalProperties": false
+        })),
     )
 }
 
@@ -177,9 +389,8 @@ fn tool_error(message: impl Into<String>) -> CallToolResponse {
 impl ServerHandler for RunTools {
     fn get_info(&self) -> ServerConfig {
         let mut info = ServerConfig::new(ServerCapabilities::builder().enable_tools().build());
-        info.instructions = Some(
-            "ofr's control server for this run. Use its tools to hand work to other workers of the factory.".into(),
-        );
+        info.instructions =
+            Some("ofr's control server for this run. Use its tools to move work through the factory.".into());
         info
     }
 
@@ -189,7 +400,7 @@ impl ServerHandler for RunTools {
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
         let tools = if self.control.blueprint {
-            vec![]
+            vec![finish_stage_tool(), open_gate_tool()]
         } else {
             vec![spawn_worker_tool()]
         };
@@ -201,11 +412,23 @@ impl ServerHandler for RunTools {
         request: CallToolRequestParams,
         _context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
+        let args = request.arguments.unwrap_or_default();
         match request.name.as_ref() {
             "spawn_worker" if !self.control.blueprint => {}
+            name @ ("finish_stage" | "open_gate") if self.control.blueprint => {
+                let mut point = self.control.point.lock().unwrap();
+                let result = if name == "finish_stage" {
+                    point.finish_stage(&args)
+                } else {
+                    point.open_gate(&args)
+                };
+                return Ok(match result {
+                    Ok(text) => CallToolResult::success(vec![ContentBlock::text(text)]).into(),
+                    Err(text) => tool_error(text),
+                });
+            }
             other => return Ok(tool_error(format!("ofr has no tool `{other}` for this run"))),
         }
-        let args = request.arguments.unwrap_or_default();
         let (Some(worker), Some(prompt)) = (
             args.get("worker").and_then(Value::as_str),
             args.get("prompt").and_then(Value::as_str),
@@ -235,5 +458,96 @@ impl ServerHandler for RunTools {
             }
             Err(message) => Ok(tool_error(message)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ofr_ofs::model::Gate;
+
+    fn args(v: Value) -> serde_json::Map<String, Value> {
+        let Value::Object(m) = v else { unreachable!() };
+        m
+    }
+
+    fn gate(when: Option<&str>) -> Gate {
+        Gate {
+            when: when.map(String::from),
+            prompt: "ok?".into(),
+            outputs: "'yes'".into(),
+        }
+    }
+
+    #[test]
+    fn finish_stage_checks_edges_inputs_and_outputs() {
+        let mut p = Point::default();
+        assert!(p.finish_stage(&args(json!({"to": "x"}))).is_err());
+        p.enter(
+            None,
+            vec![],
+            Some(Drive {
+                from: "start".into(),
+                edges: vec!["triage".into()],
+                inline: false,
+                child_targets: vec!["triage".into()],
+            }),
+        );
+        let e = p.finish_stage(&args(json!({"to": "end"}))).unwrap_err();
+        assert!(e.contains("not an edge out of `start`"), "{e}");
+        assert!(
+            p.finish_stage(&args(json!({"to": "triage"})))
+                .unwrap_err()
+                .contains("inputs")
+        );
+        p.finish_stage(&args(json!({"to": "triage", "inputs": "the issue"})))
+            .unwrap();
+        assert_eq!(
+            p.finished,
+            Some(Finish {
+                to: "triage".into(),
+                outputs: None,
+                inputs: Some("the issue".into())
+            })
+        );
+    }
+
+    #[test]
+    fn gates_open_and_block_the_edge() {
+        let mut p = Point::default();
+        p.enter(
+            Some("review"),
+            vec![
+                ("risky".into(), gate(Some("it is risky"))),
+                ("approval".into(), gate(None)),
+            ],
+            Some(Drive {
+                from: "review".into(),
+                edges: vec!["end".into()],
+                inline: true,
+                child_targets: vec![],
+            }),
+        );
+        assert!(p.open_gate(&args(json!({"gate": "nope"}))).is_err());
+        p.open_gate(&args(json!({"gate": "risky", "note": "see PR"}))).unwrap();
+        assert_eq!(p.opened, vec![("risky".to_string(), Some("see PR".to_string()))]);
+        let e = p.finish_stage(&args(json!({"to": "end", "outputs": "o"}))).unwrap_err();
+        assert!(e.contains("still open"), "{e}");
+        // The risky gate is answered; the unconditional one opens at the edge.
+        p.open.clear();
+        p.answered.insert("risky".into());
+        p.opened.clear();
+        let e = p.finish_stage(&args(json!({"to": "end", "outputs": "o"}))).unwrap_err();
+        assert!(e.contains("`approval` has no condition"), "{e}");
+        assert_eq!(p.open, vec!["approval".to_string()]);
+        p.open.clear();
+        p.answered.insert("approval".into());
+        assert!(
+            p.finish_stage(&args(json!({"to": "end"})))
+                .unwrap_err()
+                .contains("outputs")
+        );
+        p.finish_stage(&args(json!({"to": "end", "outputs": "o"}))).unwrap();
+        assert!(p.open_gate(&args(json!({"gate": "risky"}))).is_err());
     }
 }

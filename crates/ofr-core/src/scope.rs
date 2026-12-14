@@ -1,0 +1,374 @@
+//! Driving a blueprint scope (§5.3).
+//!
+//! Core holds the position and starts every run. The scope's worker decides:
+//! it names each edge with `finish_stage`, and the stage's worker opens gates
+//! with `open_gate`. Inline stages are messages in the scope worker's session;
+//! other stages are child runs, and a later visit continues the same worker's
+//! child run, as Warp does ("the coordinator continues that worker's existing
+//! conversation").
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use jiff::Timestamp;
+use ofr_types::{ActivityKind, QuestionId, QuestionView, RunState};
+
+use crate::blueprint::{self, END, Kind, START, Scope};
+use crate::control::{Drive, Finish};
+use crate::runtime::{Inner, Live, Stop, TaskCtx, ask, close_run, emit, new_run, open_run, refresh_task, send};
+
+/// Where a scope is entered.
+pub(crate) enum Entry {
+    /// At `start`, with the request: the trigger's prompt, or the inputs of a nested scope.
+    Start(String),
+    /// At a stage, with its inputs, for a stage-targeted trigger (§5.4).
+    At { stage: String, inputs: String },
+}
+
+/// Drive `scope` in `driver`'s session until it reaches `end`; returns the
+/// outputs named on the edge to `end`, the scope's result.
+pub(crate) async fn drive(
+    inner: &Arc<Inner>,
+    ctx: &Arc<TaskCtx>,
+    driver: &mut Live,
+    scope: Scope<'_>,
+    entry: Entry,
+) -> Result<String, Stop> {
+    let mut children: HashMap<String, Live> = HashMap::new();
+    let result = walk(inner, ctx, driver, scope, entry, &mut children).await;
+    // Child runs live as long as their scope: a later visit continues them.
+    let outcome = match &result {
+        Err(stop) if stop.state == RunState::Cancelled => Err(Stop::cancelled()),
+        _ => Ok(()),
+    };
+    for (_, child) in children.drain() {
+        close_run(inner, ctx, child, outcome.clone()).await;
+    }
+    result
+}
+
+async fn walk(
+    inner: &Arc<Inner>,
+    ctx: &Arc<TaskCtx>,
+    driver: &mut Live,
+    scope: Scope<'_>,
+    entry: Entry,
+    children: &mut HashMap<String, Live>,
+) -> Result<String, Stop> {
+    let factory = &ctx.factory.factory;
+    let (mut current, mut inputs, mut intro) = match entry {
+        Entry::Start(request) => {
+            let message = blueprint::start_message(&scope, &request);
+            let finish = edge(inner, ctx, driver, &scope, START, false, vec![], message).await?;
+            emit(
+                inner,
+                ctx,
+                Some(driver.run.id),
+                ActivityKind::StageFinished {
+                    stage: START.into(),
+                    to: finish.to.clone(),
+                    outputs: None,
+                },
+            );
+            (finish.to, finish.inputs, None)
+        }
+        Entry::At { stage, inputs } => (stage, Some(inputs), Some(blueprint::scope_intro(&scope))),
+    };
+
+    loop {
+        let stage = scope
+            .get(&current)
+            .ok_or_else(|| Stop::failed(format!("the blueprint has no stage `{current}` in this scope")))?;
+        let kind = scope.kind(stage);
+        set_position(inner, ctx, &current, stage.display_name.as_deref());
+        driver.run.stage = Some(current.clone());
+        let _ = inner.adapters.store.put_run(&driver.run);
+        emit(
+            inner,
+            ctx,
+            Some(driver.run.id),
+            ActivityKind::StageStarted {
+                stage: current.clone(),
+                worker: stage.worker.clone(),
+                execution: kind.as_str().into(),
+                inputs: inputs.clone(),
+            },
+        );
+        let gates: Vec<_> = stage.gates.iter().map(|(n, g)| (n.clone(), g.clone())).collect();
+
+        let (finish, outputs) = match kind {
+            Kind::Inline => {
+                let mut message = intro.take().map(|i| i + "\n").unwrap_or_default();
+                message.push_str(&blueprint::inline_message(
+                    &scope,
+                    factory,
+                    &current,
+                    stage,
+                    inputs.as_deref(),
+                ));
+                let finish = edge(inner, ctx, driver, &scope, &current, true, gates, message).await?;
+                let outputs = finish.outputs.clone();
+                (finish, outputs)
+            }
+            Kind::Child | Kind::Nested => {
+                let child = match children.remove(&stage.worker) {
+                    Some(c) => c,
+                    None => {
+                        let run = new_run(ctx.id, Some(driver.run.id), &stage.worker, Some(&current));
+                        let spec = factory.worker_run_spec(&stage.worker);
+                        open_run(inner, ctx, run, &spec)
+                            .await
+                            .map_err(|run| stage_failed(&current, &run.worker, run.state, run.reason))?
+                    }
+                };
+                let mut child = child;
+                child.run.stage = Some(current.clone());
+                let _ = inner.adapters.store.put_run(&child.run);
+                let done = if kind == Kind::Child {
+                    let message = blueprint::child_message(factory, &current, stage, scope.worker, inputs.as_deref());
+                    child_stage(inner, ctx, &mut child, &current, gates.clone(), message).await
+                } else {
+                    let nested = Scope::nested(&current, stage)
+                        .ok_or_else(|| Stop::failed(format!("stage `{current}` is not a nested scope")))?;
+                    let request = inputs.clone().unwrap_or_default();
+                    let done = Box::pin(drive(inner, ctx, &mut child, nested, Entry::Start(request))).await;
+                    // The nested scope's driver returns the scope's result.
+                    if let Ok(o) = &done {
+                        child.run.result = Some(o.clone());
+                        let _ = inner.adapters.store.put_run(&child.run);
+                    }
+                    done.map(|o| (o, vec![]))
+                };
+                let (outputs, answers) = match done {
+                    Ok(d) => {
+                        children.insert(stage.worker.clone(), child);
+                        d
+                    }
+                    Err(stop) => {
+                        let run = close_run(inner, ctx, child, Err(stop.clone())).await;
+                        return Err(if stop.state == RunState::Cancelled {
+                            stop
+                        } else {
+                            stage_failed(&current, &run.worker, run.state, run.reason)
+                        });
+                    }
+                };
+                set_position(inner, ctx, &current, stage.display_name.as_deref());
+                let mut message = intro.take().map(|i| i + "\n").unwrap_or_default();
+                message.push_str(&blueprint::after_message(&scope, &current, stage, &outputs, &answers));
+                // A nested scope's gates are checked by this scope's worker, after the group returns (Warp).
+                let own = if kind == Kind::Nested { gates } else { vec![] };
+                let finish = edge(inner, ctx, driver, &scope, &current, false, own, message).await?;
+                (finish, Some(outputs))
+            }
+        };
+
+        emit(
+            inner,
+            ctx,
+            Some(driver.run.id),
+            ActivityKind::StageFinished {
+                stage: current.clone(),
+                to: finish.to.clone(),
+                outputs: outputs.clone(),
+            },
+        );
+        if finish.to == END {
+            return Ok(finish.outputs.or(outputs).unwrap_or_default());
+        }
+        current = finish.to;
+        inputs = finish.inputs;
+    }
+}
+
+fn stage_failed(stage: &str, worker: &str, state: RunState, reason: Option<String>) -> Stop {
+    Stop::failed(format!(
+        "stage `{stage}` failed: worker `{worker}` ended {state}{}",
+        reason.map(|r| format!(" ({r})")).unwrap_or_default()
+    ))
+}
+
+fn set_position(inner: &Inner, ctx: &TaskCtx, stage: &str, display: Option<&str>) {
+    *ctx.position.lock().unwrap() = (Some(stage.to_string()), display.map(String::from));
+    refresh_task(inner, ctx);
+}
+
+/// Send `message` to the scope's worker until it names an edge out of `from`.
+/// Gates it opens, and questions it ends a turn with, go to a person first.
+#[allow(clippy::too_many_arguments)]
+async fn edge(
+    inner: &Arc<Inner>,
+    ctx: &Arc<TaskCtx>,
+    driver: &mut Live,
+    scope: &Scope<'_>,
+    from: &str,
+    inline: bool,
+    gates: Vec<(String, ofr_ofs::model::Gate)>,
+    message: String,
+) -> Result<Finish, Stop> {
+    let edges: Vec<String> = scope
+        .edges(from)
+        .map(|e| e.targets().into_iter().map(String::from).collect())
+        .unwrap_or_default();
+    let drive = Drive {
+        from: from.to_string(),
+        edges,
+        inline,
+        child_targets: scope.child_targets(from),
+    };
+    let stage_gates = (!gates.is_empty()).then_some(from);
+    driver.point.lock().unwrap().enter(stage_gates, gates, Some(drive));
+    let mut message = message;
+    loop {
+        let outcome = send(inner, ctx, driver, &message).await?;
+        let (finished, opened) = {
+            let mut p = driver.point.lock().unwrap();
+            (p.finished.take(), std::mem::take(&mut p.opened))
+        };
+        if !opened.is_empty() {
+            let answers = gates_asked(inner, ctx, driver, from, opened).await?;
+            let gates = driver.point.lock().unwrap().gates.clone();
+            message = blueprint::answers_message(&answers, &gates);
+            continue;
+        }
+        if let Some(finish) = finished {
+            driver.point.lock().unwrap().enter(None, vec![], None);
+            return Ok(finish);
+        }
+        // No edge's condition held: the worker asks a person (Warp).
+        let prompt = outcome
+            .result
+            .map(|r| r.trim().to_string())
+            .filter(|r| !r.is_empty())
+            .unwrap_or_else(|| "The worker ended its turn without naming an edge or a question.".into());
+        let q = question(ctx, driver, from, None, prompt, None, None);
+        let answer = ask(inner, ctx, driver, vec![q]).await?.remove(0);
+        message = blueprint::decision_message(&answer);
+    }
+}
+
+/// Run a child-run stage's turns until its work is done with every gate answered;
+/// returns its outputs (its final message) and the gate answers.
+async fn child_stage(
+    inner: &Arc<Inner>,
+    ctx: &Arc<TaskCtx>,
+    child: &mut Live,
+    stage: &str,
+    gates: Vec<(String, ofr_ofs::model::Gate)>,
+    message: String,
+) -> Result<(String, Vec<QuestionView>), Stop> {
+    child.point.lock().unwrap().enter(Some(stage), gates.clone(), None);
+    let mut message = message;
+    let mut answers: Vec<QuestionView> = vec![];
+    loop {
+        let outcome = send(inner, ctx, child, &message).await?;
+        let mut opened = std::mem::take(&mut child.point.lock().unwrap().opened);
+        if opened.is_empty() {
+            // A gate without a condition opens once the stage's work is done (§5.3).
+            let mut p = child.point.lock().unwrap();
+            for g in p.unconditional_pending() {
+                p.open.push(g.clone());
+                opened.push((g, None));
+            }
+        }
+        if opened.is_empty() {
+            child.point.lock().unwrap().enter(None, vec![], None);
+            return Ok((outcome.result.unwrap_or_default(), answers));
+        }
+        let got = gates_asked(inner, ctx, child, stage, opened).await?;
+        message = blueprint::answers_message(&got, &gates);
+        for q in got {
+            answers.retain(|a| a.gate != q.gate);
+            answers.push(q);
+        }
+    }
+}
+
+/// Ask a person every gate opened, and wait for all the answers.
+async fn gates_asked(
+    inner: &Arc<Inner>,
+    ctx: &Arc<TaskCtx>,
+    live: &mut Live,
+    stage: &str,
+    opened: Vec<(String, Option<String>)>,
+) -> Result<Vec<QuestionView>, Stop> {
+    let gates = live.point.lock().unwrap().gates.clone();
+    let questions = opened
+        .into_iter()
+        .map(|(name, note)| {
+            let g = gates.iter().find(|(n, _)| *n == name).map(|(_, g)| g.clone());
+            let (prompt, outputs) = g.map(|g| (g.prompt, Some(g.outputs))).unwrap_or_default();
+            question(ctx, live, stage, Some(name), prompt, outputs, note)
+        })
+        .collect();
+    let answers = ask(inner, ctx, live, questions).await?;
+    let mut p = live.point.lock().unwrap();
+    for a in &answers {
+        if let Some(g) = &a.gate {
+            p.open.retain(|o| o != g);
+            p.answered.insert(g.clone());
+        }
+    }
+    Ok(answers)
+}
+
+fn question(
+    ctx: &TaskCtx,
+    live: &Live,
+    stage: &str,
+    gate: Option<String>,
+    prompt: String,
+    outputs: Option<String>,
+    note: Option<String>,
+) -> QuestionView {
+    QuestionView {
+        id: QuestionId::new(),
+        task: ctx.id,
+        run: live.run.id,
+        stage: stage.to_string(),
+        gate,
+        prompt,
+        outputs,
+        note,
+        opened_at: Timestamp::now(),
+        answer: None,
+        answered_by: None,
+        answered_at: None,
+    }
+}
+
+/// Run a whole blueprint task in its root run.
+pub(crate) async fn run_task(
+    inner: &Arc<Inner>,
+    ctx: &Arc<TaskCtx>,
+    root: ofr_types::RunView,
+    entry: Entry,
+) -> ofr_types::RunView {
+    let factory = ctx.factory.clone();
+    let f = &factory.factory;
+    let Some(bp) = f.manifest().blueprint.as_ref() else {
+        unreachable!("run_task is for factories with a blueprint")
+    };
+    let root_scope = Scope::root(bp);
+    let scope = match &entry {
+        Entry::Start(_) => Some(root_scope),
+        Entry::At { stage, .. } => root_scope.containing(stage),
+    };
+    let spec = f.worker_run_spec(&root.worker);
+    let mut live = match open_run(inner, ctx, root, &spec).await {
+        Ok(l) => l,
+        Err(run) => return run,
+    };
+    let result = match scope {
+        Some(scope) => drive(inner, ctx, &mut live, scope, entry).await,
+        None => Err(Stop::error("the target stage is not in the blueprint")),
+    };
+    let outcome = match result {
+        Ok(outputs) => {
+            live.run.result = Some(outputs);
+            Ok(())
+        }
+        Err(stop) => Err(stop),
+    };
+    close_run(inner, ctx, live, outcome).await
+}

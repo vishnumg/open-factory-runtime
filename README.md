@@ -5,10 +5,11 @@ v0.1, written in the spec's own terms. The architecture and roadmap live on the
 [architecture page](https://claude.ai/artifact/8EDKipwfytgS9iQ2Ci4UWF).
 
 Phase 1, the spec library, loads, validates and resolves a factory offline.
-Phase 2 is under way: the `ofrd` daemon runs a worker end to end, as one run of
-`claude -p` in a local Docker sandbox, and `ofr run` streams what happens.
-Blueprint stages, repositories, network policy and triggers other than a manual
-submit arrive in later parts; until then ofr refuses or says so (see below).
+Phase 2 is under way: the `ofrd` daemon runs a factory's blueprint end to end
+(§5.3): stages, edges, gates and nested scopes, each run a `claude -p` session in
+its own local Docker sandbox, and `ofr run` streams what happens. Repositories,
+network policy and triggers other than a manual submit arrive in later parts;
+until then ofr refuses or says so (see below).
 
 ## Use it
 
@@ -75,6 +76,26 @@ task 3f9c0a1b2d4e started for worker triage
 [triage] ...
 [triage] SUCCEEDED
 ```
+
+With a blueprint, a task aimed at the foreman (or at nothing) walks the blueprint
+from `start`, and `--stage S` starts at that stage. The foreman names each edge;
+stages of other workers run as child runs; a gate pauses the task until you answer:
+
+```text
+$ ofr run "Add a --version flag"
+task 3f9c0a1b2d4e started for the foreman
+[foreman] stage triage (child run of triage)
+...
+[review] gate approval open at review: Read the pull request and the review.
+         expects: 'approved' to hand off, or 'changes' with what to change.
+         answer with: ofr answer 3f9c0a1b2d4e --stage review --gate approval "<answer>"
+type the answer to gate `approval` of stage `review` and press Enter:
+```
+
+In a terminal you can type the answer there; otherwise, or later, use
+`ofr answer TASK "approved"` (add `--stage` and `--gate` when several are open).
+When no edge's condition holds, the worker asks you instead of guessing, and
+`ofr answer` replies the same way.
 
 Other commands: `ofr attach TASK` follows a task from its start, `ofr cancel TASK`
 cancels it (a unique prefix of the id is enough), and `ofr factory add DIR` and
@@ -147,20 +168,41 @@ Running choices (phase 2):
 - **Runs have seven states**: QUEUED, INPROGRESS, BLOCKED, SUCCEEDED, FAILED (with a
   reason), ERROR and CANCELLED. ERROR means the run could not start (a missing secret,
   a failing setup command); FAILED means the agent ran and failed. A task's state is
-  its root run's state.
+  its root run's state, shown as BLOCKED while any of its runs waits for a person,
+  with its blueprint position (the innermost stage, and its `displayName`).
 - **Each run gets its own sandbox**, released when the run ends. An unknown runner
   name is an error, and a run spec with no runner uses `default_image`.
 - **Agents reach ofr through an MCP server named `ofr`**, one URL and token per run.
-  Without a blueprint it offers `spawn_worker`, limited by `spawnableBy` (§5.2). A
+  Without a blueprint it offers `spawn_worker`, limited by `spawnableBy` (§5.2). With
+  one it offers `finish_stage` and `open_gate`, and core starts every child run. A
   factory's own MCP server named `ofr` is replaced, with a notice.
+- **Blueprints (§5.3)**, following [Warp's blueprint docs](https://docs.warp.dev/factories/blueprints/)
+  where the spec is silent:
+  - The scope's worker names every edge with `finish_stage`, including a plain
+    `to: review`, and writes the next child-run stage's `inputs`; a child run's final
+    message is its stage's outputs. The outputs named on the edge to `end` are the
+    scope's result; for the root scope, the task's.
+  - Each stage is one message in a session; the harness process waits between turns.
+    A later visit of a stage continues that worker's child run in the same scope.
+  - A gate with `when` is opened by the stage's worker with `open_gate`; a gate
+    without one opens once the stage's work is done. A nested scope's gates are
+    checked by the enclosing scope's worker after the scope returns. Every open gate
+    must be answered before the stage finishes. The worker judges whether an answer
+    satisfies the gate's `outputs`, and may open the gate again.
+  - When no edge's condition holds, the worker ends its turn with a question; the run
+    is BLOCKED until `ofr answer` replies.
+  - A stage-targeted task starts in the run of the worker driving that stage's scope,
+    with the trigger's prompt as the stage's inputs.
+  - A child run that fails fails its stage, its scope's run and the task.
+  - The messages ofr sends a session are ofr's wording, in `ofr-core`'s `blueprint` module.
 - **`${NAME}` in MCP server settings expands only declared secrets.**
 - **Secret values are redacted** from activity and logs (values of 6 or more characters).
 - **What this phase lacks fails closed or is said**: a run with a `networkPolicy` or
   `cloudProviders` is an ERROR until egress enforcement and cloud identity exist; a
-  run with repositories starts in an empty workspace, with a notice; blueprint stage
-  targets are refused at submit.
-- **Stopping or restarting ofrd fails runs in progress**, with a reason; nothing is
-  retried automatically.
+  run with repositories starts in an empty workspace, with a notice.
+- **Stopping or restarting ofrd fails runs in progress**, including runs waiting at a
+  gate, with a reason; nothing is retried automatically. Resuming them comes with
+  restart recovery in phase 3.
 
 These follow from the spec and are not choices: a run gets every non-deferred
 repository plus its `requiredRepos` (§5.1), and a worker without a `networkPolicy`
@@ -172,7 +214,7 @@ gets the factory's (§5.1).
 | --- | --- |
 | `crates/ofr-ofs` | The library: load (§2, §3), validate (schemas, §5), resolve (§4), and the starter factory as data |
 | `crates/ofr-types` | The `/v1` API contract: ids, run states, activity, request and response bodies |
-| `crates/ofr-core` | The runtime: tasks, runs, the built-in orchestrator, the per-run MCP control server, and the adapter traits |
+| `crates/ofr-core` | The runtime: tasks, runs, the blueprint walk with gates, the built-in orchestrator, the per-run MCP control server, and the adapter traits |
 | `crates/ofr-store-sqlite`, `ofr-secrets-env`, `ofr-runner-docker`, `ofr-harness-claude-cli` | The first adapters |
 | `crates/ofrd` | The daemon and its `/v1` server |
 | `crates/ofr-client` | The `/v1` client the CLI uses |

@@ -184,6 +184,10 @@ pub async fn run(ctx: &Ctx, args: RunArgs) -> u8 {
             println!("{}", serde_json::to_string(&task).unwrap());
         } else {
             println!("{}", task.id.short());
+            // stdout stays the bare id for scripts, like `docker run -d`.
+            if std::io::stderr().is_terminal() {
+                eprintln!("follow it with: ofr attach {}", task.id.short());
+            }
         }
         return OK;
     }
@@ -202,16 +206,26 @@ pub async fn attach(ctx: &Ctx, id: &str) -> u8 {
     follow(ctx, &client, &task).await
 }
 
-/// Who is answering: the OS user, as a label (the socket is owner-only).
-fn answerer() -> Option<String> {
-    std::env::var("USER").ok().filter(|u| !u.is_empty())
+/// Who is answering: `--by` when given, else the OS user. It is a label the
+/// socket's owner gives, not an identity ofr proves (the socket is owner-only).
+fn answerer(by: Option<&str>) -> Option<String> {
+    match by.map(str::trim) {
+        Some(b) if !b.is_empty() => Some(b.to_string()),
+        _ => std::env::var("USER").ok().filter(|u| !u.is_empty()),
+    }
 }
 
 /// Post an answer to an open question of a task.
-async fn post_answer(client: &Client, task: &str, q: &QuestionView, answer: &str) -> Result<QuestionView, Error> {
+async fn post_answer(
+    client: &Client,
+    task: &str,
+    q: &QuestionView,
+    answer: &str,
+    by: Option<&str>,
+) -> Result<QuestionView, Error> {
     let body = Answer {
         answer: answer.to_string(),
-        by: answerer(),
+        by: answerer(by),
     };
     match &q.gate {
         Some(g) => client.answer_gate(task, &q.stage, g, &body).await,
@@ -226,7 +240,14 @@ fn describe(q: &QuestionView) -> String {
     }
 }
 
-pub async fn answer(ctx: &Ctx, id: &str, answer: &str, stage: Option<&str>, gate: Option<&str>) -> u8 {
+pub async fn answer(
+    ctx: &Ctx,
+    id: &str,
+    answer: &str,
+    stage: Option<&str>,
+    gate: Option<&str>,
+    by: Option<&str>,
+) -> u8 {
     let client = match connect(ctx).await {
         Ok(c) => c,
         Err(e) => return ctx.fail(&e),
@@ -248,7 +269,7 @@ pub async fn answer(ctx: &Ctx, id: &str, answer: &str, stage: Option<&str>, gate
             // Let ofrd say why: no such gate, or not open.
             let body = Answer {
                 answer: answer.to_string(),
-                by: answerer(),
+                by: answerer(by),
             };
             return match client
                 .answer_gate(&task.id.to_string(), stage.unwrap(), gate.unwrap(), &body)
@@ -275,7 +296,7 @@ pub async fn answer(ctx: &Ctx, id: &str, answer: &str, stage: Option<&str>, gate
             ));
         }
     };
-    match post_answer(&client, &task.id.to_string(), q, answer).await {
+    match post_answer(&client, &task.id.to_string(), q, answer, by).await {
         Ok(q) if ctx.json => {
             println!("{}", serde_json::to_string(&q).unwrap());
             OK
@@ -405,7 +426,7 @@ async fn follow(ctx: &Ctx, client: &Client, task: &TaskView) -> u8 {
                 if line.is_empty() {
                     continue;
                 }
-                if let Err(e) = post_answer(client, &task.id.to_string(), &open[0], line).await {
+                if let Err(e) = post_answer(client, &task.id.to_string(), &open[0], line, None).await {
                     eprintln!("error: {e}");
                 }
             }
@@ -513,6 +534,9 @@ impl Printer {
                 s
             }
             ActivityKind::SandboxReady { runner, image } => format!("sandbox ready: runner {runner} ({image})"),
+            ActivityKind::RepoCheckedOut { repo, path, commit } => {
+                format!("checked out {repo} at {commit} {}", self.dim(&format!("({path})")))
+            }
             ActivityKind::SetupCommand {
                 command,
                 exit_code,
@@ -652,6 +676,16 @@ fn clip_line(s: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn answers_record_who_gave_them() {
+        assert_eq!(
+            answerer(Some("claude for vishnu")).as_deref(),
+            Some("claude for vishnu")
+        );
+        // A blank --by falls back to the user name, like no --by at all.
+        assert_eq!(answerer(Some("  ")), answerer(None));
+    }
 
     fn factory(has_blueprint: bool) -> FactoryView {
         FactoryView {

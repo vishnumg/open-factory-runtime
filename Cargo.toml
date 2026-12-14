@@ -7,6 +7,7 @@ members = [
     "crates/ofr-store-sqlite",
     "crates/ofr-secrets-env",
     "crates/ofr-runner-docker",
+    "crates/ofr-forge-github",
     "crates/ofr-harness-claude-cli",
     "crates/ofr-client",
     "crates/ofrd",
@@ -28,6 +29,7 @@ ofr-core = { path = "crates/ofr-core", version = "0.1.0" }
 ofr-store-sqlite = { path = "crates/ofr-store-sqlite", version = "0.1.0" }
 ofr-secrets-env = { path = "crates/ofr-secrets-env", version = "0.1.0" }
 ofr-runner-docker = { path = "crates/ofr-runner-docker", version = "0.1.0" }
+ofr-forge-github = { path = "crates/ofr-forge-github", version = "0.1.0" }
 ofr-harness-claude-cli = { path = "crates/ofr-harness-claude-cli", version = "0.1.0" }
 ofr-client = { path = "crates/ofr-client", version = "0.1.0" }
 ofrd = { path = "crates/ofrd", version = "0.1.0" }
@@ -35,6 +37,7 @@ ofrd = { path = "crates/ofrd", version = "0.1.0" }
 anyhow = "1.0.105"
 async-trait = "0.1.92"
 axum = "0.8.9"
+base64 = "0.22.1"
 bollard = "0.22.0"
 bytes = "1.12.2"
 clap = { version = "4.6.10", features = ["derive"] }

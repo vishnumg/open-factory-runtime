@@ -347,6 +347,9 @@ pub enum ActivityKind {
     },
     /// The run's sandbox exists, before setup commands run.
     SandboxReady { runner: String, image: String },
+    /// A repository the run spec lists was cloned into the workspace, before
+    /// setup commands run (§5.1). `repo` is `owner/name`.
+    RepoCheckedOut { repo: String, path: String, commit: String },
     /// One of the runner's `setupCommands` finished.
     SetupCommand {
         command: String,

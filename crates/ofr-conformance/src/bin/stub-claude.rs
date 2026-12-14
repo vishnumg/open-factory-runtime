@@ -123,6 +123,12 @@ async fn turn(session: &str, mcp: &Value, prompt: &str, n: &mut u32) -> (String,
                 last = std::fs::read_to_string(rest).unwrap_or_else(|e| format!("cannot read {rest}: {e}"));
                 say(session, &last);
             }
+            "pwd" => {
+                last = std::env::current_dir()
+                    .map(|d| d.display().to_string())
+                    .unwrap_or_default();
+                say(session, &last);
+            }
             "whoami" => {
                 let out = std::process::Command::new("id").arg("-un").output();
                 last = out

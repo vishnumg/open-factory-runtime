@@ -329,9 +329,26 @@ impl Harness for ClaudeCli {
         sandbox
             .write_file(&format!("{OFR_DIR}/mcp.json"), &mcp, 0o600, Some(user))
             .await?;
-        // Skills, worker skills winning on a name collision (§4), where claude finds project skills.
+        // Skills, worker skills winning on a name collision (§4), as the agent
+        // user's own skills, so a checked-out repository is left untouched.
+        // The agent makes the directory, so ~/.claude stays its own.
+        if !s.spec.skills.is_empty() {
+            let mkdir = ExecOptions {
+                user: Some(user.into()),
+                ..ExecOptions::default()
+            };
+            let skills_dir = format!("{}/.claude/skills", s.user.home);
+            let out = sandbox
+                .exec(&["mkdir".into(), "-p".into(), skills_dir.clone()], &mkdir)
+                .await?;
+            anyhow::ensure!(
+                out.exit_code == 0,
+                "could not create {skills_dir}: {}",
+                out.output.trim()
+            );
+        }
         for skill in &s.spec.skills {
-            let dest = format!("{}/.claude/skills/{}", sandbox.workspace(), skill.name);
+            let dest = format!("{}/.claude/skills/{}", s.user.home, skill.name);
             sandbox
                 .copy_dir(&s.factory_root.join(&skill.path), &dest, Some(user))
                 .await?;
@@ -366,7 +383,7 @@ impl Harness for ClaudeCli {
         );
         let options = ExecOptions {
             user: Some(user.into()),
-            workdir: Some(sandbox.workspace().into()),
+            workdir: Some(s.workdir.clone()),
             env,
         };
         let process = sandbox.spawn(&argv, &options).await.context("starting claude")?;

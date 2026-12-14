@@ -1100,12 +1100,23 @@ async fn prepare(
         .map_err(|e| Stop::error(format!("could not prepare the agent user: {e:#}")))?;
 
     // Repositories, before setup commands, so setup can use them (Warp's order).
-    checkout(ctx, sandbox.as_ref(), &user, &checkouts, &say).await?;
+    let paths = checkout(ctx, sandbox.as_ref(), &user, &checkouts, &say).await?;
+    // Where setup commands and the agent start: inside the repository when the
+    // run has exactly one, as Warp works from the repository root; otherwise
+    // the workspace that holds them (ofr's choice; the spec is silent).
+    let workdir = match paths.as_slice() {
+        [only] => only.clone(),
+        _ => sandbox.workspace().to_string(),
+    };
 
     // Setup commands, in order, before the agent starts (§5.5).
     for command in runner_spec.setup_commands.iter().flatten() {
+        let options = ExecOptions {
+            workdir: Some(workdir.clone()),
+            ..ExecOptions::default()
+        };
         let out = sandbox
-            .exec(&["sh".into(), "-c".into(), command.clone()], &ExecOptions::default())
+            .exec(&["sh".into(), "-c".into(), command.clone()], &options)
             .await
             .map_err(|e| Stop::error(format!("setup command `{command}` could not run: {e:#}")))?;
         say(ActivityKind::SetupCommand {
@@ -1153,6 +1164,7 @@ async fn prepare(
         factory_root: ctx.factory.factory.root.clone(),
         sandbox,
         user,
+        workdir,
         mcp_servers,
         auth,
         emit: Arc::new(emit_kind),
@@ -1176,17 +1188,17 @@ fn raw_log(dir: &std::path::Path, run: RunId) -> Option<Mutex<std::fs::File>> {
 const DEFAULT_FORGE: &str = "github";
 
 /// Clone each repository's default branch into the workspace, as the agent
-/// user (§5.1). Nothing else: branches, pushes and pull requests are the
-/// agents' business.
+/// user (§5.1), and return where each went. Nothing else: branches, pushes and
+/// pull requests are the agents' business.
 async fn checkout(
     ctx: &TaskCtx,
     sandbox: &dyn Sandbox,
     user: &AgentUser,
     repos: &[(String, String, Arc<dyn Forge>)],
     say: &impl Fn(ActivityKind),
-) -> Result<(), Stop> {
+) -> Result<Vec<String>, Stop> {
     if repos.is_empty() {
-        return Ok(());
+        return Ok(vec![]);
     }
     let workspace = sandbox.workspace().to_string();
     let as_agent = |env: Vec<(String, String)>| ExecOptions {
@@ -1205,6 +1217,7 @@ async fn checkout(
             names.join(", ")
         )));
     }
+    let mut paths = Vec::new();
     for (owner, name, forge) in repos {
         let repo = format!("{owner}/{name}");
         // Two repositories with one name each get `<owner>-<name>`.
@@ -1249,11 +1262,12 @@ async fn checkout(
             .unwrap_or_default();
         say(ActivityKind::RepoCheckedOut {
             repo,
-            path,
+            path: path.clone(),
             commit: head,
         });
+        paths.push(path);
     }
-    Ok(())
+    Ok(paths)
 }
 
 fn tail(s: &str, max: usize) -> String {

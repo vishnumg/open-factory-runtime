@@ -22,6 +22,7 @@ pub(crate) fn check(f: &mut Factory) -> Vec<Diagnostic> {
     c.workers();
     c.runners();
     c.repositories();
+    c.network_policies();
     let stages = c.blueprint();
     c.automations(&stages);
     c.webhooks();
@@ -36,6 +37,17 @@ struct Checker<'a> {
 }
 
 const MANIFEST: &str = "factory.yaml";
+
+/// A bare hostname or IP address: no scheme, path, port, CIDR range or wildcard.
+fn is_literal_host(host: &str) -> bool {
+    if host.parse::<std::net::IpAddr>().is_ok() {
+        return true;
+    }
+    !host.is_empty()
+        && host
+            .split('.')
+            .all(|label| !label.is_empty() && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
+}
 
 fn worker_file(name: &str) -> String {
     format!("workers/{name}/worker.md")
@@ -183,6 +195,35 @@ impl Checker<'_> {
                 );
                 if !known.is_empty() {
                     d.help = Some(format!("runners in this factory: {known}"));
+                }
+            }
+        }
+    }
+
+    /// §5.1: `networkPolicy` hosts are literal hostnames or IP addresses
+    /// (schema). As in Warp, no URLs, ports, CIDR ranges or wildcards.
+    fn network_policies(&mut self) {
+        let mut policies: Vec<(String, NetworkPolicy)> = Vec::new();
+        if let Some(p) = self.f.manifest.as_ref().and_then(|m| m.network_policy.value()) {
+            policies.push((MANIFEST.into(), p.clone()));
+        }
+        for w in self.f.workers.values() {
+            if let Some(p) = w.file.network_policy.value() {
+                policies.push((worker_file(&w.name), p.clone()));
+            }
+        }
+        for (file, p) in policies {
+            for (key, hosts) in [("allowedHosts", &p.allowed_hosts), ("deniedHosts", &p.denied_hosts)] {
+                for (i, host) in hosts.iter().flatten().enumerate() {
+                    if !is_literal_host(host) {
+                        self.error(
+                            &file,
+                            &format!("/networkPolicy/{key}/{i}"),
+                            "§5.1",
+                            format!("`{host}` is not a literal hostname or IP address"),
+                        )
+                        .help = Some("write a bare host such as `registry.npmjs.org`: no scheme, path, port, CIDR range or wildcard".into());
+                    }
                 }
             }
         }

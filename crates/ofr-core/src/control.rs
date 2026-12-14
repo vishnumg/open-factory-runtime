@@ -139,7 +139,8 @@ impl Point {
                 self.opened.push((g.clone(), None));
             }
             return Err(format!(
-                "gate {} has no condition, so it opens now that the stage's work is done. End your turn:                  the answer comes back as your next message. Then call finish_stage again.",
+                "gate {} has no condition, so it opens now that the stage's work is done. End your turn: \
+                 the answer comes back as your next message. Then call finish_stage again.",
                 list(&pending)
             ));
         }

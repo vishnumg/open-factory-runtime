@@ -14,11 +14,7 @@
           "secretName": "ANTHROPIC_API_KEY"
         }
       },
-      "networkPolicy": {
-        "allowedHosts": [
-          "registry.npmjs.org"
-        ]
-      },
+      "networkPolicy": {},
       "secrets": [],
       "mcpServers": {
         "linear": {

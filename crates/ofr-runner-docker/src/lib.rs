@@ -424,13 +424,15 @@ impl Sandbox for DockerSandbox {
                 let image_user = self.image_user().await?;
                 let base = image_user.split(':').next().unwrap_or_default();
                 let name = if base.is_empty() || base == "root" || base == "0" {
-                    // Create a non-root user; give it sudo when the image has sudo.
+                    // Create a non-root user and give it sudo. The sudoers entry is
+                    // written even before sudo is installed, because setup commands,
+                    // which may install it, run after the agent user exists.
                     self.root_ok(&format!(
                         "id -u {AGENT} >/dev/null 2>&1 || useradd -m -s /bin/sh {AGENT} 2>/dev/null \
                          || adduser -D -s /bin/sh {AGENT}; \
-                         if command -v sudo >/dev/null 2>&1 && [ -d /etc/sudoers.d ]; then \
+                         mkdir -p /etc/sudoers.d && \
                          echo '{AGENT} ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/ofr-{AGENT} && \
-                         chmod 0440 /etc/sudoers.d/ofr-{AGENT}; fi"
+                         chmod 0440 /etc/sudoers.d/ofr-{AGENT}"
                     ))
                     .await?;
                     AGENT.to_string()

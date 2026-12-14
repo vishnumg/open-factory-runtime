@@ -53,6 +53,8 @@ pub struct Adapters {
     pub runner: Arc<dyn Runner>,
     /// Harnesses by `harness.type`.
     pub harnesses: HashMap<String, Arc<dyn Harness>>,
+    /// Code forges by `codeForge` name, lowercase, such as `github`.
+    pub forges: HashMap<String, Arc<dyn Forge>>,
 }
 
 /// An error a caller of the Runtime can act on.
@@ -989,17 +991,23 @@ async fn prepare(
             "this run asks for cloud identity (cloudProviders), which ofr provides from phase 4",
         ));
     }
-    if !spec.repositories.is_empty() {
-        let names: Vec<String> = spec
-            .repositories
-            .iter()
-            .map(|r| format!("{}/{}", r.owner, r.name))
-            .collect();
-        notice(format!(
-            "repositories are checked out from phase 3, with the forge adapter; this run starts in an empty \
-             workspace without {}",
-            names.join(", ")
-        ));
+    // The forge for each repository the run spec lists (§5.1).
+    let mut checkouts: Vec<(String, String, Arc<dyn Forge>)> = vec![];
+    for r in &spec.repositories {
+        let forge_name = r.code_forge.as_deref().unwrap_or(DEFAULT_FORGE).to_ascii_lowercase();
+        let forge = a.forges.get(&forge_name).cloned().ok_or_else(|| {
+            Stop::error(format!(
+                "repository `{}/{}` is on the code forge `{forge_name}`, which is not installed in ofrd; installed: {}",
+                r.owner,
+                r.name,
+                {
+                    let mut k: Vec<_> = a.forges.keys().cloned().collect();
+                    k.sort();
+                    k.join(", ")
+                }
+            ))
+        })?;
+        checkouts.push((r.owner.clone(), r.name.clone(), forge));
     }
 
     // Secrets (§5.1): only the names the run spec lists reach the sandbox.
@@ -1067,7 +1075,17 @@ async fn prepare(
             .unwrap_or_else(|| inner.config.default_shape.clone()),
         spec: runner_spec.clone(),
         env,
-        mounts: harness.mounts(),
+        mounts: {
+            let mut m = harness.mounts();
+            for (_, _, forge) in &checkouts {
+                for mount in forge.mounts() {
+                    if !m.contains(&mount) {
+                        m.push(mount);
+                    }
+                }
+            }
+            m
+        },
     };
     let sandbox = a.runner.create(request, &notice).await.map_err(Stop::error)?;
     ctx.sandboxes.lock().unwrap().push(sandbox.clone());
@@ -1075,6 +1093,14 @@ async fn prepare(
         runner: runner_name,
         image: sandbox.image().to_string(),
     });
+
+    let user = sandbox
+        .agent_user()
+        .await
+        .map_err(|e| Stop::error(format!("could not prepare the agent user: {e:#}")))?;
+
+    // Repositories, before setup commands, so setup can use them (Warp's order).
+    checkout(ctx, sandbox.as_ref(), &user, &checkouts, &say).await?;
 
     // Setup commands, in order, before the agent starts (§5.5).
     for command in runner_spec.setup_commands.iter().flatten() {
@@ -1094,10 +1120,6 @@ async fn prepare(
             )));
         }
     }
-    let user = sandbox
-        .agent_user()
-        .await
-        .map_err(|e| Stop::error(format!("could not prepare the agent user: {e:#}")))?;
 
     // The control server, under its reserved name.
     let entry = inner.control.open(
@@ -1148,6 +1170,90 @@ fn raw_log(dir: &std::path::Path, run: RunId) -> Option<Mutex<std::fs::File>> {
         .open(dir.join("harness.jsonl"))
         .ok()?;
     Some(Mutex::new(file))
+}
+
+/// The forge a repository is on when the factory names none (ofr's choice).
+const DEFAULT_FORGE: &str = "github";
+
+/// Clone each repository's default branch into the workspace, as the agent
+/// user (§5.1). Nothing else: branches, pushes and pull requests are the
+/// agents' business.
+async fn checkout(
+    ctx: &TaskCtx,
+    sandbox: &dyn Sandbox,
+    user: &AgentUser,
+    repos: &[(String, String, Arc<dyn Forge>)],
+    say: &impl Fn(ActivityKind),
+) -> Result<(), Stop> {
+    if repos.is_empty() {
+        return Ok(());
+    }
+    let workspace = sandbox.workspace().to_string();
+    let as_agent = |env: Vec<(String, String)>| ExecOptions {
+        user: Some(user.name.clone()),
+        workdir: Some(workspace.clone()),
+        env,
+    };
+    let names: Vec<String> = repos.iter().map(|(o, n, _)| format!("{o}/{n}")).collect();
+    let git = sandbox
+        .exec(&["sh".into(), "-c".into(), "command -v git".into()], &as_agent(vec![]))
+        .await
+        .map_err(|e| Stop::error(format!("could not look for git in the sandbox: {e:#}")))?;
+    if git.exit_code != 0 {
+        return Err(Stop::error(format!(
+            "the sandbox image has no git, which ofr needs to check out {}; use a runner image with git",
+            names.join(", ")
+        )));
+    }
+    for (owner, name, forge) in repos {
+        let repo = format!("{owner}/{name}");
+        // Two repositories with one name each get `<owner>-<name>`.
+        let shared = repos.iter().filter(|(_, n, _)| n == name).count() > 1;
+        let dir = if shared {
+            format!("{}-{name}", owner.replace('/', "-"))
+        } else {
+            name.clone()
+        };
+        let path = format!("{workspace}/{dir}");
+        ctx.secret_values.write().unwrap().extend(forge.secret_values());
+        let argv: Vec<String> = ["git", "clone", "--quiet", "--", &forge.clone_url(owner, name), &path]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let out = sandbox
+            .exec(&argv, &as_agent(forge.clone_env()))
+            .await
+            .map_err(|e| Stop::error(format!("could not check out {repo}: {e:#}")))?;
+        if out.exit_code != 0 {
+            // The run's reason is kept on its row too, so redact it here.
+            let mut why = out.output.trim().to_string();
+            for secret in ctx.secret_values.read().unwrap().iter().filter(|s| s.len() >= 6) {
+                why = why.replace(secret.as_str(), "[redacted]");
+            }
+            return Err(Stop::error(format!("could not check out {repo}: {}", tail(&why, 2000))));
+        }
+        let head = sandbox
+            .exec(
+                &[
+                    "git".into(),
+                    "-C".into(),
+                    path.clone(),
+                    "rev-parse".into(),
+                    "--short".into(),
+                    "HEAD".into(),
+                ],
+                &as_agent(vec![]),
+            )
+            .await
+            .map(|o| o.output.trim().to_string())
+            .unwrap_or_default();
+        say(ActivityKind::RepoCheckedOut {
+            repo,
+            path,
+            commit: head,
+        });
+    }
+    Ok(())
 }
 
 fn tail(s: &str, max: usize) -> String {

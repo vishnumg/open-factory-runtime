@@ -15,11 +15,21 @@ read activity. There is no TCP listener for the API and no accounts.
 - Every run gets its own Docker container, removed when the run ends, when it is
   cancelled, and when `ofrd` stops or starts again.
 - A runner's `setupCommands` run as root, as an image's build steps would. The
-  agent then runs as a non-root `agent` user, with passwordless sudo inside the
-  container when the image has sudo, so it can still install tools.
+  agent runs as a non-root `agent` user, with passwordless sudo inside the
+  container once the image has sudo, so it can still install tools.
 - The Docker socket is never mounted into a container.
 - The `claude` binary is mounted read-only.
 - The container gets the runner's CPU and memory limits (§5.5).
+
+## Repository checkout
+
+Each repository a run spec lists is cloned into the sandbox as the agent user,
+before the agent starts. For GitHub, the token is the value of the secret that
+ofrd.toml names (`GITHUB_TOKEN` by default). It is passed to that one `git clone`
+as an `Authorization` header in `GIT_CONFIG_*` variables, the way actions/checkout
+does, so it is not written to the checkout's `.git/config`, not put in the agent's
+environment (unless the run spec declares that secret), and redacted from activity. An agent can push only with secrets its
+run spec declares.
 
 ## Agent control server
 
@@ -33,7 +43,7 @@ starts every child run itself.
 ## Gate answers
 
 Gates and questions are answered only through the owner-only control socket. The
-`by` an answer records is the name the caller gives (the CLI sends `$USER`), a
+`by` an answer records is the name the caller gives (`ofr answer --by`, else `$USER`), a
 label rather than authentication, since anyone who can use the socket is the owner.
 An answer is passed to the agent as a message, like any other untrusted text.
 

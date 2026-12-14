@@ -1,5 +1,5 @@
-//! Execution conformance cases for phase 2: worker runs, spawn_worker, and
-//! blueprints with stages, edges, gates and nested scopes.
+//! Execution conformance cases: worker runs, spawn_worker, blueprints with
+//! stages, edges, gates and nested scopes, and repository checkout.
 //!
 //! Each case writes a factory, runs it through ofrd's `/v1` API on a Unix
 //! socket, with real Docker containers and a stub harness that speaks claude's
@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use futures::StreamExt;
 use ofr_client::{ActivityQuery, Client};
-use ofr_core::{Adapters, Harness, Runtime, RuntimeConfig};
+use ofr_core::{Adapters, Forge, Harness, Mount, Runtime, RuntimeConfig};
 use ofr_types::{Activity, ActivityKind, Answer, RunState, SubmitTask, Target, TaskView};
 
 /// The image cases run in. The stub is built on the host, so the image's glibc
@@ -118,6 +118,7 @@ async fn runtime(data: &Path, secrets: &[(&str, &str)], login: &[(&str, &str)]) 
                 ofr_harness_claude_cli::HARNESS_TYPE.to_string(),
                 Arc::new(claude) as Arc<dyn Harness>,
             )]),
+            forges: HashMap::from([("stub".to_string(), Arc::new(StubForge) as Arc<dyn Forge>)]),
         },
         RuntimeConfig {
             default_image: image(),
@@ -126,6 +127,108 @@ async fn runtime(data: &Path, secrets: &[(&str, &str)], login: &[(&str, &str)]) 
     )
     .await
     .unwrap()
+}
+
+/// A code forge that serves bare repositories from a host directory, mounted
+/// read-only at `/forge`: `acme/app` and `acme/docs`, each with a README.
+struct StubForge;
+
+impl StubForge {
+    fn root() -> &'static Path {
+        static ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+        ROOT.get_or_init(|| {
+            let root = tempfile::tempdir().unwrap().keep();
+            let git = |dir: &Path, args: &[&str]| {
+                let out = std::process::Command::new("git")
+                    .args(["-c", "user.name=stub", "-c", "user.email=stub@example.com"])
+                    .args(args)
+                    .current_dir(dir)
+                    .output()
+                    .unwrap();
+                assert!(
+                    out.status.success(),
+                    "git {args:?}: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            };
+            for name in ["app", "docs"] {
+                let work = root.join("work").join(name);
+                std::fs::create_dir_all(&work).unwrap();
+                git(&work, &["init", "-q", "-b", "main"]);
+                std::fs::write(work.join("README.md"), format!("{name} readme\n")).unwrap();
+                git(&work, &["add", "README.md"]);
+                git(&work, &["commit", "-q", "-m", "first"]);
+                let bare = root.join("acme").join(format!("{name}.git"));
+                std::fs::create_dir_all(bare.parent().unwrap()).unwrap();
+                git(
+                    &root,
+                    &[
+                        "clone",
+                        "-q",
+                        "--bare",
+                        &work.to_string_lossy(),
+                        &bare.to_string_lossy(),
+                    ],
+                );
+            }
+            std::fs::write(root.join("gitconfig"), "[safe]\n\tdirectory = *\n").unwrap();
+            // Readable by the agent user in the sandbox.
+            let out = std::process::Command::new("chmod")
+                .args(["-R", "a+rX"])
+                .arg(&root)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            root
+        })
+    }
+}
+
+impl Forge for StubForge {
+    fn clone_url(&self, owner: &str, name: &str) -> String {
+        format!("file:///forge/{owner}/{name}.git")
+    }
+    fn clone_env(&self) -> Vec<(String, String)> {
+        // The mounted repositories belong to another user. A local clone's
+        // upload-pack drops GIT_CONFIG_COUNT, so this goes in a global config.
+        vec![("GIT_CONFIG_GLOBAL".into(), "/forge/gitconfig".into())]
+    }
+    fn mounts(&self) -> Vec<Mount> {
+        vec![Mount {
+            host: Self::root().to_path_buf(),
+            container: "/forge".into(),
+            read_only: true,
+        }]
+    }
+}
+
+/// The test image with git, which checkout needs.
+async fn git_image() -> String {
+    static IMAGE: tokio::sync::OnceCell<String> = tokio::sync::OnceCell::const_new();
+    IMAGE
+        .get_or_init(|| async {
+            let tag = "ofr-test-git:latest".to_string();
+            let dockerfile = format!(
+                "FROM {}\nRUN apt-get update && apt-get install -y --no-install-recommends git && rm -rf /var/lib/apt/lists/*\n",
+                image()
+            );
+            let mut child = tokio::process::Command::new("docker")
+                .args(["build", "--quiet", "-t", &tag, "-"])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            use tokio::io::AsyncWriteExt;
+            let mut stdin = child.stdin.take().unwrap();
+            stdin.write_all(dockerfile.as_bytes()).await.unwrap();
+            drop(stdin);
+            let out = child.wait_with_output().await.unwrap();
+            assert!(out.status.success(), "could not build {tag}: {}", String::from_utf8_lossy(&out.stderr));
+            tag
+        })
+        .await
+        .clone()
 }
 
 /// Write a factory tree from (path, contents) pairs.
@@ -232,16 +335,6 @@ fn messages(activity: &[Activity]) -> Vec<String> {
         .iter()
         .filter_map(|a| match &a.kind {
             ActivityKind::Message { text } => Some(text.clone()),
-            _ => None,
-        })
-        .collect()
-}
-
-fn notices(activity: &[Activity]) -> Vec<String> {
-    activity
-        .iter()
-        .filter_map(|a| match &a.kind {
-            ActivityKind::Notice { message } => Some(message.clone()),
             _ => None,
         })
         .collect()
@@ -483,10 +576,9 @@ async fn the_agent_sees_the_resolved_mcp_servers() {
 }
 
 /// §5.1 networkPolicy is enforced from phase 4, so until then a run that has
-/// one fails closed. Repositories are prepared from phase 3; until then the
-/// run says so and starts in an empty workspace.
+/// one fails closed.
 #[tokio::test(flavor = "multi_thread")]
-async fn what_this_phase_lacks_fails_closed_or_is_said() {
+async fn what_this_phase_lacks_fails_closed() {
     if !docker_available().await {
         return;
     }
@@ -497,12 +589,154 @@ async fn what_this_phase_lacks_fails_closed_or_is_said() {
     assert_eq!(task.state, RunState::Error);
     assert!(task.runs[0].reason.as_deref().unwrap().contains("networkPolicy"));
     assert!(!kinds(&activity).contains(&"sandbox_ready".to_string()));
+    ofrd.stop().await;
+}
+
+/// A factory with the stub forge's repositories: `app` eager, `docs` deferred.
+fn repos_factory(name: &str, image: &str, extra_repo: &str, writer_front: &str) -> tempfile::TempDir {
+    factory(&[
+        (
+            "factory.yaml",
+            format!(
+                "schemaVersion: \"0.1\"\nname: {name}\ncodeForges: [stub]\nrepositories:\n  \
+                 - owner: acme\n    name: app\n  - owner: acme\n    name: docs\n    deferred: true\n{extra_repo}\
+                 workerDefaults:\n  model: stub-model\n  runner: box\n"
+            ),
+        ),
+        (
+            "runners/box.yaml",
+            format!(
+                "platform:\n  os: linux\n  linux:\n    dockerImage: {image}\n\
+                 setupCommands:\n  - test -f /workspace/app/README.md\n"
+            ),
+        ),
+        ("workers/foreman/worker.md", worker("workerRole: foreman", "Foreman.")),
+        ("workers/helper/worker.md", worker("description: helps", "Helper.")),
+        ("workers/writer/worker.md", worker(writer_front, "Writer.")),
+    ])
+}
+
+fn checkouts(activity: &[Activity]) -> Vec<(String, String)> {
+    activity
+        .iter()
+        .filter_map(|a| match &a.kind {
+            ActivityKind::RepoCheckedOut { repo, path, commit } => {
+                assert!(!commit.is_empty(), "no commit for {repo}");
+                Some((repo.clone(), path.clone()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// §5.1: before the agent starts, ofr clones every non-deferred repository,
+/// plus the worker's `requiredRepos`, into the workspace, before the runner's
+/// setup commands. A deferred repository nobody requires is not checked out.
+#[tokio::test(flavor = "multi_thread")]
+async fn repositories_are_checked_out_before_setup() {
+    if !docker_available().await {
+        return;
+    }
+    let image = git_image().await;
+    let ofrd = Ofrd::start(&[]).await;
+    let f = repos_factory(
+        "repos",
+        &image,
+        "",
+        "description: writes\nrequiredRepos:\n  - owner: acme\n    name: docs",
+    );
+
+    let task = submit(
+        &ofrd.client,
+        f.path(),
+        Some("helper"),
+        "file: /workspace/app/README.md\nfile: /workspace/docs/README.md\nwhoami",
+    )
+    .await;
+    let (task, activity) = finish(&ofrd.client, &task).await;
+    assert_eq!(task.state, RunState::Succeeded, "{activity:#?}");
+    assert_eq!(
+        checkouts(&activity),
+        [("acme/app".to_string(), "/workspace/app".to_string())]
+    );
+    let k = kinds(&activity);
+    let at = |kind: &str| k.iter().position(|x| x == kind).unwrap();
+    assert!(at("sandbox_ready") < at("repo_checked_out"));
+    assert!(at("repo_checked_out") < at("setup_command"));
+    let m = messages(&activity);
+    assert!(m.contains(&"app readme\n".to_string()), "{m:?}");
+    assert!(
+        m.iter().any(|x| x.starts_with("cannot read /workspace/docs/README.md")),
+        "{m:?}"
+    );
+    let agent = m.last().unwrap().clone();
+
+    // requiredRepos adds the deferred repository.
+    let task = submit(
+        &ofrd.client,
+        f.path(),
+        Some("writer"),
+        "file: /workspace/docs/README.md",
+    )
+    .await;
+    let (task, activity) = finish(&ofrd.client, &task).await;
+    assert_eq!(task.state, RunState::Succeeded, "{activity:#?}");
+    assert_eq!(
+        checkouts(&activity),
+        [
+            ("acme/app".to_string(), "/workspace/app".to_string()),
+            ("acme/docs".to_string(), "/workspace/docs".to_string())
+        ]
+    );
+    assert!(messages(&activity).contains(&"docs readme\n".to_string()));
+
+    // The checkout belongs to the agent, who can commit in it.
+    let task = submit(&ofrd.client, f.path(), Some("helper"), "file: /workspace/app/.git/HEAD").await;
+    let (_, activity) = finish(&ofrd.client, &task).await;
+    assert!(messages(&activity).contains(&"ref: refs/heads/main\n".to_string()));
+    assert!(!agent.is_empty() && agent != "root", "agent user: {agent}");
+    ofrd.stop().await;
+}
+
+/// §5.1: a repository that cannot be checked out means the run could not
+/// start: a failed clone, an image without git, or a forge ofrd lacks.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_checkout_is_an_error() {
+    if !docker_available().await {
+        return;
+    }
+    let with_git = git_image().await;
+    let ofrd = Ofrd::start(&[]).await;
+
+    let f = repos_factory(
+        "missing",
+        &with_git,
+        "  - owner: acme\n    name: missing\n",
+        "description: writes",
+    );
+    let task = submit(&ofrd.client, f.path(), Some("helper"), "say: hi").await;
+    let (task, activity) = finish(&ofrd.client, &task).await;
+    assert_eq!(task.state, RunState::Error);
+    let reason = task.runs[0].reason.clone().unwrap();
+    assert!(reason.starts_with("could not check out acme/missing:"), "{reason}");
+    assert!(!kinds(&activity).contains(&"setup_command".to_string()));
+    assert!(!kinds(&activity).contains(&"harness_started".to_string()));
+
+    let f = repos_factory("no-git", &image(), "", "description: writes");
+    let task = submit(&ofrd.client, f.path(), Some("helper"), "say: hi").await;
+    let (task, _) = finish(&ofrd.client, &task).await;
+    assert_eq!(task.state, RunState::Error);
+    assert!(
+        task.runs[0].reason.as_deref().unwrap().contains("has no git"),
+        "{:?}",
+        task.runs[0]
+    );
 
     let f = factory(&[
         (
             "factory.yaml",
-            "schemaVersion: \"0.1\"\nname: repos\nrepositories:\n  - owner: acme\n    name: app\n\
-             workerDefaults:\n  model: stub-model\n  runner: box\n"
+            "schemaVersion: \"0.1\"\nname: elsewhere\ncodeForges: [gitlab]\nrepositories:\n  \
+             - owner: acme\n    name: app\nworkerDefaults:\n  model: stub-model\n  runner: box\n"
                 .into(),
         ),
         ("runners/box.yaml", runner("")),
@@ -511,8 +745,17 @@ async fn what_this_phase_lacks_fails_closed_or_is_said() {
     ]);
     let task = submit(&ofrd.client, f.path(), Some("helper"), "say: hi").await;
     let (task, activity) = finish(&ofrd.client, &task).await;
-    assert_eq!(task.state, RunState::Succeeded);
-    assert!(notices(&activity).iter().any(|n| n.contains("acme/app")));
+    assert_eq!(task.state, RunState::Error);
+    assert!(
+        task.runs[0]
+            .reason
+            .as_deref()
+            .unwrap()
+            .contains("`gitlab`, which is not installed"),
+        "{:?}",
+        task.runs[0]
+    );
+    assert!(!kinds(&activity).contains(&"sandbox_ready".to_string()));
     ofrd.stop().await;
 }
 

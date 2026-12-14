@@ -1,0 +1,12 @@
+[package]
+name = "ofr-forge-github"
+description = "ofr's GitHub code forge: clones a run's repositories from github.com"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+base64.workspace = true
+ofr-core.workspace = true

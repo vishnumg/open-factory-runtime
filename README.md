@@ -7,8 +7,9 @@ v0.1, written in the spec's own terms. The architecture and roadmap live on the
 Phase 1, the spec library, loads, validates and resolves a factory offline.
 Phase 2 is under way: the `ofrd` daemon runs a factory's blueprint end to end
 (§5.3): stages, edges, gates and nested scopes, each run a `claude -p` session in
-its own local Docker sandbox, and `ofr run` streams what happens. Repositories,
-network policy and triggers other than a manual submit arrive in later parts;
+its own local Docker sandbox, and `ofr run` streams what happens. Phase 3 has
+begun: each run's repositories are cloned into its workspace before it starts.
+Network policy and triggers other than a manual submit arrive in later parts;
 until then ofr refuses or says so (see below).
 
 ## Use it
@@ -65,12 +66,14 @@ Submits a task, the way a manual trigger does (§5.4): a target and a prompt. Wi
 target it goes to the foreman. `ofr run` starts `ofrd` if it is not running, adds
 the factory in the current directory (or `-f DIR`), and prints the task's activity
 until its run ends. It exits 0 when the run SUCCEEDED and 1 otherwise. Ctrl-C
-detaches; the task keeps going in `ofrd`.
+detaches; the task keeps going in `ofrd`. With `-d` it prints only the task id
+(like `docker run -d`) and, in a terminal, how to follow it with `ofr attach`.
 
 ```text
 $ ofr run --worker triage "Triage issue 12"
 task 3f9c0a1b2d4e started for worker triage
 [triage] sandbox ready: rust:1-bookworm
+[triage] checked out vishnumg/open-factory-runtime at 5f42476  (/workspace/open-factory-runtime)
 [triage] $ rustup component add clippy rustfmt  (exit 0)
 [triage] claude-code started with claude-opus-5-5
 [triage] ...
@@ -94,6 +97,8 @@ type the answer to gate `approval` of stage `review` and press Enter:
 
 In a terminal you can type the answer there; otherwise, or later, use
 `ofr answer TASK "approved"` (add `--stage` and `--gate` when several are open).
+The answer records who gave it: your user name, or `--by NAME` when someone else
+answers, such as `--by "claude for vishnu"`.
 When no edge's condition holds, the worker asks you instead of guessing, and
 `ofr answer` replies the same way.
 
@@ -121,6 +126,9 @@ data_dir = "/home/me/.local/share/ofr"    # default: $XDG_DATA_HOME/ofr
 claude_path = "/usr/local/bin/claude"     # default: claude on PATH
 default_image = "ubuntu:24.04"            # for a run whose run spec names no runner
 default_shape = { vcpus = 2, memory_gb = 4 }
+
+[forges.github]
+token_secret = "GITHUB_TOKEN"             # the secret that clones private repositories
 ```
 
 Logs are JSON on stderr; `RUST_LOG` sets the level.
@@ -197,9 +205,17 @@ Running choices (phase 2):
   - The messages ofr sends a session are ofr's wording, in `ofr-core`'s `blueprint` module.
 - **`${NAME}` in MCP server settings expands only declared secrets.**
 - **Secret values are redacted** from activity and logs (values of 6 or more characters).
-- **What this phase lacks fails closed or is said**: a run with a `networkPolicy` or
-  `cloudProviders` is an ERROR until egress enforcement and cloud identity exist; a
-  run with repositories starts in an empty workspace, with a notice.
+- **Repositories are cloned, and nothing more.** Before the agent starts, each
+  repository in the run spec is cloned on its default branch into
+  `/workspace/<name>` (`/workspace/<owner>-<name>` when two share a name), as the
+  agent user, before the runner's setup commands (Warp's order). Branches, pushes
+  and pull requests are left to the agents and the factory. The image needs git;
+  a failed clone is an ERROR. A repository with no `codeForge` and no single
+  `codeForges` entry is on `github`. The GitHub forge clones from github.com with
+  the token secret named in ofrd.toml, used for the clone only; agents that push
+  use their own secrets.
+- **What this phase lacks fails closed**: a run with a `networkPolicy` or
+  `cloudProviders` is an ERROR until egress enforcement and cloud identity exist.
 - **Stopping or restarting ofrd fails runs in progress**, including runs waiting at a
   gate, with a reason; nothing is retried automatically. Resuming them comes with
   restart recovery in phase 3.
@@ -215,7 +231,7 @@ gets the factory's (§5.1).
 | `crates/ofr-ofs` | The library: load (§2, §3), validate (schemas, §5), resolve (§4), and the starter factory as data |
 | `crates/ofr-types` | The `/v1` API contract: ids, run states, activity, request and response bodies |
 | `crates/ofr-core` | The runtime: tasks, runs, the blueprint walk with gates, the built-in orchestrator, the per-run MCP control server, and the adapter traits |
-| `crates/ofr-store-sqlite`, `ofr-secrets-env`, `ofr-runner-docker`, `ofr-harness-claude-cli` | The first adapters |
+| `crates/ofr-store-sqlite`, `ofr-secrets-env`, `ofr-runner-docker`, `ofr-harness-claude-cli`, `ofr-forge-github` | The first adapters |
 | `crates/ofrd` | The daemon and its `/v1` server |
 | `crates/ofr-client` | The `/v1` client the CLI uses |
 | `crates/ofr` | The `ofr` command line |

@@ -13,13 +13,13 @@ use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{Context, anyhow};
-use ofr_core::{Adapters, Harness, Runtime, RuntimeConfig};
+use ofr_core::{Adapters, Forge, Harness, Runtime, RuntimeConfig, Secrets};
 use ofr_ofs::model::InstanceShape;
 
 pub use config::Config;
 
-/// Build the runtime from a config: SQLite store, env secrets, Docker runner
-/// and the claude-code harness.
+/// Build the runtime from a config: SQLite store, env secrets, Docker runner,
+/// the claude-code harness and the GitHub forge.
 pub async fn runtime(config: &Config) -> anyhow::Result<Runtime> {
     let data = config.data_dir();
     let store = ofr_store_sqlite::SqliteStore::open(&data.join("ofr.db"), &data.join("blobs"))?;
@@ -30,6 +30,12 @@ pub async fn runtime(config: &Config) -> anyhow::Result<Runtime> {
     let harnesses: HashMap<String, Arc<dyn Harness>> = HashMap::from([(
         ofr_harness_claude_cli::HARNESS_TYPE.to_string(),
         Arc::new(claude) as Arc<dyn Harness>,
+    )]);
+    let secrets = ofr_secrets_env::EnvSecrets::new();
+    let github = ofr_forge_github::GitHub::new(secrets.get(config.github_token_secret()));
+    let forges: HashMap<String, Arc<dyn Forge>> = HashMap::from([(
+        ofr_forge_github::FORGE_NAME.to_string(),
+        Arc::new(github) as Arc<dyn Forge>,
     )]);
     let defaults = RuntimeConfig::default();
     let rc = RuntimeConfig {
@@ -48,9 +54,10 @@ pub async fn runtime(config: &Config) -> anyhow::Result<Runtime> {
     Runtime::start(
         Adapters {
             store: Arc::new(store),
-            secrets: Arc::new(ofr_secrets_env::EnvSecrets::new()),
+            secrets: Arc::new(secrets),
             runner: Arc::new(runner),
             harnesses,
+            forges,
         },
         rc,
     )

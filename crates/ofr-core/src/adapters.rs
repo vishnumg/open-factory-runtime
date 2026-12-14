@@ -1,4 +1,5 @@
-//! The adapter slots this part of ofr uses: harness, runner, store and secrets.
+//! The adapter slots this part of ofr uses: harness, runner, store, secrets and
+//! code forge.
 //!
 //! Core knows only these traits. Adapter crates implement them, and ofrd picks
 //! one per slot from its config. No backend is privileged.
@@ -62,6 +63,29 @@ impl ActivityFilter {
 /// Secret values by name. Factory files hold names only (§5.1).
 pub trait Secrets: Send + Sync {
     fn get(&self, name: &str) -> Option<String>;
+}
+
+/// A code forge (`codeForges`, §5.1): where a run's repositories are cloned from.
+///
+/// ofr only prepares the repositories a run spec lists (§5.1): it clones each
+/// one's default branch into the workspace. Branches, pushes and pull requests
+/// are the agents' business, so a forge needs nothing more than this.
+pub trait Forge: Send + Sync {
+    /// The URL `git clone` uses for `owner/name`.
+    fn clone_url(&self, owner: &str, name: &str) -> String;
+    /// Environment for that one `git clone`, such as credentials as
+    /// `GIT_CONFIG_*` variables. It is not left in the checkout or given to the agent.
+    fn clone_env(&self) -> Vec<(String, String)> {
+        vec![]
+    }
+    /// Values in `clone_env` that must never be shown, for redaction.
+    fn secret_values(&self) -> Vec<String> {
+        vec![]
+    }
+    /// Host paths the sandbox needs to clone from this forge.
+    fn mounts(&self) -> Vec<Mount> {
+        vec![]
+    }
 }
 
 /// A host path mounted into a sandbox.

@@ -18,6 +18,22 @@ pub struct Shape {
     pub memory_gb: u32,
 }
 
+/// Settings for the code forges ofrd clones repositories from.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Forges {
+    pub github: Option<GitHubForge>,
+}
+
+/// `[forges.github]`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GitHubForge {
+    /// The secret, by name, whose value authenticates clones of private
+    /// repositories. Default: `GITHUB_TOKEN`.
+    pub token_secret: Option<String>,
+}
+
 /// The contents of ofrd.toml. Every key is optional.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -36,6 +52,8 @@ pub struct Config {
     pub control_listen: Option<SocketAddr>,
     /// The host name sandboxes use for it. Default: `host.docker.internal`.
     pub control_host: Option<String>,
+    /// Code forges. Default: `github`, with the `GITHUB_TOKEN` secret when set.
+    pub forges: Option<Forges>,
 }
 
 fn home() -> PathBuf {
@@ -87,6 +105,15 @@ impl Config {
         self.socket.clone().unwrap_or_else(default_socket_path)
     }
 
+    /// The secret that authenticates GitHub clones.
+    pub fn github_token_secret(&self) -> &str {
+        self.forges
+            .as_ref()
+            .and_then(|f| f.github.as_ref())
+            .and_then(|g| g.token_secret.as_deref())
+            .unwrap_or(ofr_forge_github::DEFAULT_TOKEN_SECRET)
+    }
+
     pub fn data_dir(&self) -> PathBuf {
         self.data_dir
             .clone()
@@ -115,11 +142,16 @@ default_image = "debian:bookworm"
 default_shape = { vcpus = 4, memory_gb = 8 }
 control_listen = "172.17.0.1:7777"
 control_host = "host.docker.internal"
+
+[forges.github]
+token_secret = "OFR_CLONE_TOKEN"
 "#,
         )
         .unwrap();
         assert_eq!(c.default_shape, Some(Shape { vcpus: 4, memory_gb: 8 }));
         assert_eq!(c.socket(), PathBuf::from("/tmp/ofrd.sock"));
+        assert_eq!(c.github_token_secret(), "OFR_CLONE_TOKEN");
+        assert_eq!(Config::default().github_token_secret(), "GITHUB_TOKEN");
         assert!(Config::parse("default_shape = { vcpus = 0, memory_gb = 1 }").is_err());
     }
 }

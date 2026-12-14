@@ -105,6 +105,9 @@ enum Command {
         /// The gate; needed only when several gates are open.
         #[arg(long)]
         gate: Option<String>,
+        /// Who is answering, as recorded with the answer. Default: your user name.
+        #[arg(long, value_name = "NAME")]
+        by: Option<String>,
     },
     /// Stop a task and every run in it.
     Cancel {
@@ -169,7 +172,8 @@ fn main() -> ExitCode {
                         answer,
                         stage,
                         gate,
-                    } => daemon::answer(&ctx, task, answer, stage.as_deref(), gate.as_deref()).await,
+                        by,
+                    } => daemon::answer(&ctx, task, answer, stage.as_deref(), gate.as_deref(), by.as_deref()).await,
                     Command::Factory(FactoryCommand::Add { dir }) => daemon::factory_add(&ctx, dir).await,
                     Command::Factory(FactoryCommand::Ls) => daemon::factory_ls(&ctx).await,
                     _ => unreachable!(),

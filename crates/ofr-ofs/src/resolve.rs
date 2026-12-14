@@ -155,6 +155,35 @@ impl Factory {
         }
     }
 
+    /// A repository requested at launch (§5.1), checked the way `requiredRepos`
+    /// entries are: it must be declared in factory.yaml, and `code_forge` must
+    /// be given when the same owner/name is on several forges.
+    pub fn launch_repo(&self, owner: &str, name: &str, code_forge: Option<&str>) -> Result<ResolvedRepo, String> {
+        let m = self.manifest();
+        let matches: Vec<&Repository> = m
+            .repositories
+            .iter()
+            .filter(|r| {
+                r.owner == owner
+                    && r.name == name
+                    && code_forge.is_none_or(|f| effective_forge(m, r).as_deref() == Some(f))
+            })
+            .collect();
+        match matches.as_slice() {
+            [r] => Ok(ResolvedRepo {
+                owner: r.owner.clone(),
+                name: r.name.clone(),
+                code_forge: effective_forge(m, r),
+            }),
+            [] => Err(format!(
+                "repository `{owner}/{name}` is not declared in factory.yaml (§5.1)"
+            )),
+            _ => Err(format!(
+                "repository `{owner}/{name}` is on several forges; name one, such as `github:{owner}/{name}` (§5.1)"
+            )),
+        }
+    }
+
     /// The run spec for a worker: `workerDefaults` → worker.md (§4).
     pub fn worker_run_spec(&self, name: &str) -> RunSpec {
         let m = self.manifest();
@@ -221,24 +250,20 @@ impl Factory {
             o.insert("secrets".into(), self.origin(&wf, "/secrets"));
         }
 
-        // MCP servers: factory-wide servers always apply; workerDefaults → worker
-        // replaces only the inherited map (§4, and Warp's reading of factory-wide servers).
-        let mut inherited: Option<(&McpServers, &str, &str)> = None;
+        // MCP servers: a map, so the lowest level that declares one replaces
+        // the inherited map completely (§4): factory → workerDefaults → worker.
+        let mut chosen: Option<(&McpServers, &str, String)> = None;
+        if let Some(s) = &m.mcp_servers {
+            chosen = Some((s, MANIFEST, "/mcpServers".into()));
+        }
         if let Some(s) = &d.mcp_servers {
-            inherited = Some((s, MANIFEST, "/workerDefaults/mcpServers"));
+            chosen = Some((s, MANIFEST, "/workerDefaults/mcpServers".into()));
         }
         if let Some(s) = &w.file.mcp_servers {
-            inherited = Some((s, wf.as_str(), "/mcpServers"));
+            chosen = Some((s, wf.as_str(), "/mcpServers".into()));
         }
         let mut mcp = McpServers::new();
-        for (k, v) in m.mcp_servers.iter().flatten() {
-            mcp.insert(k.clone(), v.clone());
-            o.insert(
-                format!("mcpServers.{k}"),
-                self.origin(MANIFEST, &format!("/mcpServers/{}", escape(k))),
-            );
-        }
-        if let Some((servers, file, ptr)) = inherited {
+        if let Some((servers, file, ptr)) = chosen {
             for (k, v) in servers {
                 mcp.insert(k.clone(), v.clone());
                 o.insert(

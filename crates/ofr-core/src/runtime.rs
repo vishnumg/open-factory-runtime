@@ -106,6 +106,8 @@ pub(crate) struct TaskCtx {
     pub waiters: Mutex<HashMap<QuestionId, tokio::sync::oneshot::Sender<QuestionView>>>,
     /// The innermost blueprint stage, and its displayName.
     pub position: Mutex<(Option<String>, Option<String>)>,
+    /// Repositories requested at launch, prepared for every run (§5.1).
+    pub launch_repos: Vec<ofr_ofs::ResolvedRepo>,
 }
 
 pub(crate) struct Inner {
@@ -328,6 +330,16 @@ impl Runtime {
             ),
         };
 
+        // Repositories requested at launch must be declared in factory.yaml (§5.1).
+        let mut launch_repos = Vec::new();
+        for r in &request.repos {
+            let repo = f
+                .launch_repo(&r.owner, &r.name, r.code_forge.as_deref())
+                .map_err(RuntimeError::Invalid)?;
+            if !launch_repos.contains(&repo) {
+                launch_repos.push(repo);
+            }
+        }
         let now = Timestamp::now();
         let task_id = TaskId::new();
         let root = new_run(task_id, None, &worker, None);
@@ -356,6 +368,7 @@ impl Runtime {
             secret_values: RwLock::new(HashSet::new()),
             waiters: Mutex::new(HashMap::new()),
             position: Mutex::new((None, None)),
+            launch_repos,
         });
         self.inner.tasks.lock().unwrap().insert(task_id, ctx.clone());
         emit(
@@ -993,7 +1006,13 @@ async fn prepare(
     }
     // The forge for each repository the run spec lists (§5.1).
     let mut checkouts: Vec<(String, String, Arc<dyn Forge>)> = vec![];
-    for r in &spec.repositories {
+    let mut repos = spec.repositories.clone();
+    for r in &ctx.launch_repos {
+        if !repos.contains(r) {
+            repos.push(r.clone());
+        }
+    }
+    for r in &repos {
         let forge_name = r.code_forge.as_deref().unwrap_or(DEFAULT_FORGE).to_ascii_lowercase();
         let forge = a.forges.get(&forge_name).cloned().ok_or_else(|| {
             Stop::error(format!(

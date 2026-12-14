@@ -286,6 +286,7 @@ async fn submit(client: &Client, dir: &Path, worker: Option<&str>, prompt: &str)
                     stage: None,
                 },
                 prompt: prompt.into(),
+                repos: vec![],
             },
         )
         .await
@@ -534,8 +535,8 @@ async fn a_missing_secret_is_an_error() {
 
 /// §4 MCP servers: the run's resolved map is what the agent sees, with ofr's
 /// control server added under its reserved name and `${NAME}` expanded from
-/// the run's secrets. workerDefaults' map is replaced by the worker's;
-/// factory-wide servers always apply (ofr's choice, from Warp).
+/// the run's secrets. Each level's map replaces the one above it:
+/// factory → workerDefaults → worker.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_agent_sees_the_resolved_mcp_servers() {
     if !docker_available().await {
@@ -569,9 +570,17 @@ async fn the_agent_sees_the_resolved_mcp_servers() {
     let servers = config["mcpServers"].as_object().unwrap();
     let mut names: Vec<&String> = servers.keys().collect();
     names.sort();
-    assert_eq!(names, ["everywhere", "ofr", "own"]);
+    assert_eq!(names, ["ofr", "own"]);
     assert_eq!(servers["own"]["type"], "sse");
     assert_eq!(servers["ofr"]["type"], "http");
+
+    // The foreman declares none, so workerDefaults' map replaces the factory's.
+    let task = submit(&ofrd.client, f.path(), None, "file: /ofr/mcp.json").await;
+    let (task, _) = finish(&ofrd.client, &task).await;
+    let config: serde_json::Value = serde_json::from_str(task.runs[0].result.as_deref().unwrap()).unwrap();
+    let mut names: Vec<&String> = config["mcpServers"].as_object().unwrap().keys().collect();
+    names.sort();
+    assert_eq!(names, ["inherited", "ofr"]);
     ofrd.stop().await;
 }
 
@@ -705,6 +714,32 @@ async fn repositories_are_checked_out_before_setup() {
         ]
     );
     assert!(messages(&activity).contains(&"docs readme\n".to_string()));
+
+    // A deferred repository requested at launch is prepared too (§5.1).
+    let f2 = ofrd.client.add_factory(&f.path().to_string_lossy()).await.unwrap();
+    let launch = |repos: Vec<ofr_types::RepoRequest>| SubmitTask {
+        target: Target {
+            worker: Some("helper".into()),
+            stage: None,
+        },
+        prompt: "file: /workspace/docs/README.md".into(),
+        repos,
+    };
+    let task = ofrd
+        .client
+        .submit(&f2.name, &launch(vec!["acme/docs".parse().unwrap()]))
+        .await
+        .unwrap();
+    let (task, activity) = finish(&ofrd.client, &task).await;
+    assert_eq!(task.state, RunState::Succeeded, "{activity:#?}");
+    assert_eq!(checkouts(&activity).len(), 2);
+    assert!(messages(&activity).contains(&"docs readme\n".to_string()));
+    // One factory.yaml does not declare is refused before the task starts.
+    let refused = ofrd
+        .client
+        .submit(&f2.name, &launch(vec!["acme/other".parse().unwrap()]))
+        .await;
+    assert!(format!("{:?}", refused.unwrap_err()).contains("not declared in factory.yaml"));
 
     // The checkout belongs to the agent, who can commit in it.
     let task = submit(&ofrd.client, f.path(), Some("helper"), "file: /workspace/app/.git/HEAD").await;
@@ -978,6 +1013,7 @@ async fn submit_to(client: &Client, dir: &Path, target: Target, prompt: &str) ->
             &SubmitTask {
                 target,
                 prompt: prompt.into(),
+                repos: vec![],
             },
         )
         .await
@@ -1429,6 +1465,7 @@ async fn a_stage_target_starts_there_and_unconditional_gates_open() {
                     stage: Some("nope".into()),
                 },
                 prompt: "x".into(),
+                repos: vec![],
             },
         )
         .await

@@ -1,4 +1,4 @@
-//! Commands that go through ofrd: `run`, `attach`, `answer`, `cancel`,
+//! Commands that go through ofrd: `run`, `ps`, `attach`, `answer`, `cancel`,
 //! `factory`, `automation` and `deliveries`.
 //!
 //! Each is one or two `/v1` calls through ofr-client. When nothing answers on
@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use futures::StreamExt;
-use ofr_client::{ActivityQuery, Client, Error};
+use ofr_client::{ActivityQuery, Client, Error, TaskQuery};
 use ofr_types::{
     Activity, ActivityKind, Answer, AutomationView, DeliveryOutcome, DeliveryView, FactoryView, FireAutomation,
     QuestionView, RunId, RunState, SubmitTask, Target, TaskView,
@@ -345,6 +345,63 @@ fn delivery_line(d: &DeliveryView) -> String {
         DeliveryOutcome::Rejected => format!("refused: {}", d.note.as_deref().unwrap_or("?")),
     };
     format!("{when}\t{}\t{}\t{}\t{event}\t{what}", d.id, d.source, d.status)
+}
+
+pub async fn ps(ctx: &Ctx, all: bool, factory: Option<&str>, limit: usize) -> u8 {
+    let client = match connect(ctx).await {
+        Ok(c) => c,
+        Err(e) => return ctx.fail(&e),
+    };
+    let query = TaskQuery {
+        factory: factory.map(String::from),
+        states: if all {
+            vec![]
+        } else {
+            vec![RunState::Queued, RunState::Inprogress, RunState::Blocked]
+        },
+        before: None,
+        limit: Some(limit),
+    };
+    match client.tasks(&query).await {
+        Ok(list) if ctx.json => {
+            println!("{}", serde_json::to_string(&list).unwrap());
+            OK
+        }
+        Ok(list) => {
+            if list.is_empty() {
+                println!(
+                    "{}",
+                    if all {
+                        "no tasks"
+                    } else {
+                        "no unfinished tasks; `ofr ps -a` shows all"
+                    }
+                );
+            }
+            for t in &list {
+                println!("{}", task_line(t));
+            }
+            OK
+        }
+        Err(e) => ctx.api_fail(&e),
+    }
+}
+
+/// One line of `ofr ps`: short id, when, factory, state and blueprint stage,
+/// target and the prompt's first line, tab-separated.
+fn task_line(t: &TaskView) -> String {
+    let when = t.created_at.strftime("%Y-%m-%d %H:%M:%S");
+    let state = match t.stage_display.as_ref().or(t.stage.as_ref()) {
+        Some(stage) if !t.state.is_final() => format!("{} at {stage}", t.state),
+        _ => t.state.to_string(),
+    };
+    format!(
+        "{}\t{when}\t{}\t{state}\t{}\t{}",
+        t.id.short(),
+        t.factory,
+        t.target,
+        clip_line(&t.prompt, 60)
+    )
 }
 
 pub async fn attach(ctx: &Ctx, id: &str) -> u8 {
@@ -854,6 +911,34 @@ mod tests {
             has_blueprint,
             added_at: jiff::Timestamp::now(),
         }
+    }
+
+    #[test]
+    fn task_line_shows_state_stage_and_prompt() {
+        let mut t = TaskView {
+            id: ofr_types::TaskId::new(),
+            factory: "ofr-dev".into(),
+            target: Target {
+                worker: None,
+                stage: Some("triage".into()),
+            },
+            prompt: "Fix the flaky test\nwith details".into(),
+            state: RunState::Blocked,
+            created_at: "2026-12-14T12:00:00Z".parse().unwrap(),
+            finished_at: None,
+            runs: vec![],
+            stage: Some("review".into()),
+            stage_display: Some("Review".into()),
+            questions: vec![],
+            trigger: None,
+        };
+        let short = t.id.short();
+        assert_eq!(
+            task_line(&t),
+            format!("{short}\t2026-12-14 12:00:00\tofr-dev\tBLOCKED at Review\tstage triage\tFix the flaky test…")
+        );
+        t.state = RunState::Succeeded;
+        assert!(task_line(&t).contains("\tSUCCEEDED\t"));
     }
 
     #[test]

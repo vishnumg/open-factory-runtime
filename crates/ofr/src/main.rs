@@ -92,6 +92,19 @@ enum Command {
         #[arg(long = "repo", value_name = "REPO")]
         repos: Vec<ofr_types::RepoRequest>,
     },
+    /// List tasks, newest first: unfinished ones (queued, in progress or
+    /// blocked) unless --all.
+    Ps {
+        /// Every task, finished ones too.
+        #[arg(short, long)]
+        all: bool,
+        /// Only this factory's tasks, by name.
+        #[arg(long)]
+        factory: Option<String>,
+        /// How many to show.
+        #[arg(short = 'n', long, default_value_t = 50)]
+        limit: usize,
+    },
     /// Follow a task's activity, from the start, until it ends.
     Attach {
         /// The task id, or a unique prefix of it.
@@ -220,6 +233,7 @@ fn main() -> ExitCode {
                         };
                         daemon::run(&ctx, args).await
                     }
+                    Command::Ps { all, factory, limit } => daemon::ps(&ctx, *all, factory.as_deref(), *limit).await,
                     Command::Attach { task } => daemon::attach(&ctx, task).await,
                     Command::Cancel { task } => daemon::cancel(&ctx, task).await,
                     Command::Answer {

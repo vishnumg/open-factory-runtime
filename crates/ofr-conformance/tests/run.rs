@@ -16,7 +16,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures::StreamExt;
-use ofr_client::{ActivityQuery, Client};
+use ofr_client::{ActivityQuery, Client, TaskQuery};
 use ofr_core::{Adapters, Forge, Harness, Mount, Runtime, RuntimeConfig};
 use ofr_types::{Activity, ActivityKind, Answer, RunState, SubmitTask, Target, TaskView};
 
@@ -905,6 +905,48 @@ async fn cancel_stops_a_task() {
     assert_eq!(task.state, RunState::Cancelled);
     let label = format!("label=ofr.run={}", task.runs[0].id);
     assert!(containers_gone(&label).await, "the sandbox was not removed");
+    ofrd.stop().await;
+}
+
+/// `GET /v1/tasks` lists tasks newest first, filtered by state and factory
+/// (ofr's API; the spec has no listing).
+#[tokio::test(flavor = "multi_thread")]
+async fn tasks_are_listed_newest_first_by_state() {
+    if !docker_available().await {
+        return;
+    }
+    let ofrd = Ofrd::start(&[]).await;
+    let f = basic("", "description: helps");
+    let done = submit(&ofrd.client, f.path(), Some("helper"), "say: done").await;
+    let (done, _) = finish(&ofrd.client, &done).await;
+    assert_eq!(done.state, RunState::Succeeded);
+    let waiting = submit(&ofrd.client, f.path(), Some("helper"), "sleep: 120").await;
+
+    let ids = |list: Vec<TaskView>| list.iter().map(|t| t.id).collect::<Vec<_>>();
+    let all = ofrd.client.tasks(&TaskQuery::default()).await.unwrap();
+    assert_eq!(ids(all.clone()), vec![waiting.id, done.id]);
+    assert_eq!(all[1].runs.len(), 1, "tasks come with their runs");
+    let unfinished = TaskQuery {
+        states: vec![RunState::Queued, RunState::Inprogress, RunState::Blocked],
+        ..Default::default()
+    };
+    assert_eq!(ids(ofrd.client.tasks(&unfinished).await.unwrap()), vec![waiting.id]);
+    let older = TaskQuery {
+        before: Some(waiting.id.short()),
+        ..Default::default()
+    };
+    assert_eq!(ids(ofrd.client.tasks(&older).await.unwrap()), vec![done.id]);
+    let elsewhere = TaskQuery {
+        factory: Some("nope".into()),
+        ..Default::default()
+    };
+    match ofrd.client.tasks(&elsewhere).await {
+        Err(ofr_client::Error::Api { status, .. }) => assert_eq!(status, 404),
+        other => panic!("an unknown factory should be 404, got {other:?}"),
+    }
+
+    ofrd.client.cancel(&waiting.id.to_string()).await.unwrap();
+    finish(&ofrd.client, &waiting).await;
     ofrd.stop().await;
 }
 

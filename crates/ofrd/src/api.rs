@@ -9,7 +9,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures::{Stream, StreamExt};
-use ofr_core::{ActivityFilter, Runtime, RuntimeError};
+use ofr_core::{ActivityFilter, Runtime, RuntimeError, TaskFilter};
 use ofr_types::{API_VERSION, AddFactory, Answer, ErrorBody, FireAutomation, QuestionView, SubmitTask, VersionView};
 use serde::Deserialize;
 
@@ -28,6 +28,7 @@ pub fn router(rt: Runtime, ingress_url: Option<String>) -> Router {
         )
         .route("/v1/factories/{f}/automations/{a}/fire", post(fire))
         .route("/v1/factories/{f}/deliveries", get(deliveries))
+        .route("/v1/tasks", get(tasks))
         .route("/v1/tasks/{id}", get(task).delete(cancel))
         .route("/v1/tasks/{id}/gates/{stage}/{gate}", post(answer_gate))
         .route("/v1/tasks/{id}/stages/{stage}/decision", post(answer_decision))
@@ -129,6 +130,36 @@ async fn deliveries(
     Query(q): Query<DeliveriesQuery>,
 ) -> ApiResult<Vec<ofr_types::DeliveryView>> {
     Ok(Json(rt.deliveries(&f, q.limit.unwrap_or(50).min(500))?))
+}
+
+#[derive(Debug, Deserialize)]
+struct TasksQuery {
+    factory: Option<String>,
+    /// Comma-separated run states, such as `QUEUED,INPROGRESS,BLOCKED`.
+    state: Option<String>,
+    /// Only tasks created before this one: a task id or a unique prefix.
+    before: Option<String>,
+    limit: Option<usize>,
+}
+
+async fn tasks(State(rt): State<Runtime>, Query(q): Query<TasksQuery>) -> ApiResult<Vec<ofr_types::TaskView>> {
+    let states = q
+        .state
+        .iter()
+        .flat_map(|s| s.split(','))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_uppercase().parse())
+        .collect::<Result<Vec<_>, String>>()
+        .map_err(RuntimeError::Invalid)?;
+    let before = q.before.as_deref().map(|t| rt.resolve_task(t)).transpose()?;
+    let filter = TaskFilter {
+        factory: q.factory,
+        states,
+        before,
+        limit: q.limit.unwrap_or(50).clamp(1, 500),
+    };
+    Ok(Json(rt.tasks(&filter)?))
 }
 
 async fn task(State(rt): State<Runtime>, Path(id): Path<String>) -> ApiResult<ofr_types::TaskView> {

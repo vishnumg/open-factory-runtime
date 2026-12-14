@@ -118,7 +118,7 @@ async fn walk(
                         let spec = factory.worker_run_spec(&stage.worker);
                         open_run(inner, ctx, run, &spec)
                             .await
-                            .map_err(|run| stage_failed(&current, &run.worker, run.state, run.reason))?
+                            .map_err(|run| stage_failed(&current, &run.worker, run.state, run.reason.clone()))?
                     }
                 };
                 let mut child = child;
@@ -357,7 +357,7 @@ pub(crate) async fn run_task(
     let spec = f.worker_run_spec(&root.worker);
     let mut live = match open_run(inner, ctx, root, &spec).await {
         Ok(l) => l,
-        Err(run) => return run,
+        Err(run) => return *run,
     };
     let result = match scope {
         Some(scope) => drive(inner, ctx, &mut live, scope, entry).await,

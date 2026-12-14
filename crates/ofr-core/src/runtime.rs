@@ -796,7 +796,7 @@ pub(crate) async fn execute_run(
     prompt: &str,
 ) -> RunView {
     match open_run(inner, ctx, run, &spec).await {
-        Err(run) => run,
+        Err(run) => *run,
         Ok(mut live) => {
             let r = send(inner, ctx, &mut live, prompt).await.map(|_| ());
             close_run(inner, ctx, live, r).await
@@ -818,7 +818,7 @@ pub(crate) async fn open_run(
     ctx: &Arc<TaskCtx>,
     mut run: RunView,
     spec: &RunSpec,
-) -> Result<Live, RunView> {
+) -> Result<Live, Box<RunView>> {
     run.state = RunState::Inprogress;
     put_state(inner, ctx, &run);
     let point = Arc::new(Mutex::new(Point::default()));
@@ -836,7 +836,7 @@ pub(crate) async fn open_run(
             session: Some(session),
             ..live
         }),
-        Err(stop) => Err(close_run(inner, ctx, live, Err(stop)).await),
+        Err(stop) => Err(Box::new(close_run(inner, ctx, live, Err(stop)).await)),
     }
 }
 

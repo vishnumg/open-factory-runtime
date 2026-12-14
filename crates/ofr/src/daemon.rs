@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use futures::StreamExt;
 use ofr_client::{ActivityQuery, Client, Error};
-use ofr_types::{Activity, ActivityKind, RunId, RunState, SubmitTask, Target, TaskView};
+use ofr_types::{Activity, ActivityKind, FactoryView, RunId, RunState, SubmitTask, Target, TaskView};
 use serde_json::json;
 
 pub const OK: u8 = 0;
@@ -250,13 +250,20 @@ pub async fn factory_ls(ctx: &Ctx) -> u8 {
             if list.is_empty() {
                 println!("no factories; add one with `ofr factory add DIR`");
             }
-            for f in list {
-                println!("{}\t{}\t{} workers", f.name, f.path, f.workers.len());
+            for f in &list {
+                println!("{}", factory_line(f));
             }
             OK
         }
         Err(e) => ctx.api_fail(&e),
     }
+}
+
+/// One line of `ofr factory ls`: name, path, worker count and whether the
+/// factory has a blueprint, tab-separated.
+fn factory_line(f: &FactoryView) -> String {
+    let blueprint = if f.has_blueprint { "blueprint" } else { "no blueprint" };
+    format!("{}\t{}\t{} workers\t{}", f.name, f.path, f.workers.len(), blueprint)
 }
 
 /// Stream a task's activity until its root run ends. Ctrl-C detaches.
@@ -448,4 +455,30 @@ fn clip_line(s: &str, max: usize) -> String {
         out.push('…');
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn factory(has_blueprint: bool) -> FactoryView {
+        FactoryView {
+            name: "demo".into(),
+            path: "/srv/demo".into(),
+            description: None,
+            workers: vec!["foreman".into(), "coder".into()],
+            foreman: "foreman".into(),
+            has_blueprint,
+            added_at: jiff::Timestamp::now(),
+        }
+    }
+
+    #[test]
+    fn factory_line_shows_blueprint() {
+        assert_eq!(factory_line(&factory(true)), "demo\t/srv/demo\t2 workers\tblueprint");
+        assert_eq!(
+            factory_line(&factory(false)),
+            "demo\t/srv/demo\t2 workers\tno blueprint"
+        );
+    }
 }

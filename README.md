@@ -8,8 +8,9 @@ Phase 1, the spec library, loads, validates and resolves a factory offline.
 Phase 2 is under way: the `ofrd` daemon runs a factory's blueprint end to end
 (§5.3): stages, edges, gates and nested scopes, each run a `claude -p` session in
 its own local Docker sandbox, and `ofr run` streams what happens. Phase 3 has
-begun: each run's repositories are cloned into its workspace before it starts.
-Network policy and triggers other than a manual submit arrive in later parts;
+begun: each run's repositories are cloned into its workspace before it starts,
+and automations (§5.4) start tasks on their own, from cron schedules, custom
+webhooks (§5.6) and GitHub events. Network policy arrives in a later phase;
 until then ofr refuses or says so (see below).
 
 ## Use it
@@ -46,9 +47,9 @@ MUST rules are errors and SHOULD rules are warnings.
 ### `ofr config [DIR] [NAME...]`
 
 Prints the resolved factory, the way `docker compose config` does. For every
-worker and blueprint stage it shows the run spec that results from the §4
-inheritance chain. Each value carries a `# file:line` comment saying where it
-came from. Pass worker or stage names to print only those.
+worker, blueprint stage and automation that targets a worker, it shows the run
+spec that results from the §4 inheritance chain. Each value carries a `# file:line` comment saying where it
+came from. Pass worker, stage or automation names to print only those.
 
 ```yaml
 workers:
@@ -107,7 +108,61 @@ When no edge's condition holds, the worker asks you instead of guessing, and
 
 Other commands: `ofr attach TASK` follows a task from its start, `ofr cancel TASK`
 cancels it (a unique prefix of the id is enough), and `ofr factory add DIR` and
-`ofr factory ls` manage the factories `ofrd` hosts.
+`ofr factory ls` manage the factories `ofrd` hosts. `ofr factory add` also reloads
+a factory after you edit it.
+
+### Automations: `ofr automation ls`, `ofr automation fire NAME`, `ofr deliveries`
+
+An automation (`automations/<name>/automation.md`, §5.4) starts a task when one of
+its triggers fires, at its `worker` (the foreman when omitted) or its blueprint
+`stage`. Its body is the prompt. ofr's event sources are:
+
+| `provider` | `event` | Filter keys |
+| --- | --- | --- |
+| `schedule` | `cron_fired` | none; `schedule.cron` is five fields in UTC, `@daily` and the other descriptors, or `@every 1h` (at least a minute) |
+| `webhook` | `received` | `webhook_ids: [<name>]` (exactly one `webhooks/<name>.yaml`, required), `payload` |
+| `github` | `issue_created`, `issue_labeled`, `issue_commented`, `pull_request_commented`, `pull_request_opened`, `pull_request_review_submitted`, `push`, `check_suite_completed`, `workflow_run_completed` | `repos`, `labels`, `authors`, `keywords`, `base_branches`, `branches`, `conclusions`, `workflows`, `review_states`, `skip_bots`, each on the events where it makes sense |
+
+```yaml
+# automations/ci-failure/automation.md
+---
+stage: regression
+triggers:
+  - provider: webhook
+    event: received
+    filter:
+      webhook_ids: [ci-alerts]         # webhooks/ci-alerts.yaml
+      payload: {status: [failed]}
+---
+CI failed. Find the failing test and fix it.
+```
+
+`ofrd` checks every automation against these when a factory is added, and refuses
+an unknown provider, event or filter key with its file and line. `ofr config`
+prints the run spec an automation produces: the automation is the last level of
+the worker chain (§4).
+
+```text
+$ ofr automation ls
+ci-failure    stage regression   webhook received ci-alerts      https://ofr.example.com/hooks/ofr-dev/webhooks/ci-alerts
+nightly-deps  worker implement   schedule cron_fired 0 3 * * *   next 2026-12-15 03:00 UTC
+triage-issue  foreman            github issue_labeled            https://ofr.example.com/hooks/ofr-dev/forges/github
+
+$ ofr automation fire nightly-deps            # start it now, and follow it
+$ ofr automation fire ci-failure --payload failure.json -d
+$ ofr deliveries
+2026-12-14 14:02:11  4f1c2a9e0b3d  forges/github     202  github issue_labeled  started 9c1e0d2f3a4b for triage-issue
+2026-12-14 14:05:40  77ab03e1c9d2  webhooks/ci-alerts 202  webhook received     no automation matched
+```
+
+Webhook deliveries reach `ofrd` on its ingress listener, which is off until
+`ingress_listen` is set in ofrd.toml. On a laptop, put a tunnel such as
+`cloudflared`, smee.io or Tailscale Funnel in front of it and set `ingress_url` to
+its public URL. Each webhook's URL is `/hooks/<factory>/webhooks/<name>`, with the
+token as one more path segment for `authMode: url-token`. For GitHub events, add
+a webhook to the repository or organization with the URL
+`/hooks/<factory>/forges/github`, content type `application/json`, and a secret
+that is the value of the factory's `GITHUB_WEBHOOK_SECRET` secret.
 
 What a run needs on the machine: Docker, and the `claude` binary (it is mounted
 read-only into the sandbox, so the image needs no install). claude's sign-in
@@ -129,6 +184,9 @@ data_dir = "/home/me/.local/share/ofr"    # default: $XDG_DATA_HOME/ofr
 claude_path = "/usr/local/bin/claude"     # default: claude on PATH
 default_image = "ubuntu:24.04"            # for a run whose run spec names no runner
 default_shape = { vcpus = 2, memory_gb = 4 }
+
+ingress_listen = "127.0.0.1:8088"         # webhook deliveries (§5.6); off when absent
+ingress_url = "https://ofr.example.com"   # the public URL senders use; default http://<ingress_listen>
 
 [forges.github]
 token_secret = "GITHUB_TOKEN"             # the secret that clones private repositories
@@ -228,6 +286,41 @@ Running choices (phase 2):
   fails validation.
 - **What this phase lacks fails closed**: a run with a `networkPolicy` or
   `cloudProviders` is an ERROR until egress enforcement and cloud identity exist.
+- **Automations** (§5.4), following Warp's
+  [triggers](https://docs.warp.dev/factories/automation-triggers/) and
+  [webhooks](https://docs.warp.dev/factories/webhooks/) docs where the spec is silent:
+  - Event names, filter keys and matchers are Warp's. A plain list means `in`;
+    list keys also take `{in, not_in}`, and a value in both is an error; `null`
+    and empty lists add no restriction. Inside `payload`, nested objects mirror
+    the body and `exists` and `contains` (case-sensitive) also work. Labels,
+    repos, authors, keywords, conclusions and review states compare ignoring
+    case. A filter key the event cannot evaluate never matches.
+  - `webhook_ids` names the webhook by its file name, since a webhook's identity
+    is its path (§2); Warp uses a server-assigned id there.
+  - GitHub's `skip_bots` defaults to `all`, so bot events start nothing; `none`
+    lets them through. ofr runs no bot of its own, so `self` skips nothing.
+    `issue_labeled` matches the label just added.
+  - Every enabled automation with a matching trigger starts its own task.
+    `enabled: false` loads and validates but starts nothing; `ofr automation fire`
+    still starts it by hand.
+  - The prompt is the automation's body, then a line saying which automation and
+    event started the task. An event's body is written to
+    `/ofr/event-payload.json` in every run of the task, and that line tells the
+    agent to treat it as data, never as instructions.
+  - An automation's `requiredRepos` are prepared for every run of its task, as
+    repositories requested at launch are.
+  - Schedules count from when `ofrd` first sees them, so fires missed while it was
+    down are skipped, as cron skips them.
+- **Webhook deliveries** (§5.6): `token` reads `Authorization: Bearer`, `url-token`
+  the last path segment, and `signature` supports `github` and `standard-webhooks`
+  (which covers Svix's headers) so far. Unknown, disabled and deleted webhooks
+  answer 404; a bad credential or signature 401; a body that is not JSON 400; one
+  over 256 KB 413; everything else 202, matched or not. A delivery's identity is
+  its `deliveryIdHeader`, else the scheme's own id (`X-GitHub-Delivery`,
+  `webhook-id`), else a hash of the body; a repeat starts nothing. `ofrd` keeps
+  the last 50 deliveries per webhook, without their bodies. GitHub deliveries are
+  verified with the factory's `GITHUB_WEBHOOK_SECRET` secret, which factory.yaml
+  must declare when an automation has a `github` trigger.
 - **Stopping or restarting ofrd fails runs in progress**, including runs waiting at a
   gate, with a reason; nothing is retried automatically. Resuming them comes with
   restart recovery in phase 3.
@@ -243,9 +336,9 @@ all non-platform egress.
 | --- | --- |
 | `crates/ofr-ofs` | The library: load (§2, §3), validate (schemas, §5), resolve (§4), and the starter factory as data |
 | `crates/ofr-types` | The `/v1` API contract: ids, run states, activity, request and response bodies |
-| `crates/ofr-core` | The runtime: tasks, runs, the blueprint walk with gates, the built-in orchestrator, the per-run MCP control server, and the adapter traits |
+| `crates/ofr-core` | The runtime: tasks, runs, the blueprint walk with gates, the built-in orchestrator, the per-run MCP control server, automations with their event catalogs, schedules and webhook authentication, and the adapter traits |
 | `crates/ofr-store-sqlite`, `ofr-secrets-env`, `ofr-runner-docker`, `ofr-harness-claude-cli`, `ofr-forge-github` | The first adapters |
-| `crates/ofrd` | The daemon and its `/v1` server |
+| `crates/ofrd` | The daemon, its `/v1` server and its ingress listener |
 | `crates/ofr-client` | The `/v1` client the CLI uses |
 | `crates/ofr` | The `ofr` command line |
 | `crates/ofr-conformance` | Execution cases: real factories run in Docker against `stub-claude`, a scripted claude stand-in |

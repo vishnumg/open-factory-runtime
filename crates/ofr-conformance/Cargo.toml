@@ -31,3 +31,5 @@ ofr-store-sqlite.workspace = true
 ofr-types.workspace = true
 ofrd.workspace = true
 tempfile.workspace = true
+hmac.workspace = true
+sha2.workspace = true

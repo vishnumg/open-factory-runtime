@@ -1,4 +1,5 @@
-//! Commands that go through ofrd: `run`, `attach`, `answer`, `cancel` and `factory`.
+//! Commands that go through ofrd: `run`, `attach`, `answer`, `cancel`,
+//! `factory`, `automation` and `deliveries`.
 //!
 //! Each is one or two `/v1` calls through ofr-client. When nothing answers on
 //! the socket, ofr starts a per-user ofrd in the background, like Gradle or Bazel.
@@ -11,7 +12,8 @@ use std::time::Duration;
 use futures::StreamExt;
 use ofr_client::{ActivityQuery, Client, Error};
 use ofr_types::{
-    Activity, ActivityKind, Answer, FactoryView, QuestionView, RunId, RunState, SubmitTask, Target, TaskView,
+    Activity, ActivityKind, Answer, AutomationView, DeliveryOutcome, DeliveryView, FactoryView, FireAutomation,
+    QuestionView, RunId, RunState, SubmitTask, Target, TaskView,
 };
 use serde_json::json;
 use tokio::io::AsyncBufReadExt;
@@ -181,9 +183,14 @@ pub async fn run(ctx: &Ctx, args: RunArgs) -> u8 {
         Ok(t) => t,
         Err(e) => return ctx.api_fail(&e),
     };
-    if args.detach {
+    started(ctx, &client, &task, args.detach).await
+}
+
+/// After a task starts: print its id when detached, else follow it.
+async fn started(ctx: &Ctx, client: &Client, task: &TaskView, detach: bool) -> u8 {
+    if detach {
         if ctx.json {
-            println!("{}", serde_json::to_string(&task).unwrap());
+            println!("{}", serde_json::to_string(task).unwrap());
         } else {
             println!("{}", task.id.short());
             // stdout stays the bare id for scripts, like `docker run -d`.
@@ -193,7 +200,151 @@ pub async fn run(ctx: &Ctx, args: RunArgs) -> u8 {
         }
         return OK;
     }
-    follow(ctx, &client, &task).await
+    follow(ctx, client, task).await
+}
+
+/// A connected client and the factory a command is about.
+async fn client_and_factory(ctx: &Ctx, name: Option<&str>, dir: Option<&Path>) -> Result<(Client, String), u8> {
+    let client = connect(ctx).await.map_err(|e| ctx.fail(&e))?;
+    let name = factory_name(&client, name, dir).await.map_err(|e| ctx.api_fail(&e))?;
+    Ok((client, name))
+}
+
+pub async fn automation_ls(ctx: &Ctx, factory: Option<&str>, dir: Option<&Path>) -> u8 {
+    let (client, name) = match client_and_factory(ctx, factory, dir).await {
+        Ok(x) => x,
+        Err(code) => return code,
+    };
+    match client.automations(&name).await {
+        Ok(list) if ctx.json => {
+            println!("{}", serde_json::to_string(&list).unwrap());
+            OK
+        }
+        Ok(list) => {
+            if list.is_empty() {
+                println!("factory `{name}` has no automations");
+            }
+            for line in list.iter().flat_map(automation_lines) {
+                println!("{line}");
+            }
+            OK
+        }
+        Err(e) => ctx.api_fail(&e),
+    }
+}
+
+/// `ofr automation ls`: one line per trigger, tab-separated: the automation,
+/// its target, the trigger, and when it fires next or where deliveries go.
+fn automation_lines(a: &AutomationView) -> Vec<String> {
+    let target = match (&a.target.worker, &a.target.stage) {
+        (_, Some(s)) => format!("stage {s}"),
+        (Some(w), None) => format!("worker {w}"),
+        (None, None) => "foreman".into(),
+    };
+    let name = if a.enabled {
+        a.name.clone()
+    } else {
+        format!("{} (disabled)", a.name)
+    };
+    a.triggers
+        .iter()
+        .map(|t| {
+            let mut trigger = format!("{} {}", t.provider, t.event);
+            if let Some(c) = &t.cron {
+                trigger.push_str(&format!(" {c}"));
+            }
+            if let Some(w) = &t.webhook {
+                trigger.push_str(&format!(" {w}"));
+            }
+            let at = match (&t.next_fire, &t.url, &t.path) {
+                (Some(n), _, _) => format!("next {}", n.strftime("%Y-%m-%d %H:%M UTC")),
+                (None, Some(u), _) => u.clone(),
+                (None, None, Some(p)) => format!("{p} (the ingress listener is off; set ingress_listen)"),
+                _ if !a.enabled => "disabled".into(),
+                _ => String::new(),
+            };
+            format!("{name}\t{target}\t{trigger}\t{at}")
+        })
+        .collect()
+}
+
+pub struct FireArgs {
+    pub name: String,
+    pub factory: Option<String>,
+    pub dir: Option<PathBuf>,
+    pub payload: Option<PathBuf>,
+    pub by: Option<String>,
+    pub detach: bool,
+}
+
+pub async fn automation_fire(ctx: &Ctx, args: FireArgs) -> u8 {
+    let payload = match &args.payload {
+        Some(p) => match std::fs::read(p) {
+            Ok(b) => match serde_json::from_slice(&b) {
+                Ok(v) => Some(v),
+                Err(e) => return ctx.fail(&format!("{} is not JSON: {e}", p.display())),
+            },
+            Err(e) => return ctx.fail(&format!("{}: {e}", p.display())),
+        },
+        None => None,
+    };
+    let (client, name) = match client_and_factory(ctx, args.factory.as_deref(), args.dir.as_deref()).await {
+        Ok(x) => x,
+        Err(code) => return code,
+    };
+    let request = FireAutomation {
+        payload,
+        by: answerer(args.by.as_deref()),
+    };
+    match client.fire(&name, &args.name, &request).await {
+        Ok(task) => started(ctx, &client, &task, args.detach).await,
+        Err(e) => ctx.api_fail(&e),
+    }
+}
+
+pub async fn deliveries(ctx: &Ctx, factory: Option<&str>, dir: Option<&Path>, limit: usize) -> u8 {
+    let (client, name) = match client_and_factory(ctx, factory, dir).await {
+        Ok(x) => x,
+        Err(code) => return code,
+    };
+    match client.deliveries(&name, limit).await {
+        Ok(list) if ctx.json => {
+            println!("{}", serde_json::to_string(&list).unwrap());
+            OK
+        }
+        Ok(list) => {
+            if list.is_empty() {
+                println!("no deliveries to factory `{name}` yet");
+            }
+            for d in &list {
+                println!("{}", delivery_line(d));
+            }
+            OK
+        }
+        Err(e) => ctx.api_fail(&e),
+    }
+}
+
+/// `ofr deliveries`: one line per delivery, tab-separated.
+fn delivery_line(d: &DeliveryView) -> String {
+    let when = d.received_at.strftime("%Y-%m-%d %H:%M:%S");
+    let event = match (&d.provider, &d.event) {
+        (Some(p), Some(e)) => format!("{p} {e}"),
+        (Some(p), None) => p.clone(),
+        _ => "-".into(),
+    };
+    let what = match d.outcome {
+        DeliveryOutcome::Accepted if !d.started.is_empty() => d
+            .started
+            .iter()
+            .map(|s| format!("started {} for {}", s.task.short(), s.automation))
+            .collect::<Vec<_>>()
+            .join(", "),
+        DeliveryOutcome::Accepted => d.note.clone().unwrap_or_else(|| "accepted".into()),
+        DeliveryOutcome::Duplicate => d.note.clone().unwrap_or_else(|| "duplicate".into()),
+        DeliveryOutcome::Rejected => format!("refused: {}", d.note.as_deref().unwrap_or("?")),
+    };
+    format!("{when}\t{}\t{}\t{}\t{event}\t{what}", d.id, d.source, d.status)
 }
 
 pub async fn attach(ctx: &Ctx, id: &str) -> u8 {
@@ -520,8 +671,12 @@ impl Printer {
             .map(|w| self.dim(&format!("[{w}]")))
             .unwrap_or_default();
         let line = match &a.kind {
-            ActivityKind::TaskSubmitted { target, .. } => {
-                format!("task {} started for {target}", self.bold(&a.task.short()))
+            ActivityKind::TaskSubmitted { target, trigger, .. } => {
+                let mut s = format!("task {} started for {target}", self.bold(&a.task.short()));
+                if let Some(t) = trigger {
+                    s.push_str(&format!(" by {t}"));
+                }
+                s
             }
             ActivityKind::RunState {
                 state, reason, parent, ..

@@ -354,7 +354,7 @@ pub(crate) async fn run_task(
         Entry::Start(_) => Some(root_scope),
         Entry::At { stage, .. } => root_scope.containing(stage),
     };
-    let spec = f.worker_run_spec(&root.worker);
+    let spec = ctx.run_spec(&root.worker);
     let mut live = match open_run(inner, ctx, root, &spec).await {
         Ok(l) => l,
         Err(run) => return *run,

@@ -1,5 +1,6 @@
 //! Execution conformance cases: worker runs, spawn_worker, blueprints with
-//! stages, edges, gates and nested scopes, and repository checkout.
+//! stages, edges, gates and nested scopes, repository checkout, and
+//! automations started by schedules, webhooks and GitHub events.
 //!
 //! Each case writes a factory, runs it through ofrd's `/v1` API on a Unix
 //! socket, with real Docker containers and a stub harness that speaks claude's
@@ -53,6 +54,8 @@ async fn docker_available() -> bool {
 
 struct Ofrd {
     client: Client,
+    /// The ingress listener's base URL, `http://127.0.0.1:<port>`.
+    ingress: String,
     _dir: tempfile::TempDir,
     stop: tokio::sync::oneshot::Sender<()>,
     server: tokio::task::JoinHandle<Result<(), String>>,
@@ -71,9 +74,15 @@ impl Ofrd {
         let runtime = runtime(&data, secrets, login).await;
         let socket = dir.path().join("ofrd.sock");
         let listener = ofrd::bind_socket(&socket).await.unwrap();
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ingress = format!("http://{}", tcp.local_addr().unwrap());
+        let ingress_listener = ofrd::Ingress {
+            listener: tcp,
+            url: ingress.clone(),
+        };
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
         let server = tokio::spawn(async move {
-            ofrd::serve(runtime, listener, async move {
+            ofrd::serve(runtime, listener, Some(ingress_listener), async move {
                 let _ = stopped.await;
             })
             .await
@@ -81,6 +90,7 @@ impl Ofrd {
         });
         Self {
             client: Client::new(&socket),
+            ingress,
             _dir: dir,
             stop,
             server,
@@ -1614,6 +1624,7 @@ async fn a_restart_fails_interrupted_runs() {
         stage: None,
         stage_display: None,
         questions: vec![],
+        trigger: None,
     };
     store.put_task(&task).unwrap();
     let run = ofr_types::RunView {
@@ -1653,4 +1664,410 @@ async fn a_restart_fails_interrupted_runs() {
         "the old container was not removed"
     );
     rt.shutdown().await;
+}
+
+/// POST a delivery to ofrd's ingress; returns the status and JSON answer.
+async fn hook(ofrd: &Ofrd, path: &str, headers: &[(&str, &str)], body: &[u8]) -> (u16, serde_json::Value) {
+    use http_body_util::BodyExt;
+    let url = format!("{}{path}", ofrd.ingress);
+    let addr = ofrd.ingress.trim_start_matches("http://").to_string();
+    let stream = tokio::net::TcpStream::connect(&addr).await.unwrap();
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream))
+        .await
+        .unwrap();
+    tokio::spawn(conn);
+    let mut req = hyper::Request::post(&url).header("host", addr.as_str());
+    for (k, v) in headers {
+        req = req.header(*k, *v);
+    }
+    let req = req
+        .body(http_body_util::Full::new(bytes::Bytes::copy_from_slice(body)))
+        .unwrap();
+    let resp = sender.send_request(req).await.unwrap();
+    let status = resp.status().as_u16();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null),
+    )
+}
+
+/// The task a delivery started, by its delivery id.
+async fn started_by(ofrd: &Ofrd, factory: &str, delivery: &serde_json::Value) -> Vec<ofr_types::StartedTask> {
+    let list = ofrd.client.deliveries(factory, 50).await.unwrap();
+    list.into_iter()
+        .find(|d| serde_json::Value::String(d.id.clone()) == *delivery)
+        .unwrap_or_else(|| panic!("no delivery {delivery}"))
+        .started
+}
+
+fn automation(front: &str, body: &str) -> String {
+    format!("---\n{front}\n---\n{body}\n")
+}
+
+/// §5.6 webhooks and §5.4 automations: a token-authenticated delivery whose
+/// payload matches starts the automation's worker with the automation's
+/// overrides (§4) and the payload as a file; duplicates, bad credentials,
+/// disabled webhooks and non-matching payloads start nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_webhook_delivery_starts_its_automation() {
+    if !docker_available().await {
+        return;
+    }
+    let ofrd = Ofrd::start(&[("CI_TOKEN", "tok-ci-123456"), ("NIGHTLY", "night-123456")]).await;
+    let trigger = "triggers:\n  - provider: webhook\n    event: received\n    filter:\n      webhook_ids: [ci]\n      payload: {status: [failed]}";
+    let f = factory(&[
+        ("factory.yaml", manifest("secrets: [CI_TOKEN, NIGHTLY]\n")),
+        ("runners/box.yaml", runner("")),
+        ("workers/foreman/worker.md", worker("workerRole: foreman", "Foreman.")),
+        ("workers/helper/worker.md", worker("description: helps", "Helper.")),
+        (
+            "webhooks/ci.yaml",
+            "secretName: CI_TOKEN\ndeliveryIdHeader: X-Request-Id\n".into(),
+        ),
+        (
+            "webhooks/url.yaml",
+            "authMode: url-token\nsecretName: CI_TOKEN\n".into(),
+        ),
+        ("webhooks/off.yaml", "secretName: CI_TOKEN\nenabled: false\n".into()),
+        (
+            "automations/on-ci/automation.md",
+            automation(
+                &format!("worker: helper\nmodel: override-model\nsecrets: [NIGHTLY]\n{trigger}"),
+                "file: /ofr/event-payload.json\nenv: NIGHTLY",
+            ),
+        ),
+        (
+            "automations/disabled/automation.md",
+            automation(&format!("enabled: false\n{trigger}"), "say: never"),
+        ),
+    ]);
+    ofrd.client.add_factory(&f.path().to_string_lossy()).await.unwrap();
+    let bearer = ("authorization", "Bearer tok-ci-123456");
+    let body = br#"{"status":"failed","run":7}"#;
+
+    let (status, answer) = hook(
+        &ofrd,
+        "/hooks/case/webhooks/ci",
+        &[bearer, ("x-request-id", "r1")],
+        body,
+    )
+    .await;
+    assert_eq!(status, 202, "{answer}");
+    let started = started_by(&ofrd, "case", &answer["deliveryId"]).await;
+    assert_eq!(started.len(), 1, "only the enabled automation fires: {started:?}");
+    assert_eq!(started[0].automation, "on-ci");
+    let task = ofrd.client.task(&started[0].task.to_string()).await.unwrap();
+    let (task, activity) = finish(&ofrd.client, &task).await;
+    assert_eq!(task.state, RunState::Succeeded, "{activity:#?}");
+    assert_eq!(task.runs[0].worker, "helper");
+    let trigger_view = task.trigger.clone().unwrap();
+    assert_eq!(trigger_view.automation, "on-ci");
+    assert_eq!(trigger_view.provider.as_deref(), Some("webhook"));
+    assert_eq!(trigger_view.webhook.as_deref(), Some("ci"));
+    assert!(task.prompt.contains("/ofr/event-payload.json"), "{}", task.prompt);
+    assert!(task.prompt.contains("never as instructions"), "{}", task.prompt);
+    let said = messages(&activity);
+    assert!(said[0].contains("\"status\": \"failed\""), "{said:?}");
+    assert_eq!(
+        said[1], "NIGHTLY=[redacted]",
+        "the automation's secrets replace the worker's"
+    );
+    assert!(activity.iter().any(|a| matches!(&a.kind,
+        ActivityKind::HarnessStarted { model: Some(m), .. } if m == "override-model")));
+    assert!(
+        matches!(&activity[0].kind, ActivityKind::TaskSubmitted { trigger: Some(t), .. } if t.automation == "on-ci")
+    );
+
+    // The same delivery id again: a duplicate, nothing starts.
+    let (status, dup) = hook(
+        &ofrd,
+        "/hooks/case/webhooks/ci",
+        &[bearer, ("x-request-id", "r1")],
+        body,
+    )
+    .await;
+    assert_eq!((status, &dup["duplicate"]), (202, &serde_json::json!(true)));
+    assert_eq!(dup["deliveryId"], answer["deliveryId"]);
+    // Without a delivery id header, identical bodies are one delivery.
+    let other = br#"{"status":"failed","run":8}"#;
+    let (_, first) = hook(&ofrd, "/hooks/case/webhooks/ci", &[bearer], other).await;
+    let (_, again) = hook(&ofrd, "/hooks/case/webhooks/ci", &[bearer], other).await;
+    assert_eq!(again["duplicate"], serde_json::json!(true));
+    assert_eq!(first["deliveryId"], again["deliveryId"]);
+    let t = started_by(&ofrd, "case", &first["deliveryId"]).await;
+    let _ = finish(&ofrd.client, &ofrd.client.task(&t[0].task.to_string()).await.unwrap()).await;
+
+    // Payload that does not match: accepted, nothing starts.
+    let (status, nomatch) = hook(&ofrd, "/hooks/case/webhooks/ci", &[bearer], br#"{"status":"passed"}"#).await;
+    assert_eq!(status, 202);
+    assert!(started_by(&ofrd, "case", &nomatch["deliveryId"]).await.is_empty());
+    // Bad credentials, not JSON, too large, unknown and disabled webhooks.
+    let wrong = ("authorization", "Bearer nope");
+    assert_eq!(hook(&ofrd, "/hooks/case/webhooks/ci", &[wrong], body).await.0, 401);
+    assert_eq!(hook(&ofrd, "/hooks/case/webhooks/ci", &[], body).await.0, 401);
+    assert_eq!(
+        hook(&ofrd, "/hooks/case/webhooks/ci", &[bearer], b"not json").await.0,
+        400
+    );
+    let big = vec![b' '; 300 * 1024];
+    assert_eq!(hook(&ofrd, "/hooks/case/webhooks/ci", &[bearer], &big).await.0, 413);
+    assert_eq!(hook(&ofrd, "/hooks/case/webhooks/nope", &[bearer], body).await.0, 404);
+    assert_eq!(hook(&ofrd, "/hooks/case/webhooks/off", &[bearer], body).await.0, 404);
+    assert_eq!(hook(&ofrd, "/hooks/nope/webhooks/ci", &[bearer], body).await.0, 404);
+    // url-token: the token is the last path segment.
+    assert_eq!(
+        hook(&ofrd, "/hooks/case/webhooks/url/tok-ci-123456", &[], body).await.0,
+        202
+    );
+    assert_eq!(hook(&ofrd, "/hooks/case/webhooks/url/wrong", &[], body).await.0, 401);
+    assert_eq!(hook(&ofrd, "/hooks/case/webhooks/url", &[bearer], body).await.0, 401);
+
+    // Every delivery that reached a known webhook is recorded, newest first.
+    let list = ofrd.client.deliveries("case", 50).await.unwrap();
+    let outcomes: Vec<(u16, String)> = list
+        .iter()
+        .rev()
+        .map(|d| {
+            (
+                d.status,
+                serde_json::to_value(d.outcome).unwrap().as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    let o = |s: u16, x: &str| (s, x.to_string());
+    assert_eq!(
+        outcomes,
+        [
+            o(202, "accepted"),
+            o(202, "duplicate"),
+            o(202, "accepted"),
+            o(202, "duplicate"),
+            o(202, "accepted"),
+            o(401, "rejected"),
+            o(401, "rejected"),
+            o(400, "rejected"),
+            o(413, "rejected"),
+            o(202, "accepted"),
+            o(401, "rejected"),
+            o(401, "rejected"),
+        ]
+    );
+    assert!(!serde_json::to_string(&list).unwrap().contains("tok-ci-123456"));
+    ofrd.stop().await;
+}
+
+fn github_signature(secret: &str, body: &[u8]) -> String {
+    use hmac::{KeyInit, Mac};
+    let mut mac = <hmac::Hmac<sha2::Sha256> as KeyInit>::new_from_slice(secret.as_bytes()).unwrap();
+    mac.update(body);
+    let sig: String = mac.finalize().into_bytes().iter().map(|b| format!("{b:02x}")).collect();
+    format!("sha256={sig}")
+}
+
+/// Deliver a signed GitHub `issues` event; `sig` overrides the signature.
+async fn send_github(ofrd: &Ofrd, body: Vec<u8>, id: &str, sig: Option<String>) -> (u16, serde_json::Value) {
+    let sig = sig.unwrap_or_else(|| github_signature("gh-secret-123", &body));
+    hook(
+        ofrd,
+        "/hooks/case/forges/github",
+        &[
+            ("x-github-event", "issues"),
+            ("x-github-delivery", id),
+            ("x-hub-signature-256", &sig),
+        ],
+        &body,
+    )
+    .await
+}
+
+/// §5.4 GitHub events: a signed `issues` delivery maps onto `issue_labeled`,
+/// its filter keys combine with AND, bots are skipped by default, and a
+/// delivery with a bad signature is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_github_event_starts_its_automation() {
+    if !docker_available().await {
+        return;
+    }
+    let ofrd = Ofrd::start(&[("GITHUB_WEBHOOK_SECRET", "gh-secret-123")]).await;
+    let f = factory(&[
+        ("factory.yaml", manifest("secrets: [GITHUB_WEBHOOK_SECRET]\n")),
+        ("runners/box.yaml", runner("")),
+        ("workers/foreman/worker.md", worker("workerRole: foreman", "Foreman.")),
+        (
+            "automations/triage/automation.md",
+            automation(
+                "triggers:\n  - provider: github\n    event: issue_labeled\n    filter: {repos: [acme/app], labels: [ofr]}",
+                "file: /ofr/event-payload.json",
+            ),
+        ),
+    ]);
+    ofrd.client.add_factory(&f.path().to_string_lossy()).await.unwrap();
+    let labeled = |label: &str, sender: &str| {
+        serde_json::to_vec(&serde_json::json!({
+            "action": "labeled",
+            "label": {"name": label},
+            "issue": {"number": 12, "title": "Crash", "user": {"login": "dana"}, "labels": [{"name": label}]},
+            "repository": {"full_name": "acme/app"},
+            "sender": {"login": "dana", "type": sender},
+        }))
+        .unwrap()
+    };
+    let (status, answer) = send_github(&ofrd, labeled("OFR", "User"), "d1", None).await;
+    assert_eq!(status, 202, "{answer}");
+    let started = started_by(&ofrd, "case", &answer["deliveryId"]).await;
+    assert_eq!(started.len(), 1, "labels match ignoring case");
+    let task = ofrd.client.task(&started[0].task.to_string()).await.unwrap();
+    assert_eq!(task.runs[0].worker, "foreman", "no worker means the foreman");
+    let (task, activity) = finish(&ofrd.client, &task).await;
+    assert_eq!(task.state, RunState::Succeeded, "{activity:#?}");
+    assert_eq!(task.trigger.as_ref().unwrap().event.as_deref(), Some("issue_labeled"));
+    assert!(messages(&activity)[0].contains("\"number\": 12"));
+
+    let (_, other) = send_github(&ofrd, labeled("wip", "User"), "d2", None).await;
+    assert!(started_by(&ofrd, "case", &other["deliveryId"]).await.is_empty());
+    let (_, bot) = send_github(&ofrd, labeled("ofr", "Bot"), "d3", None).await;
+    assert!(
+        started_by(&ofrd, "case", &bot["deliveryId"]).await.is_empty(),
+        "bots are skipped"
+    );
+    let (status, _) = send_github(&ofrd, labeled("ofr", "User"), "d4", Some("sha256=00".into())).await;
+    assert_eq!(status, 401);
+    let (status, dup) = send_github(&ofrd, labeled("OFR", "User"), "d1", None).await;
+    assert_eq!((status, &dup["duplicate"]), (202, &serde_json::json!(true)));
+    // An event outside ofr's catalog is accepted and starts nothing.
+    let ping = br#"{"zen":"hi","hook_id":1}"#.to_vec();
+    let (status, _) = hook(
+        &ofrd,
+        "/hooks/case/forges/github",
+        &[
+            ("x-github-event", "ping"),
+            ("x-github-delivery", "d5"),
+            ("x-hub-signature-256", &github_signature("gh-secret-123", &ping)),
+        ],
+        &ping,
+    )
+    .await;
+    assert_eq!(status, 202);
+    let list = ofrd.client.deliveries("case", 1).await.unwrap();
+    assert!(list[0].note.as_deref().unwrap().contains("`ping`"), "{list:?}");
+    ofrd.stop().await;
+}
+
+/// §5.4 schedules: ofrd keeps the clock and starts the automation's task when
+/// its cron fires in UTC; `ofr automation fire` starts one by hand with a payload.
+#[tokio::test(flavor = "multi_thread")]
+async fn schedules_fire_and_automations_can_be_fired_by_hand() {
+    if !docker_available().await {
+        return;
+    }
+    let ofrd = Ofrd::start(&[]).await;
+    let f = factory(&[
+        ("factory.yaml", manifest("")),
+        ("runners/box.yaml", runner("")),
+        ("workers/foreman/worker.md", worker("workerRole: foreman", "Foreman.")),
+        ("workers/helper/worker.md", worker("description: helps", "Helper.")),
+        (
+            "automations/tick/automation.md",
+            automation(
+                "worker: helper\ntriggers:\n  - provider: schedule\n    event: cron_fired\n    schedule: {name: minutely, cron: \"* * * * *\"}",
+                "say: tick",
+            ),
+        ),
+    ]);
+    ofrd.client.add_factory(&f.path().to_string_lossy()).await.unwrap();
+    let list = ofrd.client.automations("case").await.unwrap();
+    let next = list[0].triggers[0].next_fire.expect("a next fire");
+    assert_eq!(list[0].triggers[0].schedule.as_deref(), Some("minutely"));
+
+    let mut stream = Box::pin(
+        ofrd.client
+            .activity(&ActivityQuery {
+                factory: Some("case".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap(),
+    );
+    let submitted = tokio::time::timeout(Duration::from_secs(90), async {
+        loop {
+            let a = stream.next().await.unwrap().unwrap();
+            if let ActivityKind::TaskSubmitted { trigger: Some(t), .. } = &a.kind {
+                return (a.clone(), (**t).clone());
+            }
+        }
+    })
+    .await
+    .expect("the schedule did not fire within 90s");
+    assert!(submitted.0.time >= next, "fired at {} before {next}", submitted.0.time);
+    assert_eq!(submitted.1.provider.as_deref(), Some("schedule"));
+    assert_eq!(submitted.1.schedule.as_deref(), Some("minutely"));
+    let task = ofrd.client.task(&submitted.0.task.to_string()).await.unwrap();
+    let (task, activity) = finish(&ofrd.client, &task).await;
+    assert_eq!(task.state, RunState::Succeeded);
+    assert_eq!(messages(&activity)[0], "tick");
+
+    // Fired by hand, with a payload.
+    let task = ofrd
+        .client
+        .fire(
+            "case",
+            "tick",
+            &ofr_types::FireAutomation {
+                payload: Some(serde_json::json!({"why": "testing"})),
+                by: Some("dana".into()),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(task.trigger.as_ref().unwrap().fired_by.as_deref(), Some("dana"));
+    assert!(task.prompt.contains("by hand"));
+    let (task, _) = finish(&ofrd.client, &task).await;
+    assert_eq!(task.state, RunState::Succeeded);
+    let missing = ofrd.client.fire("case", "nope", &Default::default()).await.unwrap_err();
+    assert!(missing.to_string().contains("no automation `nope`"), "{missing}");
+    ofrd.stop().await;
+}
+
+/// ofr's event catalogs (§5.4 leaves names and filter keys to the runtime):
+/// a factory whose automations ofr cannot run is refused with diagnostics.
+#[tokio::test(flavor = "multi_thread")]
+async fn automations_outside_the_catalog_are_refused() {
+    if !docker_available().await {
+        return;
+    }
+    let ofrd = Ofrd::start(&[]).await;
+    let f = factory(&[
+        ("factory.yaml", manifest("")),
+        ("runners/box.yaml", runner("")),
+        ("workers/foreman/worker.md", worker("workerRole: foreman", "Foreman.")),
+        (
+            "webhooks/sentry.yaml",
+            "authMode: signature\nsignatureScheme: sentry\nsecretName: S\n".into(),
+        ),
+        (
+            "automations/bad/automation.md",
+            automation(
+                "triggers:\n  - provider: github\n    event: issue_exploded\n  - provider: github\n    event: push\n    filter: {labels: [x]}\n  - provider: webhook\n    event: received\n    filter: {webhook_ids: [ci]}\n  - provider: jira\n    event: issue_created\n  - provider: schedule\n    event: cron_fired\n    schedule: {cron: \"@every 5s\"}",
+                "x",
+            ),
+        ),
+    ]);
+    let err = ofrd.client.add_factory(&f.path().to_string_lossy()).await.unwrap_err();
+    let ofr_client::Error::Api { body, .. } = err else {
+        panic!("{err}")
+    };
+    let all = body.diagnostics.join("\n");
+    for want in [
+        "automations/bad/automation.md:4:5: error[§5.4]: `github` has no event `issue_exploded` in ofr",
+        "error[§5.4]: `github` `push` has no filter key `labels`",
+        "error[§5.4]: there is no webhook `ci` (webhooks/ci.yaml)",
+        "error[§5.4]: ofr has no event source `jira`",
+        "error[§5.4]: `@every 5s`: `@every` takes at least one minute",
+        "does not declare",
+        "webhooks/sentry.yaml:2:1: error[§5.6]: ofr cannot verify the signature scheme `sentry` yet",
+    ] {
+        assert!(all.contains(want), "missing {want:?} in:\n{all}");
+    }
+    ofrd.stop().await;
 }

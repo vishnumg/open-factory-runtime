@@ -22,6 +22,9 @@ use crate::adapters::*;
 use crate::control::{CONTROL_SERVER_NAME, ControlServer, Point, RunControl};
 use crate::scope::Entry;
 
+/// Where a run finds the payload of the event that started its task.
+pub const EVENT_PAYLOAD: &str = "/ofr/event-payload.json";
+
 /// ofr's own settings (ofrd config). The spec sets none of these.
 #[derive(Debug, Clone)]
 pub struct RuntimeConfig {
@@ -106,20 +109,52 @@ pub(crate) struct TaskCtx {
     pub waiters: Mutex<HashMap<QuestionId, tokio::sync::oneshot::Sender<QuestionView>>>,
     /// The innermost blueprint stage, and its displayName.
     pub position: Mutex<(Option<String>, Option<String>)>,
-    /// Repositories requested at launch, prepared for every run (§5.1).
+    /// Repositories requested at launch, or by the automation that started
+    /// the task, prepared for every run (§5.1, §4).
     pub launch_repos: Vec<ofr_ofs::ResolvedRepo>,
+    /// The root run's spec, when an automation overrides its worker's (§4).
+    pub root_spec: Option<RunSpec>,
+    /// The event that started the task, written into every run's sandbox.
+    pub payload: Option<Value>,
+}
+
+impl TaskCtx {
+    /// The run spec for a run of `worker`: the automation's for the root
+    /// worker, when an automation started the task, else the worker's own.
+    pub fn run_spec(&self, worker: &str) -> RunSpec {
+        match &self.root_spec {
+            Some(s) if s.worker == worker => s.clone(),
+            _ => self.factory.factory.worker_run_spec(worker),
+        }
+    }
+}
+
+/// What starts a task: a target, a prompt and what the trigger adds.
+pub(crate) struct Start {
+    pub target: ofr_types::Target,
+    pub prompt: String,
+    pub launch_repos: Vec<ofr_ofs::ResolvedRepo>,
+    pub root_spec: Option<RunSpec>,
+    pub trigger: Option<ofr_types::TriggerView>,
+    pub payload: Option<Value>,
 }
 
 pub(crate) struct Inner {
     pub adapters: Adapters,
     config: RuntimeConfig,
     control: Arc<ControlServer>,
-    factories: RwLock<HashMap<String, Arc<LoadedFactory>>>,
+    pub factories: RwLock<HashMap<String, Arc<LoadedFactory>>>,
+    /// Schedules by factory, automation and schedule name, with their next fire.
+    pub schedules: Mutex<HashMap<crate::automations::ScheduleKey, crate::automations::ScheduleState>>,
+    /// Wakes the scheduler when factories change.
+    pub schedule_wake: tokio::sync::Notify,
+    /// Serializes a delivery's duplicate check with its record.
+    pub ingress_lock: Mutex<()>,
     tasks: Mutex<HashMap<TaskId, Arc<TaskCtx>>>,
     /// Serializes record-then-broadcast so sequence order is broadcast order.
     activity_lock: Mutex<()>,
     bus: broadcast::Sender<Activity>,
-    shutdown: CancellationToken,
+    pub shutdown: CancellationToken,
     /// Set before tasks are cancelled, so their runs read as stopped, not cancelled.
     stopping: std::sync::atomic::AtomicBool,
     me: Weak<Inner>,
@@ -128,10 +163,14 @@ pub(crate) struct Inner {
 /// The ofr runtime. Cheap to clone.
 #[derive(Clone)]
 pub struct Runtime {
-    inner: Arc<Inner>,
+    pub(crate) inner: Arc<Inner>,
 }
 
 impl Runtime {
+    pub(crate) fn from_inner(inner: Arc<Inner>) -> Self {
+        Self { inner }
+    }
+
     /// Start the runtime: mark runs an earlier process left unfinished as
     /// FAILED, clean up their sandboxes, reload factories and open the control server.
     pub async fn start(adapters: Adapters, config: RuntimeConfig) -> anyhow::Result<Self> {
@@ -169,6 +208,9 @@ impl Runtime {
             config,
             control,
             factories: RwLock::new(HashMap::new()),
+            schedules: Mutex::new(HashMap::new()),
+            schedule_wake: tokio::sync::Notify::new(),
+            ingress_lock: Mutex::new(()),
             tasks: Mutex::new(HashMap::new()),
             activity_lock: Mutex::new(()),
             bus,
@@ -182,7 +224,14 @@ impl Runtime {
                 tracing::warn!(factory = %view.name, error = %e, "factory not loaded");
             }
         }
+        tokio::spawn(crate::automations::schedule_loop(rt.inner.clone()));
         Ok(rt)
+    }
+
+    /// Resolves once the runtime has been told to stop.
+    pub fn stopped(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let token = self.inner.shutdown.clone();
+        async move { token.cancelled().await }
     }
 
     /// Cancel every task and stop the control server.
@@ -218,6 +267,18 @@ impl Runtime {
             });
         }
         let factory = report.factory.unwrap();
+        // ofr's event catalogs and signature schemes, on top of the spec's rules (§5.4, §5.6).
+        let catalog = crate::triggers::check(&factory);
+        if !catalog.is_empty() {
+            return Err(RuntimeError::Refused {
+                message: format!(
+                    "the factory at {} has {} error(s) against ofr's event sources",
+                    root.display(),
+                    catalog.len()
+                ),
+                diagnostics: catalog.iter().map(|d| d.to_string()).collect(),
+            });
+        }
         let manifest = factory.manifest();
         let root_str = root.to_string_lossy().into_owned();
         let mut factories = self.inner.factories.write().unwrap();
@@ -248,6 +309,8 @@ impl Runtime {
                 factory,
             }),
         );
+        drop(factories);
+        self.inner.schedule_wake.notify_one();
         Ok(view)
     }
 
@@ -268,7 +331,7 @@ impl Runtime {
         self.loaded(name).map(|f| f.view.clone())
     }
 
-    fn loaded(&self, name: &str) -> Result<Arc<LoadedFactory>, RuntimeError> {
+    pub(crate) fn loaded(&self, name: &str) -> Result<Arc<LoadedFactory>, RuntimeError> {
         self.inner
             .factories
             .read()
@@ -282,10 +345,37 @@ impl Runtime {
     pub fn submit(&self, factory: &str, request: SubmitTask) -> Result<TaskView, RuntimeError> {
         let loaded = self.loaded(factory)?;
         let f = &loaded.factory;
-        let blueprint = f.manifest().blueprint.is_some();
         if request.prompt.trim().is_empty() {
             return Err(RuntimeError::Invalid("the prompt is empty".into()));
         }
+        // Repositories requested at launch must be declared in factory.yaml (§5.1).
+        let mut launch_repos = Vec::new();
+        for r in &request.repos {
+            let repo = f
+                .launch_repo(&r.owner, &r.name, r.code_forge.as_deref())
+                .map_err(RuntimeError::Invalid)?;
+            if !launch_repos.contains(&repo) {
+                launch_repos.push(repo);
+            }
+        }
+        self.start_task(
+            &loaded,
+            Start {
+                target: request.target,
+                prompt: request.prompt,
+                launch_repos,
+                root_spec: None,
+                trigger: None,
+                payload: None,
+            },
+        )
+    }
+
+    /// Start a task: check its target, record it and run it.
+    pub(crate) fn start_task(&self, loaded: &Arc<LoadedFactory>, request: Start) -> Result<TaskView, RuntimeError> {
+        let f = &loaded.factory;
+        let factory = loaded.view.name.as_str();
+        let blueprint = f.manifest().blueprint.is_some();
         // The root run, and where a blueprint is entered.
         let (worker, entry) = match (&request.target.worker, &request.target.stage) {
             (Some(_), Some(_)) => {
@@ -330,16 +420,6 @@ impl Runtime {
             ),
         };
 
-        // Repositories requested at launch must be declared in factory.yaml (§5.1).
-        let mut launch_repos = Vec::new();
-        for r in &request.repos {
-            let repo = f
-                .launch_repo(&r.owner, &r.name, r.code_forge.as_deref())
-                .map_err(RuntimeError::Invalid)?;
-            if !launch_repos.contains(&repo) {
-                launch_repos.push(repo);
-            }
-        }
         let now = Timestamp::now();
         let task_id = TaskId::new();
         let root = new_run(task_id, None, &worker, None);
@@ -355,6 +435,7 @@ impl Runtime {
             stage: None,
             stage_display: None,
             questions: vec![],
+            trigger: request.trigger.clone(),
         };
         let store = &self.inner.adapters.store;
         store.put_task(&task)?;
@@ -368,7 +449,9 @@ impl Runtime {
             secret_values: RwLock::new(HashSet::new()),
             waiters: Mutex::new(HashMap::new()),
             position: Mutex::new((None, None)),
-            launch_repos,
+            launch_repos: request.launch_repos,
+            root_spec: request.root_spec,
+            payload: request.payload,
         });
         self.inner.tasks.lock().unwrap().insert(task_id, ctx.clone());
         emit(
@@ -378,6 +461,7 @@ impl Runtime {
             ActivityKind::TaskSubmitted {
                 target: request.target,
                 prompt: request.prompt.clone(),
+                trigger: request.trigger.map(Box::new),
             },
         );
         emit_state(&self.inner, &ctx, &root);
@@ -388,7 +472,7 @@ impl Runtime {
             let finished = match entry {
                 Some(entry) => crate::scope::run_task(&inner, &ctx, root, entry).await,
                 None => {
-                    let spec = ctx.factory.factory.worker_run_spec(&root.worker);
+                    let spec = ctx.run_spec(&root.worker);
                     execute_run(&inner, &ctx, root, spec, &prompt).await
                 }
             };
@@ -1117,6 +1201,15 @@ async fn prepare(
         .agent_user()
         .await
         .map_err(|e| Stop::error(format!("could not prepare the agent user: {e:#}")))?;
+
+    // The event that started the task, for the agent to read (Warp's envelope).
+    if let Some(payload) = &ctx.payload {
+        let body = serde_json::to_vec_pretty(payload).unwrap_or_default();
+        sandbox
+            .write_file(EVENT_PAYLOAD, &body, 0o644, Some(&user.name))
+            .await
+            .map_err(|e| Stop::error(format!("could not write the event payload: {e:#}")))?;
+    }
 
     // Repositories, before setup commands, so setup can use them (Warp's order).
     let paths = checkout(ctx, sandbox.as_ref(), &user, &checkouts, &say).await?;

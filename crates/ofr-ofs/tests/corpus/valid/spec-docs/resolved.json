@@ -562,5 +562,77 @@
         "worker": "workers/foreman/worker.md"
       }
     }
+  },
+  "automations": {
+    "ready-issue-intake": {
+      "worker": "foreman",
+      "workerRole": "foreman",
+      "harness": {
+        "type": "claude-code",
+        "model": "claude-sonnet-4-6"
+      },
+      "runner": {
+        "name": "linux-standard",
+        "description": "Standard Linux x86_64 build and test sandbox.",
+        "setupCommands": [
+          "export PAGER=cat",
+          "corepack enable"
+        ],
+        "instanceShape": {
+          "vcpus": 4,
+          "memoryGb": 8
+        },
+        "platform": {
+          "os": "linux",
+          "arch": "x86_64",
+          "linux": {
+            "dockerImage": "node:22-bookworm"
+          }
+        }
+      },
+      "secrets": [
+        "NPM_READ_TOKEN"
+      ],
+      "mcpServers": {
+        "linear": {
+          "url": "https://mcp.linear.app/sse"
+        }
+      },
+      "repositories": [
+        {
+          "owner": "acme-eng",
+          "name": "storefront",
+          "codeForge": "github"
+        },
+        {
+          "owner": "acme-eng",
+          "name": "payments-api",
+          "codeForge": "github"
+        }
+      ],
+      "skills": [
+        {
+          "name": "crash-investigation",
+          "path": "skills/crash-investigation"
+        },
+        {
+          "name": "release-notes",
+          "path": "skills/release-notes"
+        }
+      ],
+      "prompt": "You are the foreman for `acme-engineering`.\n",
+      "origins": {
+        "automation": "automations/ready-issue-intake/automation.md",
+        "harness.model": "factory.yaml:29",
+        "harness.type": "factory.yaml:29 (bare model: runs on the default harness)",
+        "mcpServers.linear": "factory.yaml:21",
+        "prompt": "workers/foreman/worker.md",
+        "repositories.0": "factory.yaml:10",
+        "repositories.1": "factory.yaml:12",
+        "runner": "factory.yaml:30",
+        "secrets": "factory.yaml:31",
+        "worker": "workers/foreman/worker.md"
+      }
+    }
   }
 }

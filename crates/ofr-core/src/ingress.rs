@@ -12,12 +12,12 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
 /// Signature schemes ofr verifies. Standard Webhooks covers Svix's headers too.
-pub const SIGNATURE_SCHEMES: &[&str] = &["github", "standard-webhooks"];
+pub const SIGNATURE_SCHEMES: &[&str] = &["github", "standard-webhooks", "slack"];
 
 /// The largest body ofr accepts (Warp's limit).
 pub const MAX_BODY: usize = 256 * 1024;
 
-/// How far a Standard Webhooks timestamp may be from now.
+/// How far a Standard Webhooks or Slack timestamp may be from now.
 const TOLERANCE_SECS: i64 = 5 * 60;
 
 /// A delivery's headers, names in lowercase.
@@ -118,20 +118,48 @@ pub fn verify(scheme: &str, secret: &str, headers: &Headers, body: &[u8]) -> Res
                 .then_some(())
                 .ok_or_else(|| "no signature matches".into())
         }
+        // https://api.slack.com/authentication/verifying-requests-from-slack
+        "slack" => {
+            let ts = headers
+                .get("x-slack-request-timestamp")
+                .ok_or("no `X-Slack-Request-Timestamp` header")?;
+            let sig = headers
+                .get("x-slack-signature")
+                .and_then(|v| v.strip_prefix("v0="))
+                .ok_or("no `X-Slack-Signature` header")?;
+            let when: i64 = ts.trim().parse().map_err(|_| "the timestamp is not a number")?;
+            if (jiff::Timestamp::now().as_second() - when).abs() > TOLERANCE_SECS {
+                return Err("the timestamp is more than five minutes from now".into());
+            }
+            let want = hex(&hmac_sha256(
+                secret.as_bytes(),
+                &[b"v0:", ts.trim().as_bytes(), b":", body],
+            ));
+            eq(sig.trim().to_ascii_lowercase().as_bytes(), want.as_bytes())
+                .then_some(())
+                .ok_or_else(|| "the signature does not match".into())
+        }
         other => Err(format!("ofr cannot verify the signature scheme `{other}`")),
     }
 }
 
 /// The sender's id for a delivery: `deliveryIdHeader` when the webhook names
-/// one, else the scheme's own header, else a hash of the body, so identical
+/// one, else the scheme's own id (a header, or Slack's `event_id` in the
+/// body, which its retries share), else a hash of the body, so identical
 /// bodies count as one delivery (§5.6; Warp's order).
 pub fn delivery_key(id_header: Option<&str>, scheme: Option<&str>, headers: &Headers, body: &[u8]) -> String {
     let own = match scheme {
-        Some("github") => headers.get("x-github-delivery"),
-        Some("standard-webhooks") => headers.get("webhook-id").or_else(|| headers.get("svix-id")),
+        Some("github") => headers.get("x-github-delivery").map(String::from),
+        Some("standard-webhooks") => headers
+            .get("webhook-id")
+            .or_else(|| headers.get("svix-id"))
+            .map(String::from),
+        Some("slack") => serde_json::from_slice::<serde_json::Value>(body)
+            .ok()
+            .and_then(|v| v["event_id"].as_str().map(String::from)),
         _ => None,
     };
-    match id_header.and_then(|h| headers.get(h)).or(own) {
+    match id_header.and_then(|h| headers.get(h)).map(String::from).or(own) {
         Some(id) if !id.trim().is_empty() => id.trim().to_string(),
         _ => format!("sha256:{}", hex(&Sha256::digest(body))),
     }
@@ -211,6 +239,19 @@ mod tests {
             ("webhook-signature", &format!("v1,{sig}")),
         ]);
         assert!(verify("standard-webhooks", secret, &Headers(&old), body).is_err());
+    }
+
+    #[test]
+    fn slack_signature() {
+        let ts = jiff::Timestamp::now().as_second().to_string();
+        let body = br#"{"type":"event_callback","event_id":"Ev1"}"#;
+        let sig = format!("v0={}", hex(&hmac_sha256(b"shh", &[b"v0:", ts.as_bytes(), b":", body])));
+        let ok = h(&[("x-slack-request-timestamp", &ts), ("x-slack-signature", &sig)]);
+        assert!(verify("slack", "shh", &Headers(&ok), body).is_ok());
+        assert!(verify("slack", "nope", &Headers(&ok), body).is_err());
+        let old = h(&[("x-slack-request-timestamp", "1000"), ("x-slack-signature", &sig)]);
+        assert!(verify("slack", "shh", &Headers(&old), body).is_err());
+        assert_eq!(delivery_key(None, Some("slack"), &Headers(&ok), body), "Ev1");
     }
 
     #[test]

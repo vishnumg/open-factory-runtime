@@ -21,6 +21,8 @@ serde_json.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
+axum.workspace = true
+ofr-integration-slack.workspace = true
 futures.workspace = true
 ofr-client.workspace = true
 ofr-core.workspace = true

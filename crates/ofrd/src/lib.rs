@@ -17,13 +17,13 @@ use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{Context, anyhow};
-use ofr_core::{Adapters, Forge, Harness, Runtime, RuntimeConfig, Secrets};
+use ofr_core::{Adapters, Forge, Harness, Integration, Runtime, RuntimeConfig, Secrets};
 use ofr_ofs::model::InstanceShape;
 
 pub use config::Config;
 
 /// Build the runtime from a config: SQLite store, env secrets, Docker runner,
-/// the claude-code harness and the GitHub forge.
+/// the claude-code harness, the GitHub forge and the Slack integration.
 pub async fn runtime(config: &Config) -> anyhow::Result<Runtime> {
     let data = config.data_dir();
     let store = ofr_store_sqlite::SqliteStore::open(&data.join("ofr.db"), &data.join("blobs"))?;
@@ -62,6 +62,10 @@ pub async fn runtime(config: &Config) -> anyhow::Result<Runtime> {
             runner: Arc::new(runner),
             harnesses,
             forges,
+            integrations: HashMap::from([(
+                ofr_integration_slack::INTEGRATION_TYPE.to_string(),
+                Arc::new(ofr_integration_slack::Slack::default()) as Arc<dyn Integration>,
+            )]),
         },
         rc,
     )

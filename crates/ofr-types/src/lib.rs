@@ -301,6 +301,24 @@ pub struct TriggerView {
     /// Who fired the automation by hand.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fired_by: Option<String>,
+    /// The conversation the event came from, such as a Slack thread. The task
+    /// talks there: it posts its questions and result, and takes answers from replies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread: Option<ThreadRef>,
+}
+
+/// A thread in an integration's conversation (`integrations`, ofr's choice).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadRef {
+    /// The integration's `type`, such as `slack`.
+    pub integration: String,
+    /// The conversation, such as a Slack channel id.
+    pub channel: String,
+    /// The thread's first message, such as its Slack `ts`.
+    pub thread: String,
+    /// The message the event was about, which ofr reacts to.
+    pub message: String,
 }
 
 impl fmt::Display for TriggerView {
@@ -387,7 +405,7 @@ pub struct DeliveryView {
     /// ofr's id for the delivery.
     pub id: String,
     pub factory: String,
-    /// Where it arrived: `webhooks/<name>` or `forges/github`.
+    /// Where it arrived: `webhooks/<name>`, `forges/github` or `integrations/slack`.
     pub source: String,
     pub received_at: Timestamp,
     /// The sender's delivery id, or a hash of the body; duplicates share it.

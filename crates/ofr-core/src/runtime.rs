@@ -60,6 +60,8 @@ pub struct Adapters {
     pub harnesses: HashMap<String, Arc<dyn Harness>>,
     /// Code forges by `codeForge` name, lowercase, such as `github`.
     pub forges: HashMap<String, Arc<dyn Forge>>,
+    /// Integrations by `integrations[].type`, such as `slack`.
+    pub integrations: HashMap<String, Arc<dyn Integration>>,
 }
 
 /// An error a caller of the Runtime can act on.
@@ -97,6 +99,24 @@ impl From<anyhow::Error> for RuntimeError {
 pub(crate) struct LoadedFactory {
     pub view: FactoryView,
     pub factory: ofr_ofs::Factory,
+    /// Each automation's triggers, with names in alias keys (such as Slack's
+    /// `channels`) replaced by the ids they were looked up as.
+    pub triggers: HashMap<String, Vec<ofr_ofs::model::Trigger>>,
+}
+
+impl LoadedFactory {
+    pub fn new(view: FactoryView, factory: ofr_ofs::Factory) -> Self {
+        let triggers = factory
+            .automations
+            .iter()
+            .map(|(n, a)| (n.clone(), a.file.triggers.clone()))
+            .collect();
+        Self {
+            view,
+            factory,
+            triggers,
+        }
+    }
 }
 
 /// One task in progress.
@@ -127,6 +147,8 @@ pub(crate) struct TaskCtx {
     journal_sandboxes: Mutex<Vec<String>>,
     /// Turns and sandbox preparations in progress, which a stop interrupts.
     active: AtomicUsize,
+    /// The thread the task talks in, when it started in one.
+    pub outbox: Option<crate::conversation::Outbox>,
     /// The task's flow, aborted when ofrd stops while the task waits.
     flow: Mutex<Option<tokio::task::AbortHandle>>,
 }
@@ -210,7 +232,9 @@ pub(crate) struct Inner {
     /// Wakes the scheduler when factories change.
     pub schedule_wake: tokio::sync::Notify,
     /// Serializes a delivery's duplicate check with its record.
-    pub ingress_lock: Mutex<()>,
+    pub ingress_lock: tokio::sync::Mutex<()>,
+    /// Live tasks by the thread they started in: factory, channel, thread.
+    pub threads: Mutex<HashMap<(String, String, String), Vec<TaskId>>>,
     tasks: Mutex<HashMap<TaskId, Arc<TaskCtx>>>,
     /// Serializes record-then-broadcast so sequence order is broadcast order.
     activity_lock: Mutex<()>,
@@ -224,6 +248,13 @@ pub(crate) struct Inner {
     /// those tasks use are not removed before.
     recovered: std::sync::atomic::AtomicBool,
     me: Weak<Inner>,
+}
+
+impl Inner {
+    /// A live task.
+    pub(crate) fn task_ctx(&self, id: TaskId) -> Option<Arc<TaskCtx>> {
+        self.tasks.lock().unwrap().get(&id).cloned()
+    }
 }
 
 /// The ofr runtime. Cheap to clone.
@@ -271,7 +302,8 @@ impl Runtime {
             factories: RwLock::new(HashMap::new()),
             schedules: Mutex::new(HashMap::new()),
             schedule_wake: tokio::sync::Notify::new(),
-            ingress_lock: Mutex::new(()),
+            ingress_lock: tokio::sync::Mutex::new(()),
+            threads: Mutex::new(HashMap::new()),
             tasks: Mutex::new(HashMap::new()),
             activity_lock: Mutex::new(()),
             bus,
@@ -283,7 +315,7 @@ impl Runtime {
         });
         let rt = Self { inner };
         for view in rt.inner.adapters.store.factories()? {
-            if let Err(e) = rt.load(&view.path, Some(view.added_at)) {
+            if let Err(e) = rt.load(&view.path, Some(view.added_at), false).await {
                 tracing::warn!(factory = %view.name, error = %e, "factory not loaded");
             }
         }
@@ -335,11 +367,14 @@ impl Runtime {
     }
 
     /// Add a factory from a path, or refresh it if that path is already added.
-    pub fn add_factory(&self, path: &str) -> Result<FactoryView, RuntimeError> {
-        self.load(path, None)
+    pub async fn add_factory(&self, path: &str) -> Result<FactoryView, RuntimeError> {
+        self.load(path, None, true).await
     }
 
-    fn load(&self, path: &str, added_at: Option<Timestamp>) -> Result<FactoryView, RuntimeError> {
+    /// Load a factory. `strict` refuses it when a name in an alias key cannot
+    /// be looked up; ofrd reloading its factories at start only warns, and
+    /// those triggers never match.
+    async fn load(&self, path: &str, added_at: Option<Timestamp>, strict: bool) -> Result<FactoryView, RuntimeError> {
         let root = std::path::absolute(path).map_err(|e| RuntimeError::Invalid(format!("{path}: {e}")))?;
         let report = ofr_ofs::load(&root).map_err(|e| RuntimeError::Invalid(e.to_string()))?;
         if report.errors() > 0 || report.factory.is_none() {
@@ -366,6 +401,17 @@ impl Runtime {
                 diagnostics: catalog.iter().map(|d| d.to_string()).collect(),
             });
         }
+        let triggers = self
+            .look_up_aliases(&factory, strict)
+            .await
+            .map_err(|d| RuntimeError::Refused {
+                message: format!(
+                    "the factory at {} has {} name(s) ofr could not look up",
+                    root.display(),
+                    d.len()
+                ),
+                diagnostics: d.iter().map(|d| d.to_string()).collect(),
+            })?;
         // Tasks run from a copy of the factory as it was added, so an edit on
         // disk reaches only tasks started after the factory is added again,
         // and a task ofrd recovers after a restart runs the factory it started with.
@@ -399,13 +445,9 @@ impl Runtime {
             .unwrap_or_else(Timestamp::now);
         let view = view_of(&factory, root_str, added_at);
         self.inner.adapters.store.put_factory(&view)?;
-        factories.insert(
-            view.name.clone(),
-            Arc::new(LoadedFactory {
-                view: view.clone(),
-                factory,
-            }),
-        );
+        let mut loaded = LoadedFactory::new(view.clone(), factory);
+        loaded.triggers = triggers;
+        factories.insert(view.name.clone(), Arc::new(loaded));
         drop(factories);
         drop(_copies);
         self.inner.prune_copies();
@@ -500,12 +542,15 @@ impl Runtime {
         };
         store.put_recovery(task_id, &serde_json::to_value(&recovery).map_err(anyhow::Error::from)?)?;
 
+        let thread = request.trigger.as_ref().and_then(|t| t.thread.clone());
         let ctx = new_ctx(
+            &self.inner,
             task_id,
             loaded.clone(),
             request.launch_repos,
             request.root_spec,
             request.payload,
+            thread,
         );
         self.inner.tasks.lock().unwrap().insert(task_id, ctx.clone());
         emit(
@@ -560,7 +605,7 @@ impl Runtime {
                 task.created_at,
             ),
         };
-        let loaded = Arc::new(LoadedFactory { view, factory });
+        let loaded = Arc::new(LoadedFactory::new(view, factory));
         let root_spec = task
             .trigger
             .as_ref()
@@ -574,7 +619,16 @@ impl Runtime {
             .ok_or("it has no root run")?;
         let steps = journal(store.as_ref(), id).map_err(|e| format!("its journal is unreadable: {e:#}"))?;
 
-        let ctx = new_ctx(id, loaded, recovery.launch_repos, root_spec, recovery.payload);
+        let thread = task.trigger.as_ref().and_then(|t| t.thread.clone());
+        let ctx = new_ctx(
+            &self.inner,
+            id,
+            loaded,
+            recovery.launch_repos,
+            root_spec,
+            recovery.payload,
+            thread,
+        );
         *ctx.journal_sandboxes.lock().unwrap() = crate::journal::sandboxes(steps.iter().map(|(_, s)| s));
         for q in task.questions.iter().filter(|q| q.is_open()) {
             let (tx, rx) = tokio::sync::oneshot::channel();
@@ -841,13 +895,33 @@ fn plan(
 }
 
 fn new_ctx(
+    inner: &Inner,
     id: TaskId,
     factory: Arc<LoadedFactory>,
     launch_repos: Vec<ofr_ofs::ResolvedRepo>,
     root_spec: Option<RunSpec>,
     payload: Option<Value>,
+    thread: Option<ofr_types::ThreadRef>,
 ) -> Arc<TaskCtx> {
+    let outbox = thread.and_then(|t| {
+        crate::conversation::Outbox::open(
+            &inner.adapters.integrations,
+            inner.adapters.secrets.clone(),
+            inner.adapters.store.clone(),
+            id,
+            t,
+        )
+    });
+    if let Some(o) = &outbox {
+        let key = (
+            factory.view.name.clone(),
+            o.thread.channel.clone(),
+            o.thread.thread.clone(),
+        );
+        inner.threads.lock().unwrap().entry(key).or_default().push(id);
+    }
     Arc::new(TaskCtx {
+        outbox,
         id,
         factory,
         cancel: CancellationToken::new(),
@@ -895,6 +969,20 @@ fn spawn_flow(inner: &Arc<Inner>, ctx: Arc<TaskCtx>, root: RunView, entry: Optio
             let _ = inner.adapters.store.put_task(&task);
         }
         ctx.cancel.cancel();
+        if let Some(o) = &ctx.outbox {
+            let key = (
+                ctx.factory.view.name.clone(),
+                o.thread.channel.clone(),
+                o.thread.thread.clone(),
+            );
+            let mut threads = inner.threads.lock().unwrap();
+            if let Some(ids) = threads.get_mut(&key) {
+                ids.retain(|id| *id != ctx.id);
+                if ids.is_empty() {
+                    threads.remove(&key);
+                }
+            }
+        }
         release_sandboxes(&inner, &ctx).await;
         inner.tasks.lock().unwrap().remove(&ctx.id);
         inner.prune_copies();
@@ -1057,6 +1145,9 @@ pub(crate) fn emit(inner: &Inner, ctx: &TaskCtx, run: Option<RunId>, kind: Activ
     if let Err(e) = inner.adapters.store.append_activity(&mut a) {
         tracing::error!(error = %format!("{e:#}"), "could not record activity");
         return;
+    }
+    if let Some(o) = &ctx.outbox {
+        o.on(&a.kind);
     }
     let _ = inner.bus.send(a);
 }

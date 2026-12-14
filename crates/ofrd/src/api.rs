@@ -136,7 +136,7 @@ async fn factories(State(rt): State<Runtime>) -> Json<Vec<ofr_types::FactoryView
 }
 
 async fn add_factory(State(rt): State<Runtime>, Json(body): Json<AddFactory>) -> ApiResult<ofr_types::FactoryView> {
-    Ok(Json(rt.add_factory(&body.path)?))
+    Ok(Json(rt.add_factory(&body.path).await?))
 }
 
 async fn factory(State(rt): State<Runtime>, Path(f): Path<String>) -> ApiResult<ofr_types::FactoryView> {

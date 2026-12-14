@@ -19,6 +19,7 @@ pub fn router(rt: Runtime) -> Router {
         .route("/hooks/{f}/webhooks/{name}", post(webhook))
         .route("/hooks/{f}/webhooks/{name}/{token}", post(webhook_with_token))
         .route("/hooks/{f}/forges/github", post(github))
+        .route("/hooks/{f}/integrations/slack", post(slack))
         // Bodies a little over the limit still reach core, which records the 413.
         .layer(DefaultBodyLimit::max(4 * MAX_BODY))
         .with_state(rt)
@@ -30,8 +31,8 @@ fn headers(h: &HeaderMap) -> Vec<(String, String)> {
         .collect()
 }
 
-fn receive(rt: &Runtime, req: IngressRequest) -> Response {
-    let r = rt.receive(req);
+async fn receive(rt: &Runtime, req: IngressRequest) -> Response {
+    let r = rt.receive(req).await;
     let status = StatusCode::from_u16(r.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     (status, Json(r.body)).into_response()
 }
@@ -52,6 +53,7 @@ async fn webhook(
             body: body.to_vec(),
         },
     )
+    .await
 }
 
 async fn webhook_with_token(
@@ -70,6 +72,7 @@ async fn webhook_with_token(
             body: body.to_vec(),
         },
     )
+    .await
 }
 
 async fn github(State(rt): State<Runtime>, Path(f): Path<String>, h: HeaderMap, body: Bytes) -> Response {
@@ -83,4 +86,19 @@ async fn github(State(rt): State<Runtime>, Path(f): Path<String>, h: HeaderMap, 
             body: body.to_vec(),
         },
     )
+    .await
+}
+
+async fn slack(State(rt): State<Runtime>, Path(f): Path<String>, h: HeaderMap, body: Bytes) -> Response {
+    receive(
+        &rt,
+        IngressRequest {
+            factory: f,
+            source: Source::Slack,
+            path_token: None,
+            headers: headers(&h),
+            body: body.to_vec(),
+        },
+    )
+    .await
 }

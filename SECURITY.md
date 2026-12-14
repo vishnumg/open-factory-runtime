@@ -30,7 +30,7 @@ The ingress listener is off unless `ingress_listen` is set. It is a separate TCP
 listener that serves only `POST /hooks/...`, so nothing on it reaches the `/v1`
 API. Every delivery is authenticated before its body is read: a bearer token or
 URL token compared in constant time, or a signature checked with HMAC-SHA256
-(`github`, `standard-webhooks`, whose timestamps must be within five minutes).
+(`github`; `standard-webhooks` and `slack`, whose timestamps must be within five minutes).
 Secrets come from `ofrd`'s environment and never appear in the delivery records.
 Unknown and disabled webhooks answer 404, so the listener does not say which
 exist. Bodies over 256 KB are refused. A URL token is a credential: rotate it if
@@ -76,10 +76,21 @@ working when the run ends. A run can only spawn workers that its factory's
 they name edges and open gates, and ofrd checks both against the blueprint and
 starts every child run itself.
 
+## Slack
+
+Slack's events are verified with the factory's `SLACK_SIGNING_SECRET` before
+anything reads them. `SLACK_BOT_TOKEN` is used by `ofrd` only, to post in a task's
+thread, react, read the thread for the payload and look names up; it is never
+given to a run unless the factory also passes it to an agent. Thread messages in
+the payload are untrusted, like any other payload.
+
 ## Gate answers
 
-Gates and questions are answered only through the `/v1` API: the owner-only socket,
-or the TCP listener with its token. The `by` an answer records is the name the caller
+Gates and questions are answered through the `/v1` API (the owner-only socket,
+or the TCP listener with its token), and, for a task started in a Slack thread,
+by a reply in that thread. Anyone who can post in that thread can answer; the
+Slack user id is recorded. Keep factories with gates that matter in channels
+whose members you trust, until per-factory approvers exist. The `by` an answer records is the name the caller
 gives (`ofr answer --by`, else `$USER`), a label rather than authentication, since
 anyone who can use the API is the owner.
 An answer is passed to the agent as a message, like any other untrusted text.
@@ -103,5 +114,5 @@ by the runner is planned for phase 4.
 
 ## Untrusted input
 
-Prompts, and later webhook and integration payloads, are untrusted text. ofr passes
+Prompts, webhook and integration payloads, and gate answers from Slack are untrusted text. ofr passes
 them to the agent as data and never interprets them as commands.

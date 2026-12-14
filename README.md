@@ -10,8 +10,8 @@ Phase 2 is under way: the `ofrd` daemon runs a factory's blueprint end to end
 its own local Docker sandbox, and `ofr run` streams what happens. Phase 3 has
 begun: each run's repositories are cloned into its workspace before it starts,
 automations (§5.4) start tasks on their own, from cron schedules, custom
-webhooks (§5.6) and GitHub events, and tasks waiting for a person outlive a
-restart of `ofrd`. Network policy arrives in a later phase;
+webhooks (§5.6), GitHub events and Slack, a task started in a Slack thread asks
+and reports there, and tasks waiting for a person outlive a restart of `ofrd`. Network policy arrives in a later phase;
 until then ofr refuses or says so (see below).
 
 ## Use it
@@ -124,6 +124,7 @@ its triggers fires, at its `worker` (the foreman when omitted) or its blueprint
 | `schedule` | `cron_fired` | none; `schedule.cron` is five fields in UTC, `@daily` and the other descriptors, or `@every 1h` (at least a minute) |
 | `webhook` | `received` | `webhook_ids: [<name>]` (exactly one `webhooks/<name>.yaml`, required), `payload` |
 | `github` | `issue_created`, `issue_labeled`, `issue_commented`, `pull_request_commented`, `pull_request_opened`, `pull_request_review_submitted`, `push`, `check_suite_completed`, `workflow_run_completed` | `repos`, `labels`, `authors`, `keywords`, `base_branches`, `branches`, `conclusions`, `workflows`, `review_states`, `skip_bots`, each on the events where it makes sense |
+| `slack` | `app_mention`, `message_dm` (legacy `message_im`, `message_mpim`), `message_posted`, `reaction_added`, `member_joined_channel` | `channel_ids`, `user_ids`, `keywords`; `emojis` and `item_user_ids` on `reaction_added`; by name, `channels`, `users` and `itemUsers` |
 
 ```yaml
 # automations/ci-failure/automation.md
@@ -165,6 +166,61 @@ token as one more path segment for `authMode: url-token`. For GitHub events, add
 a webhook to the repository or organization with the URL
 `/hooks/<factory>/forges/github`, content type `application/json`, and a secret
 that is the value of the factory's `GITHUB_WEBHOOK_SECRET` secret.
+
+### Slack
+
+A factory talks to Slack through its `slack` integration. A mention, a DM, a
+channel message, a reaction or a join starts work only through an automation,
+and a task started that way talks in the message's thread: it reacts 👀, posts
+each gate and question, takes a reply in the thread as the answer (with several
+questions open, the reply starts with the gate's name, `approval: yes`), and
+posts its result with ✅, or why it ended with ❌. The Slack user who replied is
+recorded as the answerer. A reply after the task ended starts nothing unless an
+automation matches it, and tasks started anywhere else post nothing to Slack.
+
+```yaml
+# factory.yaml
+integrations:
+  - type: slack
+secrets: [SLACK_SIGNING_SECRET, SLACK_BOT_TOKEN]
+
+# automations/slack-mention/automation.md
+---
+triggers:
+  - provider: slack
+    event: app_mention
+    filter:
+      channels: ["#ofr"]        # looked up when the factory is added; or channel_ids: [C0123456789]
+---
+Someone asked for help in Slack. Their message and the thread are in the event payload.
+```
+
+Create the Slack app from this manifest (api.slack.com/apps, "From an app
+manifest"), install it, and set `SLACK_BOT_TOKEN` to its bot token and
+`SLACK_SIGNING_SECRET` to its signing secret in `ofrd`'s environment. Slack
+checks the URL when you save it, so `ofrd` must be running with the factory added.
+
+```yaml
+display_information:
+  name: ofr
+features:
+  bot_user:
+    display_name: ofr
+    always_online: true
+oauth_config:
+  scopes:
+    bot: [app_mentions:read, channels:history, channels:read, groups:history, groups:read,
+          im:history, mpim:history, chat:write, reactions:read, reactions:write,
+          users:read, users:read.email]
+settings:
+  event_subscriptions:
+    request_url: https://ofr.example.com/hooks/<factory>/integrations/slack
+    bot_events: [app_mention, message.channels, message.groups, message.im, message.mpim,
+                 reaction_added, member_joined_channel]
+```
+
+The `message.*` events carry the thread replies that answer gates; leave out
+the ones whose conversations the app should not read.
 
 What a run needs on the machine: Docker, and the `claude` binary (it is mounted
 read-only into the sandbox, so the image needs no install). claude's sign-in
@@ -344,6 +400,29 @@ Running choices (phase 2):
   the last 50 deliveries per webhook, without their bodies. GitHub deliveries are
   verified with the factory's `GITHUB_WEBHOOK_SECRET` secret, which factory.yaml
   must declare when an automation has a `github` trigger.
+- **Slack** (the spec names `integrations` and leaves Slack's events to the
+  runtime, §5.4; Warp's Slack where it is silent):
+  - Slack's Events API reaches the ingress at `/hooks/<factory>/integrations/slack`,
+    which answers 404 unless factory.yaml has `integrations: [{type: slack}]`.
+    `slack` is one more signature scheme (Slack's `v0`, timestamps within five
+    minutes), verified with the factory's `SLACK_SIGNING_SECRET`; its retries share
+    an `event_id`, which is the delivery's identity. Slack's URL check is answered.
+  - A `slack` trigger needs the integration and both secrets declared. Names in
+    `channels` (with or without `#`), `users` and `itemUsers` (user name or email)
+    must resolve to exactly one Slack object, through `SLACK_BOT_TOKEN`, when the
+    factory is added. When `ofrd` restarts and a name cannot be looked up, the
+    trigger never matches until the factory is added again.
+  - `keywords` matches the message's visible text, blocks and attachments
+    included, ignoring case; for a reaction, the reacted message's. `emojis`
+    ignores colons and skin tones. Edits and deletions are not new messages.
+    The app's own posts and reactions never match.
+  - Mentions start work only through automations; there is no hidden default.
+    The event's payload adds `thread`: the thread's messages, from
+    `conversations.replies`.
+  - The thread is kept on the task's trigger, so a task recovered after a restart
+    still answers there. Anyone who can reply in the thread can answer, recorded
+    as `slack:<user id>`; per-factory approvers are on the later list. An answer
+    given with `ofr answer` is posted in the thread too.
 - **Restart recovery** (the spec and Warp's docs are silent, beyond Warp ending
   an infrastructure-killed task as ERROR, not retryable):
   - Each task keeps a journal of the steps whose outcome came from outside:
@@ -378,7 +457,7 @@ all non-platform egress.
 | `crates/ofr-ofs` | The library: load (§2, §3), validate (schemas, §5), resolve (§4), and the starter factory as data |
 | `crates/ofr-types` | The `/v1` API contract: ids, run states, activity, request and response bodies |
 | `crates/ofr-core` | The runtime: tasks, runs, the blueprint walk with gates, the built-in orchestrator, the per-run MCP control server, automations with their event catalogs, schedules and webhook authentication, restart recovery with each task's journal, and the adapter traits |
-| `crates/ofr-store-sqlite`, `ofr-secrets-env`, `ofr-runner-docker`, `ofr-harness-claude-cli`, `ofr-forge-github` | The first adapters |
+| `crates/ofr-store-sqlite`, `ofr-secrets-env`, `ofr-runner-docker`, `ofr-harness-claude-cli`, `ofr-forge-github`, `ofr-integration-slack` | The first adapters |
 | `crates/ofrd` | The daemon, its `/v1` server and its ingress listener |
 | `crates/ofr-client` | The `/v1` client the CLI uses |
 | `crates/ofr` | The `ofr` command line |

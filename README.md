@@ -18,6 +18,7 @@ until then ofr refuses or says so (see below).
 
 ```sh
 cargo install --path crates/ofr
+cargo install --path crates/ofrd   # one --path per command; stop a running ofrd first
 
 ofr init my-factory        # write a starter factory
 ofr validate my-factory    # check it against the spec

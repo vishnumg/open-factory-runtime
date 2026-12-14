@@ -23,6 +23,7 @@ mod automations;
 mod blueprint;
 mod control;
 mod conversation;
+mod files;
 pub mod ingress;
 mod journal;
 mod runtime;

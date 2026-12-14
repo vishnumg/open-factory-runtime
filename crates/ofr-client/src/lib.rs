@@ -16,8 +16,9 @@ use hyper::body::Incoming;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use ofr_types::{
-    Activity, AddFactory, Answer, AutomationView, DeliveryView, ErrorBody, FactoryView, FireAutomation, QuestionView,
-    RunState, SubmitTask, TaskView, VersionView,
+    Activity, AddFactory, Answer, AutomationView, DeliveryView, ErrorBody, FactoryChanges, FactoryConfig,
+    FactoryFileContent, FactoryFileView, FactoryView, FireAutomation, InitFactory, QuestionView, RunState,
+    SecretStatus, SubmitTask, TaskView, VersionView,
 };
 use serde::de::DeserializeOwned;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -303,9 +304,72 @@ impl Client {
         self.call(
             Method::POST,
             "/v1/factories",
-            Self::json(&AddFactory { path: path.into() }),
+            Self::json(&AddFactory {
+                path: path.into(),
+                init: None,
+            }),
         )
         .await
+    }
+
+    /// `POST /v1/factories` with `init`: write the starter factory into an
+    /// empty or missing directory on ofrd's machine, and add it.
+    pub async fn new_factory(&self, path: &str, name: &str) -> Result<FactoryView> {
+        self.call(
+            Method::POST,
+            "/v1/factories",
+            Self::json(&AddFactory {
+                path: path.into(),
+                init: Some(InitFactory { name: name.into() }),
+            }),
+        )
+        .await
+    }
+
+    /// `DELETE /v1/factories/{f}`: stop hosting a factory; its files stay.
+    pub async fn remove_factory(&self, name: &str) -> Result<FactoryView> {
+        self.call(Method::DELETE, &format!("/v1/factories/{}", encode(name)), None)
+            .await
+    }
+
+    /// `GET /v1/factories/{f}/files`
+    pub async fn factory_files(&self, name: &str) -> Result<Vec<FactoryFileView>> {
+        self.call(Method::GET, &format!("/v1/factories/{}/files", encode(name)), None)
+            .await
+    }
+
+    /// `GET /v1/factories/{f}/files/{path}`
+    pub async fn factory_file(&self, name: &str, path: &str) -> Result<FactoryFileContent> {
+        let path: Vec<String> = path.split('/').map(encode).collect();
+        self.call(
+            Method::GET,
+            &format!("/v1/factories/{}/files/{}", encode(name), path.join("/")),
+            None,
+        )
+        .await
+    }
+
+    /// `POST /v1/factories/{f}/changes`: write and delete files together, if
+    /// the factory as changed is valid.
+    pub async fn change_factory(&self, name: &str, changes: &FactoryChanges) -> Result<FactoryView> {
+        self.call(
+            Method::POST,
+            &format!("/v1/factories/{}/changes", encode(name)),
+            Self::json(changes),
+        )
+        .await
+    }
+
+    /// `GET /v1/factories/{f}/secrets`
+    pub async fn factory_secrets(&self, name: &str) -> Result<Vec<SecretStatus>> {
+        self.call(Method::GET, &format!("/v1/factories/{}/secrets", encode(name)), None)
+            .await
+    }
+
+    /// `GET /v1/factories/{f}/config`
+    pub async fn factory_config(&self, name: &str) -> Result<FactoryConfig> {
+        self.call(Method::GET, &format!("/v1/factories/{}/config", encode(name)), None)
+            .await
     }
 
     /// `GET /v1/factories/{f}`

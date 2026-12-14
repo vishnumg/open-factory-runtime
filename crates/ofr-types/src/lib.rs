@@ -179,10 +179,95 @@ impl fmt::Display for Target {
 }
 
 /// `POST /v1/factories`: add a factory from a path on the daemon's machine.
+/// With `init`, ofrd first writes the starter factory (`ofr init`'s files)
+/// into that directory, which must be empty or missing.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AddFactory {
     pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub init: Option<InitFactory>,
+}
+
+/// The starter factory to write before adding it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InitFactory {
+    /// The new factory's `name`.
+    pub name: String,
+}
+
+/// `GET /v1/factories/{f}/files`: one file of the factory's tree (§2), as
+/// ofrd reads it from the factory's directory now.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FactoryFileView {
+    /// Relative to the factory root, with `/` between parts.
+    pub path: String,
+    pub size: u64,
+    /// Hex SHA-256 of the file's bytes: the `base` of a later change.
+    pub sha256: String,
+}
+
+/// `GET /v1/factories/{f}/files/{path}`: a file's text.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FactoryFileContent {
+    pub path: String,
+    pub content: String,
+    pub sha256: String,
+}
+
+/// `POST /v1/factories/{f}/changes`: files to write and delete in the
+/// factory's directory, applied together only if the factory as changed is
+/// valid, then reloaded.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FactoryChanges {
+    #[serde(default)]
+    pub writes: Vec<FileWrite>,
+    #[serde(default)]
+    pub deletes: Vec<FileDelete>,
+    /// Who made the change, for ofrd's log.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
+}
+
+/// Write a file. `base` is the SHA-256 of the file as the writer read it;
+/// absent means the file must not exist yet.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileWrite {
+    pub path: String,
+    pub content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
+}
+
+/// Delete a file, as the deleter read it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileDelete {
+    pub path: String,
+    pub base: String,
+}
+
+/// `GET /v1/factories/{f}/secrets`: a secret factory.yaml declares, and
+/// whether ofrd's secret store has a value for it. Never the value.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SecretStatus {
+    pub name: String,
+    pub set: bool,
+}
+
+/// `GET /v1/factories/{f}/config`: factory.yaml as parsed, and the resolved
+/// factory `ofr config --json` prints (every run spec, with origins).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FactoryConfig {
+    pub manifest: Value,
+    pub resolved: Value,
 }
 
 /// `POST /v1/factories/{f}/tasks`: a manual trigger, a target and a prompt,

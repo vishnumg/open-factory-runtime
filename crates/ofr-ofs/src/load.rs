@@ -170,6 +170,12 @@ impl Factory {
         self.manifest.as_ref().expect("a valid factory has a manifest")
     }
 
+    /// A YAML file of the tree (or a Markdown file's frontmatter) as parsed,
+    /// such as `factory.yaml`, by its path relative to the root.
+    pub fn document(&self, file: &str) -> Option<&serde_json::Value> {
+        self.sources.get(file).map(|s| &s.doc.value)
+    }
+
     /// The foreman worker (exactly one in a valid factory).
     pub fn foreman(&self) -> Option<&Worker> {
         self.workers.values().find(|w| w.role() == WorkerRole::Foreman)

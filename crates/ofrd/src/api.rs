@@ -10,7 +10,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures::{Stream, StreamExt};
 use ofr_core::{ActivityFilter, Runtime, RuntimeError};
-use ofr_types::{API_VERSION, AddFactory, ErrorBody, SubmitTask, VersionView};
+use ofr_types::{API_VERSION, AddFactory, Answer, ErrorBody, QuestionView, SubmitTask, VersionView};
 use serde::Deserialize;
 
 /// The router for the control socket.
@@ -21,6 +21,8 @@ pub fn router(rt: Runtime) -> Router {
         .route("/v1/factories/{f}", get(factory))
         .route("/v1/factories/{f}/tasks", post(submit))
         .route("/v1/tasks/{id}", get(task).delete(cancel))
+        .route("/v1/tasks/{id}/gates/{stage}/{gate}", post(answer_gate))
+        .route("/v1/tasks/{id}/stages/{stage}/decision", post(answer_decision))
         .route("/v1/activity", get(activity))
         .with_state(rt)
 }
@@ -92,6 +94,22 @@ async fn task(State(rt): State<Runtime>, Path(id): Path<String>) -> ApiResult<of
 
 async fn cancel(State(rt): State<Runtime>, Path(id): Path<String>) -> ApiResult<ofr_types::TaskView> {
     Ok(Json(rt.cancel(&id)?))
+}
+
+async fn answer_gate(
+    State(rt): State<Runtime>,
+    Path((id, stage, gate)): Path<(String, String, String)>,
+    Json(body): Json<Answer>,
+) -> ApiResult<QuestionView> {
+    Ok(Json(rt.answer(&id, &stage, Some(&gate), body)?))
+}
+
+async fn answer_decision(
+    State(rt): State<Runtime>,
+    Path((id, stage)): Path<(String, String)>,
+    Json(body): Json<Answer>,
+) -> ApiResult<QuestionView> {
+    Ok(Json(rt.answer(&id, &stage, None, body)?))
 }
 
 #[derive(Debug, Deserialize)]

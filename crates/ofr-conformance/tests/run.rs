@@ -1,4 +1,5 @@
-//! Execution conformance cases for the first slice of phase 2.
+//! Execution conformance cases for phase 2: worker runs, spawn_worker, and
+//! blueprints with stages, edges, gates and nested scopes.
 //!
 //! Each case writes a factory, runs it through ofrd's `/v1` API on a Unix
 //! socket, with real Docker containers and a stub harness that speaks claude's
@@ -16,7 +17,7 @@ use std::time::Duration;
 use futures::StreamExt;
 use ofr_client::{ActivityQuery, Client};
 use ofr_core::{Adapters, Harness, Runtime, RuntimeConfig};
-use ofr_types::{Activity, ActivityKind, RunState, SubmitTask, Target, TaskView};
+use ofr_types::{Activity, ActivityKind, Answer, RunState, SubmitTask, Target, TaskView};
 
 /// The image cases run in. The stub is built on the host, so the image's glibc
 /// must be at least as new as the host's.
@@ -687,56 +688,568 @@ async fn a_run_without_a_claude_login_says_so() {
     ofrd.stop().await;
 }
 
-/// Targets this slice cannot run yet are refused at submit, not queued.
+/// A factory with a blueprint, from the YAML under `blueprint:`, and workers.
+fn with_blueprint(blueprint: &str, workers: &[&str]) -> tempfile::TempDir {
+    let mut files = vec![
+        (
+            "factory.yaml".to_string(),
+            manifest(&format!("blueprint:\n{blueprint}")),
+        ),
+        ("runners/box.yaml".to_string(), runner("")),
+        (
+            "workers/foreman/worker.md".to_string(),
+            worker("workerRole: foreman", "Foreman."),
+        ),
+    ];
+    for w in workers {
+        files.push((
+            format!("workers/{w}/worker.md"),
+            worker("description: works", "Worker."),
+        ));
+    }
+    let files: Vec<(&str, String)> = files.iter().map(|(p, t)| (p.as_str(), t.clone())).collect();
+    factory(&files)
+}
+
+async fn submit_to(client: &Client, dir: &Path, target: Target, prompt: &str) -> TaskView {
+    let f = client.add_factory(&dir.to_string_lossy()).await.unwrap();
+    client
+        .submit(
+            &f.name,
+            &SubmitTask {
+                target,
+                prompt: prompt.into(),
+            },
+        )
+        .await
+        .unwrap()
+}
+
+/// Activity of a task after `after`, until one item matches.
+async fn until(client: &Client, task: &TaskView, after: u64, done: impl Fn(&Activity) -> bool) -> Vec<Activity> {
+    let mut stream = Box::pin(
+        client
+            .activity(&ActivityQuery {
+                task: Some(task.id.to_string()),
+                after: Some(after),
+                ..Default::default()
+            })
+            .await
+            .unwrap(),
+    );
+    let mut seen = vec![];
+    let deadline = tokio::time::sleep(Duration::from_secs(120));
+    tokio::pin!(deadline);
+    loop {
+        tokio::select! {
+            item = stream.next() => {
+                let a = item.expect("stream ended").unwrap();
+                let stop = done(&a);
+                seen.push(a);
+                if stop { return seen; }
+            }
+            _ = &mut deadline => panic!("never happened; activity so far: {seen:#?}"),
+        }
+    }
+}
+
+fn is_question(a: &Activity) -> bool {
+    matches!(
+        a.kind,
+        ActivityKind::GateOpened { .. } | ActivityKind::DecisionAsked { .. }
+    )
+}
+
+fn answer(text: &str) -> Answer {
+    Answer {
+        answer: text.into(),
+        by: Some("tester".into()),
+    }
+}
+
+fn edges(activity: &[Activity]) -> Vec<String> {
+    activity
+        .iter()
+        .filter_map(|a| match &a.kind {
+            ActivityKind::StageFinished { stage, to, .. } => Some(format!("{stage}->{to}")),
+            _ => None,
+        })
+        .collect()
+}
+
+fn tool_errors(activity: &[Activity]) -> Vec<String> {
+    activity
+        .iter()
+        .filter_map(|a| match &a.kind {
+            ActivityKind::ToolResult {
+                output, is_error: true, ..
+            } => Some(output.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// §5.3: the foreman drives the root scope from `start` to `end`; a stage of
+/// another worker is a child run given the inputs the foreman wrote, its
+/// outputs come back for the edge choice, and a foreman stage runs inline in
+/// the same session. Edges the blueprint lacks are refused.
 #[tokio::test(flavor = "multi_thread")]
-async fn blueprint_targets_are_refused_for_now() {
+async fn a_blueprint_runs_from_start_to_end() {
     if !docker_available().await {
         return;
     }
     let ofrd = Ofrd::start(&[]).await;
-    let f = factory(&[
-        (
-            "factory.yaml",
-            manifest(
-                "blueprint:\n  worker: foreman\n  start:\n    to: only\n  stages:\n    only:\n      worker: helper\n      prompt: Do it.\n      to: end\n",
-            ),
-        ),
-        ("runners/box.yaml", runner("")),
-        ("workers/foreman/worker.md", worker("workerRole: foreman", "Foreman.")),
-        ("workers/helper/worker.md", worker("description: helps", "Helper.")),
-    ]);
-    let name = ofrd.client.add_factory(&f.path().to_string_lossy()).await.unwrap().name;
-    let err = ofrd
-        .client
-        .submit(
-            &name,
-            &SubmitTask {
-                target: Target::default(),
-                prompt: "go".into(),
-            },
-        )
+    let f = with_blueprint(
+        "  worker: foreman
+  start:
+    to: build
+  stages:
+    build:
+      worker: helper
+      outputs: The build.
+      prompt: |
+        say: finish: wrap | built v1
+      to:
+        - stage: wrap
+          when: The build worked.
+        - stage: build
+          when: It did not.
+    wrap:
+      worker: foreman
+      displayName: Wrap up
+      prompt: |
+        say: wrapping up
+        finish: end | all done
+      to: end
+",
+        &["helper"],
+    );
+    let task = submit_to(
+        &ofrd.client,
+        f.path(),
+        Target::default(),
+        "finish: end\nfinish: build\nfinish: build | | say: got the inputs",
+    )
+    .await;
+    let (task, activity) = finish(&ofrd.client, &task).await;
+    assert_eq!(task.state, RunState::Succeeded, "{activity:#?}");
+    assert_eq!(task.runs.len(), 2);
+    assert_eq!(task.runs[0].worker, "foreman");
+    assert_eq!(task.runs[0].result.as_deref(), Some("all done"));
+    assert_eq!(task.runs[1].worker, "helper");
+    assert_eq!(task.runs[1].state, RunState::Succeeded);
+    assert_eq!(task.runs[1].parent, Some(task.runs[0].id));
+    assert_eq!(task.runs[1].stage.as_deref(), Some("build"));
+    assert_eq!(task.stage.as_deref(), Some("wrap"));
+    assert_eq!(task.stage_display.as_deref(), Some("Wrap up"));
+    assert_eq!(edges(&activity), ["start->build", "build->wrap", "wrap->end"]);
+    let errors = tool_errors(&activity);
+    assert!(errors[0].contains("`end` is not an edge out of `start`"), "{errors:?}");
+    assert!(errors[1].contains("needs `inputs`"), "{errors:?}");
+    assert_eq!(
+        messages(&activity),
+        ["got the inputs", "finish: wrap | built v1", "wrapping up"]
+    );
+    // The inline stage ran in the foreman's run: one sandbox per run, two in all.
+    let sandboxes = activity
+        .iter()
+        .filter(|a| matches!(a.kind, ActivityKind::SandboxReady { .. }))
+        .count();
+    assert_eq!(sandboxes, 2);
+    let started: Vec<_> = activity
+        .iter()
+        .filter_map(|a| match &a.kind {
+            ActivityKind::StageStarted {
+                stage,
+                execution,
+                inputs,
+                ..
+            } => Some((stage.clone(), execution.clone(), inputs.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        started,
+        [
+            ("build".into(), "child-run".into(), Some("say: got the inputs".into())),
+            ("wrap".into(), "inline".into(), None)
+        ]
+    );
+    ofrd.stop().await;
+}
+
+/// §5.3 gates: a stage's worker opens a gate, its run and the task are BLOCKED
+/// until a person answers through the API, the answer goes back into the same
+/// session, and edges branch on it. A later visit of a stage continues the
+/// worker's child run (Warp), so implement and review loop in two sessions.
+#[tokio::test(flavor = "multi_thread")]
+async fn gates_block_until_answered_and_revisits_continue() {
+    if !docker_available().await {
+        return;
+    }
+    let ofrd = Ofrd::start(&[]).await;
+    let f = with_blueprint(
+        "  worker: foreman
+  start:
+    to: implement
+  stages:
+    implement:
+      worker: dev
+      prompt: |
+        visit
+        say: finish: review | | review it
+      to: review
+    review:
+      worker: rev
+      prompt: |
+        gate: approval | see PR 1
+      gates:
+        approval:
+          prompt: Approve the pull request?
+          outputs: \"'approved', or 'changes'\"
+      to:
+        - stage: implement
+          when: Changes were asked for.
+        - stage: done
+          when: Approved.
+    done:
+      worker: foreman
+      prompt: |
+        finish: end | shipped
+      to: end
+",
+        &["dev", "rev"],
+    );
+    let task = submit_to(
+        &ofrd.client,
+        f.path(),
+        Target::default(),
+        "finish: implement | | build it",
+    )
+    .await;
+    let c = &ofrd.client;
+    let id = task.id.to_string();
+
+    let seen = until(c, &task, 0, is_question).await;
+    let Some(ActivityKind::GateOpened {
+        gate, note, outputs, ..
+    }) = seen.last().map(|a| &a.kind)
+    else {
+        unreachable!()
+    };
+    assert_eq!(gate, "approval");
+    assert_eq!(note.as_deref(), Some("see PR 1"));
+    assert_eq!(outputs, "'approved', or 'changes'");
+    let blocked = c.task(&id).await.unwrap();
+    assert_eq!(blocked.state, RunState::Blocked);
+    assert_eq!(blocked.stage.as_deref(), Some("review"));
+    assert_eq!(blocked.runs.iter().filter(|r| r.state == RunState::Blocked).count(), 1);
+    assert!(blocked.questions[0].is_open());
+    // A gate the stage lacks is not found; a decision nobody asked for is a conflict.
+    let err = c.answer_gate(&id, "review", "nope", &answer("x")).await.unwrap_err();
+    assert!(
+        matches!(err, ofr_client::Error::Api { status, .. } if status == 404),
+        "{err}"
+    );
+    let err = c.answer_decision(&id, "review", &answer("x")).await.unwrap_err();
+    assert!(
+        matches!(err, ofr_client::Error::Api { status, .. } if status == 409),
+        "{err}"
+    );
+
+    let q = c
+        .answer_gate(&id, "review", "approval", &answer("say: finish: implement | | again"))
+        .await
+        .unwrap();
+    assert_eq!(q.answered_by.as_deref(), Some("tester"));
+    let after = seen.last().unwrap().seq;
+    let seen = until(c, &task, after, is_question).await;
+    assert!(messages(&seen).contains(&"visit 2".to_string()), "{seen:#?}");
+    c.answer_gate(&id, "review", "approval", &answer("say: finish: done | | ship it"))
+        .await
+        .unwrap();
+    // Answering again is a conflict: the gate is no longer open.
+    let err = c
+        .answer_gate(&id, "review", "approval", &answer("late"))
         .await
         .unwrap_err();
-    assert!(err.to_string().contains("drives the blueprint"), "{err}");
-    let err = ofrd
-        .client
+    assert!(
+        matches!(err, ofr_client::Error::Api { status, .. } if status == 409),
+        "{err}"
+    );
+
+    let (task, activity) = finish(c, &task).await;
+    assert_eq!(task.state, RunState::Succeeded, "{activity:#?}");
+    assert_eq!(task.runs[0].result.as_deref(), Some("shipped"));
+    // foreman, dev, rev: revisits continued the same child runs.
+    assert_eq!(task.runs.len(), 3);
+    assert!(task.runs.iter().all(|r| r.state == RunState::Succeeded));
+    assert_eq!(
+        edges(&activity),
+        [
+            "start->implement",
+            "implement->review",
+            "review->implement",
+            "implement->review",
+            "review->done",
+            "done->end"
+        ]
+    );
+    assert_eq!(task.questions.len(), 2);
+    assert!(task.questions.iter().all(|q| !q.is_open()));
+    let states: Vec<String> = activity
+        .iter()
+        .filter(|a| a.run == Some(task.runs[2].id))
+        .filter_map(|a| match &a.kind {
+            ActivityKind::RunState { state, .. } => Some(state.to_string()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        states,
+        [
+            "INPROGRESS",
+            "BLOCKED",
+            "INPROGRESS",
+            "BLOCKED",
+            "INPROGRESS",
+            "SUCCEEDED"
+        ]
+    );
+    ofrd.stop().await;
+}
+
+/// §5.3 nested scopes: a stage with its own start and stages runs as a child
+/// run of its worker, which drives it to its end; the end's outputs return to
+/// the enclosing scope, whose worker checks the stage's gates (Warp). When no
+/// edge's condition holds, the worker asks a person (Warp).
+#[tokio::test(flavor = "multi_thread")]
+async fn nested_scopes_and_questions_when_no_edge_holds() {
+    if !docker_available().await {
+        return;
+    }
+    let ofrd = Ofrd::start(&[]).await;
+    let f = with_blueprint(
+        "  worker: foreman
+  start:
+    to: group
+  stages:
+    group:
+      worker: lead
+      start:
+        to: inner
+      gates:
+        signoff:
+          when: The group finished.
+          prompt: Sign off on the group?
+          outputs: \"'yes'\"
+      stages:
+        inner:
+          worker: dev
+          prompt: |
+            say: finish: end | gate: signoff~finish: wrap
+          to: end
+      to: wrap
+    wrap:
+      worker: foreman
+      prompt: |
+        say: Which way now?
+      to: end
+",
+        &["lead", "dev"],
+    );
+    let task = submit_to(
+        &ofrd.client,
+        f.path(),
+        Target::default(),
+        "finish: group | | finish: inner | | x",
+    )
+    .await;
+    let c = &ofrd.client;
+    let id = task.id.to_string();
+
+    let seen = until(c, &task, 0, is_question).await;
+    let opened = seen.last().unwrap();
+    assert!(
+        matches!(&opened.kind, ActivityKind::GateOpened { gate, stage, .. } if gate == "signoff" && stage == "group")
+    );
+    // The enclosing scope's worker, the foreman, opened it, and could not take an edge meanwhile.
+    let blocked = c.task(&id).await.unwrap();
+    assert_eq!(opened.run, Some(blocked.runs[0].id));
+    assert!(tool_errors(&seen).iter().any(|e| e.contains("still open")));
+    c.answer_gate(&id, "group", "signoff", &answer("finish: wrap"))
+        .await
+        .unwrap();
+
+    let seen = until(c, &task, opened.seq, is_question).await;
+    let Some(ActivityKind::DecisionAsked { stage, prompt, .. }) = seen.last().map(|a| &a.kind) else {
+        unreachable!()
+    };
+    assert_eq!((stage.as_str(), prompt.as_str()), ("wrap", "Which way now?"));
+    assert_eq!(c.task(&id).await.unwrap().state, RunState::Blocked);
+    c.answer_decision(&id, "wrap", &answer("finish: end | done after asking"))
+        .await
+        .unwrap();
+
+    let (task, activity) = finish(c, &task).await;
+    assert_eq!(task.state, RunState::Succeeded, "{activity:#?}");
+    assert_eq!(task.runs[0].result.as_deref(), Some("done after asking"));
+    let lead = task.runs.iter().find(|r| r.worker == "lead").unwrap();
+    let dev = task.runs.iter().find(|r| r.worker == "dev").unwrap();
+    assert_eq!(lead.parent, Some(task.runs[0].id));
+    assert_eq!(dev.parent, Some(lead.id));
+    assert_eq!(lead.result.as_deref(), Some("gate: signoff\nfinish: wrap"));
+    assert_eq!(
+        edges(&activity),
+        ["start->group", "start->inner", "inner->end", "group->wrap", "wrap->end"]
+    );
+    ofrd.stop().await;
+}
+
+/// §5.4 stage targets: a task can start at a stage, even a disconnected one;
+/// the worker driving its scope enters there with the trigger's prompt as the
+/// stage's inputs. A gate without a condition opens once the work is done.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stage_target_starts_there_and_unconditional_gates_open() {
+    if !docker_available().await {
+        return;
+    }
+    let ofrd = Ofrd::start(&[]).await;
+    let f = with_blueprint(
+        "  worker: foreman
+  start:
+    to: main
+  stages:
+    main:
+      worker: helper
+      prompt: Main work.
+      to: end
+    hotfix:
+      worker: helper
+      prompt: |
+        say: fixed
+      gates:
+        ok:
+          prompt: Is the fix right?
+          outputs: \"'yes' or 'no'\"
+      to: end
+",
+        &["helper"],
+    );
+    let target = Target {
+        worker: None,
+        stage: Some("hotfix".into()),
+    };
+    let task = submit_to(&ofrd.client, f.path(), target, "say: from the trigger").await;
+    let c = &ofrd.client;
+    let seen = until(c, &task, 0, is_question).await;
+    assert!(matches!(&seen.last().unwrap().kind, ActivityKind::GateOpened { gate, .. } if gate == "ok"));
+    assert_eq!(messages(&seen), ["from the trigger", "fixed"]);
+    c.answer_gate(
+        &task.id.short(),
+        "hotfix",
+        "ok",
+        &answer("say: finish: end | fixed and checked"),
+    )
+    .await
+    .unwrap();
+    let (task, activity) = finish(c, &task).await;
+    assert_eq!(task.state, RunState::Succeeded, "{activity:#?}");
+    assert_eq!(task.runs[0].worker, "foreman");
+    assert_eq!(task.runs[0].result.as_deref(), Some("fixed and checked"));
+    assert_eq!(edges(&activity), ["hotfix->end"]);
+
+    // A stage the blueprint lacks is refused.
+    let f2 = c.factory("case").await.unwrap();
+    let err = c
         .submit(
-            &name,
+            &f2.name,
             &SubmitTask {
                 target: Target {
                     worker: None,
-                    stage: Some("only".into()),
+                    stage: Some("nope".into()),
                 },
-                prompt: "go".into(),
+                prompt: "x".into(),
             },
         )
         .await
         .unwrap_err();
-    assert!(err.to_string().contains("stage `only`"), "{err}");
-    // A worker target still runs; with a blueprint it has no spawn_worker tool.
-    let task = submit(&ofrd.client, f.path(), Some("helper"), "spawn: helper: say: x").await;
+    assert!(err.to_string().contains("no blueprint stage `nope`"), "{err}");
+    ofrd.stop().await;
+}
+
+/// A child run that fails fails its stage, its scope's run and the task; no
+/// retries. With a blueprint, runs see finish_stage and open_gate, never
+/// spawn_worker (§5.2).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failing_stage_fails_the_task() {
+    if !docker_available().await {
+        return;
+    }
+    let ofrd = Ofrd::start(&[]).await;
+    let f = with_blueprint(
+        "  worker: foreman
+  start:
+    to: build
+  stages:
+    build:
+      worker: helper
+      prompt: |
+        spawn: helper: say: x
+        fail
+      to: end
+",
+        &["helper"],
+    );
+    let task = submit_to(&ofrd.client, f.path(), Target::default(), "finish: build | | go").await;
+    let (task, activity) = finish(&ofrd.client, &task).await;
+    assert_eq!(task.state, RunState::Failed, "{activity:#?}");
+    let reason = task.runs[0].reason.clone().unwrap();
+    assert!(
+        reason.contains("stage `build` failed: worker `helper` ended FAILED"),
+        "{reason}"
+    );
+    assert_eq!(task.runs[1].state, RunState::Failed);
+    assert!(tool_errors(&activity)[0].contains("spawn_worker is not listed"));
+    ofrd.stop().await;
+}
+
+/// Cancelling a task while it waits at a gate cancels every run and removes
+/// every sandbox.
+#[tokio::test(flavor = "multi_thread")]
+async fn cancel_while_blocked_at_a_gate() {
+    if !docker_available().await {
+        return;
+    }
+    let ofrd = Ofrd::start(&[]).await;
+    let f = with_blueprint(
+        "  worker: foreman
+  start:
+    to: review
+  stages:
+    review:
+      worker: helper
+      prompt: Look.
+      gates:
+        approval:
+          prompt: Approve?
+          outputs: \"'yes'\"
+      to: end
+",
+        &["helper"],
+    );
+    let task = submit_to(&ofrd.client, f.path(), Target::default(), "finish: review | | look").await;
+    until(&ofrd.client, &task, 0, is_question).await;
+    ofrd.client.cancel(&task.id.short()).await.unwrap();
     let (task, _) = finish(&ofrd.client, &task).await;
-    assert!(task.runs[0].result.as_deref().unwrap().contains("is not listed"));
+    assert_eq!(task.state, RunState::Cancelled);
+    assert!(
+        task.runs.iter().all(|r| r.state == RunState::Cancelled),
+        "{:?}",
+        task.runs
+    );
+    let label = format!("label=ofr.task={}", task.id);
+    assert!(containers_gone(&label).await, "a sandbox was not removed");
     ofrd.stop().await;
 }
 
@@ -802,6 +1315,9 @@ async fn a_restart_fails_interrupted_runs() {
         created_at: now,
         finished_at: None,
         runs: vec![],
+        stage: None,
+        stage_display: None,
+        questions: vec![],
     };
     store.put_task(&task).unwrap();
     let run = ofr_types::RunView {
@@ -815,6 +1331,7 @@ async fn a_restart_fails_interrupted_runs() {
         finished_at: None,
         result: None,
         cost_usd: None,
+        stage: None,
     };
     store.put_run(&run).unwrap();
     drop(store);

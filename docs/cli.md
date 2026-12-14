@@ -1,0 +1,150 @@
+# Command reference
+
+`ofr` is the command line for Open Factory Runtime. The authoring commands
+(`init`, `validate`, `config`) work offline on a factory directory. Every other
+command talks to the `ofrd` daemon.
+
+- [Global options](#global-options)
+- [Authoring](#authoring): `init`, `validate`, `config`
+- [Tasks](#tasks): `run`, `ps`, `attach`, `answer`, `say`, `end`, `cancel`
+- [Factories](#factories): `factory add`, `factory ls`, `factory new`, `factory rm`
+- [Automations](#automations): `automation ls`, `automation fire`, `deliveries`
+- [Exit codes](#exit-codes)
+
+## Global options
+
+| Option | Description |
+| --- | --- |
+| `--json` | Print machine-readable JSON instead of text. |
+| `--socket PATH` | ofrd's control socket. Default: `$OFR_SOCKET`, else `$XDG_RUNTIME_DIR/ofr/ofrd.sock`. |
+| `--host URL` | Where ofrd is, like `DOCKER_HOST`: `unix:///path`, `tcp://host:port` or `https://host:port`. Default: `$OFR_HOST`, else the control socket. A TCP host needs the token in `$OFR_TOKEN`. `https://` hosts are checked against the machine's trusted certificates. |
+
+A task id can always be shortened to any unique prefix.
+
+## Authoring
+
+### `ofr init [DIR] [--name NAME]`
+
+Writes a valid starter factory into `DIR` (default: the current directory), in
+the manner of `cargo new`. The starter has a foreman, triage, implement and
+review workers, a small blueprint (triage → implement → review → handoff, with an
+approval gate on review) and a Linux runner. The factory name defaults to the
+directory's name.
+
+The files are ordinary files to edit. ofr gives meaning only to the foreman; the
+other roles are content, not runtime concepts. `init` never overwrites an
+existing file.
+
+### `ofr validate [DIR]`
+
+Checks every file against the spec's JSON Schemas and every cross-file rule in
+§5. Each problem names its file, line, column and rule:
+
+```text
+workers/second/worker.md:2:1: error[§5.2]: exactly one worker may be the foreman, but `foreman` and `second` both are
+factory.yaml:6:3: error[schema]: unknown field `modle` in `workerDefaults`
+  help: core objects reject unknown keys; put runtime-specific settings under an `x-` key (§1)
+```
+
+MUST rules are reported as errors and SHOULD rules as warnings.
+
+### `ofr config [DIR] [NAME...]`
+
+Prints the resolved factory, in the manner of `docker compose config`. For every
+worker, blueprint stage and worker-targeted automation, it shows the run spec
+produced by the §4 inheritance chain. Each value carries a `# file:line` comment
+naming where it was set. Pass worker, stage or automation names to print only
+those.
+
+```yaml
+workers:
+  implement:
+    harness:
+      type: claude-code         # factory.yaml:15
+      model: claude-sonnet-5-5  # factory.yaml:16
+    runner:                     # factory.yaml:17
+      name: linux-standard
+```
+
+## Tasks
+
+### `ofr run PROMPT [OPTIONS]`
+
+Submits a task, as a manual trigger does (§5.4): a target and a prompt.
+
+| Option | Description |
+| --- | --- |
+| `--worker W` | Run worker `W`. Default: the foreman. |
+| `--stage S` | Start the blueprint at stage `S`. |
+| `--repo REPO` | Also prepare this repository for every run of the task. `OWNER/NAME` or `FORGE:OWNER/NAME`. Repeatable. |
+| `-f, --file DIR` | The factory directory. Default: the current directory. |
+| `--factory NAME` | A factory ofrd already hosts, by name. |
+| `-d, --detach` | Print the task id and return at once, like `docker run -d`. |
+
+`ofr run` starts `ofrd` if it is not running, adds the factory, and prints the
+task's activity until its run ends. It exits 0 when the run SUCCEEDED and 1
+otherwise. Ctrl-C detaches; the task keeps running in `ofrd`.
+
+`--repo` implements §5.1's "requested at launch": the repository must be declared
+in `factory.yaml` (for example as a `deferred` one). It is not an override; the
+run spec stays as the factory resolves it. An undeclared repository is refused.
+
+See [Running tasks](running-tasks.md) for blueprints, gates and conversations.
+
+### `ofr ps [-a] [--factory NAME] [-n N]`
+
+Lists unfinished tasks (queued, in progress or blocked), newest first. `-a` lists
+every task, `--factory` limits the list to one factory, and `-n` sets how many to
+show (default 50).
+
+### `ofr attach TASK`
+
+Follows a task's activity from its start until it ends.
+
+### `ofr answer TASK ANSWER [--stage S] [--gate G] [--by NAME]`
+
+Answers a task's open gate, or the question a run asked when no edge's condition
+held. `--stage` and `--gate` are needed only when several are open. The answer
+records who gave it: your user name, or `--by NAME` when answering on someone
+else's behalf.
+
+### `ofr say TASK TEXT [--by NAME]`
+
+Sends your next message to the foreman in a conversation. A message sent while
+the foreman is working is delivered when its turn ends.
+
+### `ofr end TASK [--by NAME]`
+
+Ends a conversation with the foreman. The task ends SUCCEEDED.
+
+### `ofr cancel TASK`
+
+Stops a task and every run in it.
+
+## Factories
+
+| Command | Description |
+| --- | --- |
+| `ofr factory add [DIR]` | Adds a factory from a directory, or reloads it if it is already added. Run it again after editing a factory. |
+| `ofr factory ls` | Lists the factories ofrd hosts. |
+| `ofr factory new DIR [--name NAME]` | Writes the starter factory into an empty or missing directory on ofrd's machine and adds it. |
+| `ofr factory rm NAME` | Stops hosting a factory. Its files are left in place. Refused while any of its tasks is open. |
+
+## Automations
+
+| Command | Description |
+| --- | --- |
+| `ofr automation ls` | Lists automations with their target, trigger, each schedule's next fire and each webhook's URL. |
+| `ofr automation fire NAME [--payload FILE] [--by NAME] [-d]` | Starts an automation's task now, as if its trigger had fired, and follows it. `--payload` hands a JSON file to the task as the event's payload. Works for disabled automations too. |
+| `ofr deliveries [-n N]` | Lists recent webhook deliveries, newest first: what arrived, whether it was refused or a duplicate, and which tasks it started. Default 20. |
+
+Each takes `-f DIR` or `--factory NAME` to choose the factory. See
+[Automations and webhooks](automations.md).
+
+## Exit codes
+
+| Code | Meaning |
+| --- | --- |
+| 0 | The factory is valid (warnings allowed), or the task succeeded |
+| 1 | The factory has errors, or the task did not succeed |
+| 2 | ofr could not validate the factory (no such directory, no `factory.yaml`, an unsupported `schemaVersion`, an unreadable file), the usage was invalid, or ofrd could not be reached |

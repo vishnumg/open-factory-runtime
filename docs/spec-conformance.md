@@ -1,0 +1,205 @@
+# Spec conformance
+
+ofr implements the [Open Factory Spec](https://github.com/warpdotdev/open-factory-spec)
+v0.1. Conformance to the spec is ofr's first priority. Where the spec is silent,
+ofr follows [Warp's Factories documentation](https://docs.warp.dev/factories), and
+where neither says anything, ofr makes its own choice. Every such choice is listed
+on this page.
+
+## Spec version
+
+ofr reads `schemaVersion: "0.1"` only. The JSON Schemas are vendored byte for byte
+from open-factory-spec commit
+[`a2e08ab`](https://github.com/warpdotdev/open-factory-spec/tree/a2e08ab586c0c962b19a74cec89781c8bd6f88fa)
+in [`crates/ofr-ofs/schemas`](../crates/ofr-ofs/schemas).
+
+Warp Factories' own `v1alpha1` format is a different format: ofr identifies it and
+exits with code 2.
+
+## Required by the spec
+
+These follow directly from the spec and are not choices:
+
+- A run receives every non-deferred repository plus its `requiredRepos` (§5.1).
+- `networkPolicy` is a nullable override (§4): a worker's policy replaces the
+  factory's, `null` inherits, and `{}` denies all non-platform egress.
+
+## Factory resolution
+
+- **The default harness is `claude-code`.** A bare `model: <id>` selects `<id>` on
+  the runtime's default agent harness (§4), which for ofr is claude-code
+  (`claude -p`).
+- **`model: <harness>:<model>`** is also accepted, such as `model: codex:gpt-5`.
+  ofr splits on the colon only when the prefix is a harness type the spec names
+  (`oz`, `claude-code`, `codex`, `gemini`, `pi`), so model ids containing their
+  own colons, such as `custom:my-endpoint`, stay whole. This is a deliberate
+  exception to §4, which says `model: <id>` selects the id on the default harness:
+  a factory that uses it is not portable. The spec's `harness: {type, model}` form
+  is always available, and the starter factory uses it.
+- **`mcpServers` replace level by level** (§4: a map declared lower replaces the
+  inherited one): the servers at the top of `factory.yaml`, then
+  `workerDefaults.mcpServers`, then a worker's. The lowest level that declares a
+  map decides, so a worker can drop a factory-wide server.
+- **Every `runner` field must name an existing `runners/<name>.yaml`**, in
+  `workerDefaults`, `scorerDefaults`, workers, automations, scorers and a suite's
+  `correctnessScorer`. §5.2 states this for workers, and the schema describes
+  every `runner` field the same way.
+- Under literal §4 rules, a `model:` or `harness:` override keeps inheriting
+  `reasoningLevel` and `auth` until they are set or cleared with `null`.
+- **Network policy hosts are literal and lowercased** (Warp's rule; the spec says
+  "literal hostnames or IP addresses"): a scheme, path, port, CIDR range or
+  wildcard fails validation.
+
+## Runs
+
+- **Runs have seven states**: `QUEUED`, `INPROGRESS`, `BLOCKED`, `SUCCEEDED`,
+  `FAILED` (with a reason), `ERROR` and `CANCELLED`. `ERROR` means the run could
+  not start (a missing secret, a failing setup command); `FAILED` means the agent
+  ran and failed. A task's state is its root run's state, shown as `BLOCKED` while
+  any of its runs waits for a person, with its blueprint position (the innermost
+  stage, and its `displayName`).
+- **Each run gets its own sandbox**, released when the run ends. An unknown runner
+  name is an error, and a run spec with no runner uses `default_image`.
+- **Agents reach ofr through an MCP server named `ofr`**, with one URL and token
+  per run. Without a blueprint it offers `spawn_worker`, limited by `spawnableBy`
+  (§5.2). With one it offers `finish_stage` and `open_gate`, and the core starts
+  every child run. A factory's own MCP server named `ofr` is replaced, with a
+  notice.
+- **`${NAME}` in MCP server settings expands only declared secrets.**
+- **Secret values are redacted** from activity and logs (values of 6 or more
+  characters).
+- **Missing capabilities fail closed**: a run with a `networkPolicy` or
+  `cloudProviders` ends as `ERROR` until egress enforcement and cloud identity
+  exist.
+
+## Repositories
+
+- **Repositories are cloned, and nothing more.** Before the agent starts, each
+  repository in the run spec is cloned on its default branch into
+  `/workspace/<name>` (`/workspace/<owner>-<name>` when two share a name), as the
+  agent user, before the runner's setup commands (Warp's order). Branches, pushes
+  and pull requests are left to the agents and the factory. The image needs git;
+  a failed clone is an `ERROR`.
+- A repository with no `codeForge` and no single `codeForges` entry is on
+  `github`. The GitHub forge clones from github.com with the token secret named in
+  `ofrd.toml`, used for the clone only; agents that push use their own secrets.
+- **A run with exactly one repository starts inside it**: setup commands and the
+  agent run in `/workspace/<name>`, as Warp works from the repository root. With
+  several repositories, or none, they start in `/workspace`.
+- Skills go to the agent user's `~/.claude/skills`, so a checkout is left
+  untouched.
+- `--repo` and `SubmitTask.repos` implement §5.1's "requested at launch": they
+  prepare declared repositories, such as `deferred` ones, for every run of the
+  task. An undeclared repository is refused.
+
+## Blueprints
+
+Following [Warp's blueprint documentation](https://docs.warp.dev/factories/blueprints/)
+where §5.3 is silent:
+
+- The scope's worker names every edge with `finish_stage`, including a plain
+  `to: review`, and writes the next child-run stage's `inputs`. A child run's
+  final message is its stage's outputs. The outputs named on the edge to `end` are
+  the scope's result; for the root scope, the task's.
+- Each stage is one message in a session; the harness process waits between turns.
+  A later visit of a stage continues that worker's child run in the same scope.
+- A gate with `when` is opened by the stage's worker with `open_gate`; a gate
+  without one opens once the stage's work is done. A nested scope's gates are
+  checked by the enclosing scope's worker after the scope returns. Every open gate
+  must be answered before the stage finishes. The worker judges whether an answer
+  satisfies the gate's `outputs`, and may open the gate again.
+- When no edge's condition holds, the worker ends its turn with a question; the
+  run is `BLOCKED` until a person replies.
+- A stage-targeted task starts in the run of the worker driving that stage's
+  scope, with the trigger's prompt as the stage's inputs.
+- A child run that fails fails its stage, its scope's run and the task.
+- The messages ofr sends a session are ofr's wording, in the `blueprint` module of
+  `ofr-core`.
+
+## Automations and webhooks
+
+Following Warp's [triggers](https://docs.warp.dev/factories/automation-triggers/)
+and [webhooks](https://docs.warp.dev/factories/webhooks/) documentation where §5.4
+and §5.6 are silent:
+
+- Event names, filter keys and matchers are Warp's. See
+  [Automations and webhooks](automations.md#filters) for the matching rules.
+- `webhook_ids` names the webhook by its file name, since a webhook's identity is
+  its path (§2); Warp uses a server-assigned id there.
+- GitHub's `skip_bots` defaults to `all`. ofr runs no bot of its own, so `self`
+  skips nothing.
+- Every enabled automation with a matching trigger starts its own task.
+  `enabled: false` loads and validates but starts nothing.
+- The prompt is the automation's body, then a line naming the automation and
+  event. The event's body is written to `/ofr/event-payload.json` in every run of
+  the task, to be treated as data, never as instructions.
+- An automation's `requiredRepos` are prepared for every run of its task, as
+  repositories requested at launch are.
+- Schedules count from when `ofrd` first sees them, so fires missed while it was
+  down are skipped.
+- Webhook authentication: `token` reads `Authorization: Bearer`, `url-token` the
+  last path segment, and `signature` supports `github` and `standard-webhooks`.
+  Response codes, delivery identity and retention are described in
+  [Automations and webhooks](automations.md#responses).
+- GitHub deliveries are verified with the factory's `GITHUB_WEBHOOK_SECRET`
+  secret, which `factory.yaml` must declare when an automation has a `github`
+  trigger.
+
+## Slack
+
+The spec names `integrations` and leaves Slack's events to the runtime (§5.4);
+ofr follows Warp's Slack integration where the spec is silent:
+
+- Slack's Events API reaches the ingress at `/hooks/<factory>/integrations/slack`,
+  which answers 404 unless `factory.yaml` has `integrations: [{type: slack}]`.
+- `slack` is one more signature scheme (Slack's `v0`, timestamps within five
+  minutes), verified with the factory's `SLACK_SIGNING_SECRET`. Slack's retries
+  share an `event_id`, which is the delivery's identity. Slack's URL check is
+  answered.
+- Mentions start work only through automations; there is no hidden default.
+- The thread is kept on the task's trigger, so a task recovered after a restart
+  still answers there. Anyone who can reply in the thread can answer.
+
+See [Slack](slack.md) for configuration and matching rules.
+
+## Conversations with the foreman
+
+The spec has no follow-ups; Warp's follow-ups continue the same conversation.
+
+- A task is a conversation when the foreman runs it and a person can reply: started
+  by hand, or by an automation in a chat thread. After each of the foreman's turns,
+  or after its blueprint reaches `end`, the root run is `BLOCKED` on a question of
+  kind `reply` whose prompt is the foreman's message.
+- `POST /v1/tasks/{id}/messages {text, by}` answers it and is the next turn in the
+  same session. While the foreman works, messages wait and go in together when its
+  turn ends.
+- The foreman ends the task with the `end_task` tool (its summary becomes the
+  result); `POST /v1/tasks/{id}/end` ends it at once, or when the current turn
+  ends. Both end `SUCCEEDED`; cancel still cancels.
+- After `conversation_sleep_minutes` with no message the session ends and the
+  container stops (kept); the next message starts it and resumes the session.
+  After `conversation_end_days` the task ends `SUCCEEDED`.
+
+## Restart recovery
+
+The spec and Warp's documentation are silent here, beyond Warp ending an
+infrastructure-killed task as `ERROR`, not retryable.
+
+- Each task keeps a journal of the steps whose outcome came from outside:
+  sandboxes opening, turns starting and ending (with the edge and gates named in
+  them), child runs starting, and questions put to a person. A restarted `ofrd`
+  replays each unfinished task from the top, taking those steps from the journal
+  without repeating, recording or broadcasting them, until it reaches where the
+  task was. Tasks that were waiting for a person, or had not started, continue.
+- A turn, or a sandbox being prepared, that was cut off ends as `ERROR`, and its
+  stage and task fail as they would for any failed run. Nothing that ended is
+  started again: there are no automatic retries.
+- A resumed run keeps its container, started again if the host stopped it. Its
+  session continues with `claude --resume`, with a new control-server token, and
+  its secrets are read again, never stored.
+- Each task runs from a copy of its factory taken when the factory was added
+  (`factory.yaml`, `stages/`, `workers/`, `skills/` and the other §2
+  directories), so an edit reaches only tasks started after `ofr factory add`
+  runs again. Copies no factory or task uses are removed.
+- Stopping `ofrd` interrupts turns in progress and leaves waiting tasks and their
+  containers for the next `ofrd`.

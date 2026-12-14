@@ -12,7 +12,9 @@ use http_body_util::{BodyExt, BodyStream, Full};
 use hyper::body::Incoming;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
-use ofr_types::{Activity, AddFactory, ErrorBody, FactoryView, SubmitTask, TaskView, VersionView};
+use ofr_types::{
+    Activity, AddFactory, Answer, ErrorBody, FactoryView, QuestionView, SubmitTask, TaskView, VersionView,
+};
 use serde::de::DeserializeOwned;
 use tokio::net::UnixStream;
 
@@ -172,6 +174,27 @@ impl Client {
     pub async fn cancel(&self, id: &str) -> Result<TaskView> {
         self.call(Method::DELETE, &format!("/v1/tasks/{}", encode(id)), None)
             .await
+    }
+
+    /// `POST /v1/tasks/{id}/gates/{stage}/{gate}`: a person answers a gate.
+    pub async fn answer_gate(&self, task: &str, stage: &str, gate: &str, answer: &Answer) -> Result<QuestionView> {
+        self.call(
+            Method::POST,
+            &format!("/v1/tasks/{}/gates/{}/{}", encode(task), encode(stage), encode(gate)),
+            Self::json(answer),
+        )
+        .await
+    }
+
+    /// `POST /v1/tasks/{id}/stages/{stage}/decision`: a person answers a run's
+    /// question when no edge's condition held.
+    pub async fn answer_decision(&self, task: &str, stage: &str, answer: &Answer) -> Result<QuestionView> {
+        self.call(
+            Method::POST,
+            &format!("/v1/tasks/{}/stages/{}/decision", encode(task), encode(stage)),
+            Self::json(answer),
+        )
+        .await
     }
 
     /// `GET /v1/activity`: recorded activity, then live activity, until the

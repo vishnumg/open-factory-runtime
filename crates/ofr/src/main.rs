@@ -93,6 +93,19 @@ enum Command {
         /// The task id, or a unique prefix of it.
         task: String,
     },
+    /// Answer a task's open gate, or the question a run asked when no edge held.
+    Answer {
+        /// The task id, or a unique prefix of it.
+        task: String,
+        /// The answer, in the words the gate expects.
+        answer: String,
+        /// The stage asking; needed only when several questions are open.
+        #[arg(long)]
+        stage: Option<String>,
+        /// The gate; needed only when several gates are open.
+        #[arg(long)]
+        gate: Option<String>,
+    },
     /// Stop a task and every run in it.
     Cancel {
         /// The task id, or a unique prefix of it.
@@ -151,6 +164,12 @@ fn main() -> ExitCode {
                     }
                     Command::Attach { task } => daemon::attach(&ctx, task).await,
                     Command::Cancel { task } => daemon::cancel(&ctx, task).await,
+                    Command::Answer {
+                        task,
+                        answer,
+                        stage,
+                        gate,
+                    } => daemon::answer(&ctx, task, answer, stage.as_deref(), gate.as_deref()).await,
                     Command::Factory(FactoryCommand::Add { dir }) => daemon::factory_add(&ctx, dir).await,
                     Command::Factory(FactoryCommand::Ls) => daemon::factory_ls(&ctx).await,
                     _ => unreachable!(),

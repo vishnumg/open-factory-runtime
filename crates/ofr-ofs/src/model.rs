@@ -475,6 +475,9 @@ pub struct Blueprint {
     pub stages: IndexMap<String, Stage>,
 }
 
+/// The stages of one blueprint scope, in order.
+pub type Stages = IndexMap<String, Stage>;
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Start {
     pub to: Edges,

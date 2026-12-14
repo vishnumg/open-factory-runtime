@@ -13,7 +13,7 @@ use bytes::Bytes;
 use futures::Stream;
 use ofr_ofs::RunSpec;
 use ofr_ofs::model::{InstanceShape, RunnerFile};
-use ofr_types::{Activity, ActivityKind, FactoryView, RunId, RunView, TaskId, TaskView};
+use ofr_types::{Activity, ActivityKind, FactoryView, QuestionView, RunId, RunView, TaskId, TaskView};
 use serde_json::{Map, Value};
 use tokio::io::AsyncWrite;
 
@@ -30,6 +30,8 @@ pub trait Store: Send + Sync {
     fn put_run(&self, run: &RunView) -> anyhow::Result<()>;
     /// A task with its runs.
     fn task(&self, id: TaskId) -> anyhow::Result<Option<TaskView>>;
+    /// Insert or update a question put to a person.
+    fn put_question(&self, question: &QuestionView) -> anyhow::Result<()>;
     /// Task ids whose hex form (no hyphens) starts with `prefix`.
     fn task_ids_with_prefix(&self, prefix: &str) -> anyhow::Result<Vec<TaskId>>;
     /// Tasks, newest first.
@@ -180,22 +182,20 @@ pub enum HarnessAuthValue {
     Environment,
 }
 
-/// Everything a harness needs for one session.
-pub struct HarnessSession<'a> {
+/// Everything a harness needs to start a session.
+pub struct HarnessSession {
     pub run: RunId,
-    pub spec: &'a RunSpec,
-    pub factory_root: &'a Path,
-    pub sandbox: &'a dyn Sandbox,
-    pub user: &'a AgentUser,
+    pub spec: RunSpec,
+    pub factory_root: PathBuf,
+    pub sandbox: Arc<dyn Sandbox>,
+    pub user: AgentUser,
     /// The MCP servers the agent sees, in the spec's shape (`command`/`args`/`env`
     /// or `url`/`headers`), with secrets expanded and ofr's control server added.
     pub mcp_servers: Map<String, Value>,
     pub auth: HarnessAuthValue,
-    /// The trigger prompt: the first message of the session.
-    pub prompt: &'a str,
-    pub emit: &'a (dyn Fn(ActivityKind) + Send + Sync),
+    pub emit: Arc<dyn Fn(ActivityKind) + Send + Sync>,
     /// One line of the harness's raw output, kept as a blob.
-    pub raw: &'a (dyn Fn(&str) + Send + Sync),
+    pub raw: Arc<dyn Fn(&str) + Send + Sync>,
 }
 
 /// How a session's turn ended.
@@ -203,6 +203,7 @@ pub struct HarnessSession<'a> {
 pub struct HarnessOutcome {
     pub result: Option<String>,
     pub is_error: bool,
+    /// The session's cost so far.
     pub cost_usd: Option<f64>,
 }
 
@@ -211,6 +212,16 @@ pub struct HarnessOutcome {
 pub trait Harness: Send + Sync {
     /// Host paths the sandbox needs, such as the harness binary.
     fn mounts(&self) -> Vec<Mount>;
-    /// Run one turn: the prompt in, the result out.
-    async fn run(&self, session: HarnessSession<'_>) -> anyhow::Result<HarnessOutcome>;
+    /// Start a session. One run is one session; inline stages and gate answers
+    /// are further messages in it (§5.3).
+    async fn start(&self, session: HarnessSession) -> anyhow::Result<Box<dyn Session>>;
+}
+
+/// A harness session in progress.
+#[async_trait]
+pub trait Session: Send {
+    /// Send a user message and wait for the turn it starts to end.
+    async fn send(&mut self, message: &str) -> anyhow::Result<HarnessOutcome>;
+    /// End the session; the harness process exits.
+    async fn close(self: Box<Self>);
 }

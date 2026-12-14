@@ -1,7 +1,10 @@
 //! A stand-in for `claude -p` in streaming JSON mode, for conformance cases.
 //!
-//! It is mounted into sandboxes exactly where the real binary goes. It reads
-//! one user message and follows it as a script, one instruction per line:
+//! It is mounted into sandboxes exactly where the real binary goes. Like claude
+//! in streaming input mode, it reads user messages one per line until stdin
+//! closes, and answers each with a turn that ends in a result. It follows each
+//! message as a script, one instruction per line; lines that are not
+//! instructions, such as the text ofr wraps around a stage's prompt, are skipped:
 //!
 //! - `say: TEXT`: the agent writes TEXT.
 //! - `env: NAME`: the agent writes `NAME=<value>` or `NAME is unset`.
@@ -11,8 +14,14 @@
 //! - `sleep: SECONDS`: the agent waits.
 //! - `fail`: the turn ends with an error result.
 //! - `exit: CODE`: the process exits at once, with no result.
+//! - `finish: TO | OUTPUTS | INPUTS`: the agent calls `finish_stage`; empty parts are left out.
+//! - `gate: NAME | NOTE`: the agent calls `open_gate`.
+//! - `visit`: the agent writes `visit N`, counting the messages that asked so in
+//!   this process, which shows a session was continued.
 //!
-//! Like claude, it waits for stdin to close after the result.
+//! In `say`, `spawn` and `finish` text, `;` stands for a line break and `~` for
+//! a `;`, so one instruction can carry a script for the next stage, and that
+//! script one for the stage after.
 
 use std::io::{BufRead, Write};
 
@@ -50,16 +59,6 @@ async fn main() {
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or(Value::Null);
 
-    let stdin = std::io::stdin();
-    let mut lines = stdin.lock().lines();
-    let first = lines.next().and_then(Result::ok).unwrap_or_default();
-    let message: Value = serde_json::from_str(&first).unwrap_or(Value::Null);
-    let prompt = message
-        .pointer("/message/content")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
-
     let servers: Vec<Value> = mcp
         .get("mcpServers")
         .and_then(Value::as_object)
@@ -70,9 +69,38 @@ async fn main() {
                "mcp_servers": servers, "cwd": std::env::current_dir().unwrap_or_default()}),
     );
 
+    let stdin = std::io::stdin();
+    let mut n = 0;
+    let mut turns = 0;
+    for line in stdin.lock().lines() {
+        let Ok(line) = line else { break };
+        let Ok(message) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        let prompt = message
+            .pointer("/message/content")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        turns += 1;
+        let (last, is_error) = turn(&session, &mcp, &prompt, &mut n).await;
+        out(
+            json!({"type": "result", "subtype": "success", "is_error": is_error, "result": last,
+                   "session_id": session, "num_turns": turns, "duration_ms": 1, "total_cost_usd": 0.0,
+                   "usage": {"input_tokens": 1, "output_tokens": 1}}),
+        );
+    }
+}
+
+/// Follow one message's script; returns the last text and whether the turn failed.
+fn unescape(s: &str) -> String {
+    s.replace(';', "\n").replace('~', ";")
+}
+
+async fn turn(session: &str, mcp: &Value, prompt: &str, n: &mut u32) -> (String, bool) {
+    static VISITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let mut last = String::new();
     let mut is_error = false;
-    let mut n = 0;
     for line in prompt.lines() {
         let line = line.trim();
         let (verb, rest) = line
@@ -81,65 +109,96 @@ async fn main() {
             .unwrap_or((line, ""));
         match verb {
             "say" => {
-                say(&session, rest);
-                last = rest.to_string();
+                last = unescape(rest);
+                say(session, &last);
             }
             "env" => {
                 last = match std::env::var(rest) {
                     Ok(v) => format!("{rest}={v}"),
                     Err(_) => format!("{rest} is unset"),
                 };
-                say(&session, &last);
+                say(session, &last);
             }
             "file" => {
                 last = std::fs::read_to_string(rest).unwrap_or_else(|e| format!("cannot read {rest}: {e}"));
-                say(&session, &last);
+                say(session, &last);
             }
             "whoami" => {
                 let out = std::process::Command::new("id").arg("-un").output();
                 last = out
                     .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
                     .unwrap_or_default();
-                say(&session, &last);
+                say(session, &last);
             }
             "sleep" => tokio::time::sleep(std::time::Duration::from_secs(rest.parse().unwrap_or(1))).await,
             "fail" => is_error = true,
             "exit" => std::process::exit(rest.parse().unwrap_or(1)),
             "spawn" => {
-                n += 1;
                 let (worker, child_prompt) = rest
                     .split_once(':')
                     .map(|(a, b)| (a.trim(), b.trim()))
                     .unwrap_or((rest, ""));
                 // A child's script is written with `;` for its line breaks.
-                let child_prompt = child_prompt.replace(';', "\n");
-                let id = format!("toolu_{n}");
-                let input = json!({"worker": worker, "prompt": child_prompt});
-                out(
-                    json!({"type": "assistant", "session_id": session, "message": {"role": "assistant",
-                    "content": [{"type": "tool_use", "id": id, "name": "mcp__ofr__spawn_worker", "input": input}]}}),
-                );
-                let (text, err) = match call_tool(&mcp, "spawn_worker", input).await {
-                    Ok(r) => r,
-                    Err(e) => (format!("MCP call failed: {e}"), true),
-                };
-                out(
-                    json!({"type": "user", "session_id": session, "message": {"role": "user",
-                    "content": [{"type": "tool_result", "tool_use_id": id, "content": text, "is_error": err}]}}),
-                );
-                last = text;
+                let child_prompt = unescape(child_prompt);
+                last = tool(
+                    session,
+                    mcp,
+                    n,
+                    "spawn_worker",
+                    json!({"worker": worker, "prompt": child_prompt}),
+                )
+                .await;
             }
-            "" => {}
-            other => say(&session, &format!("unknown instruction `{other}`")),
+            "finish" => {
+                // The inputs, last, may hold `|` of their own.
+                let parts: Vec<&str> = rest.splitn(3, '|').map(str::trim).collect();
+                let mut input = serde_json::Map::new();
+                for (key, value) in ["to", "outputs", "inputs"].iter().zip(&parts) {
+                    if !value.is_empty() {
+                        input.insert(key.to_string(), unescape(value).into());
+                    }
+                }
+                last = tool(session, mcp, n, "finish_stage", Value::Object(input)).await;
+            }
+            "gate" => {
+                let (gate, note) = rest
+                    .split_once('|')
+                    .map(|(a, b)| (a.trim(), b.trim()))
+                    .unwrap_or((rest, ""));
+                let mut input = json!({"gate": gate});
+                if !note.is_empty() {
+                    input["note"] = note.into();
+                }
+                last = tool(session, mcp, n, "open_gate", input).await;
+            }
+            "visit" => {
+                let v = VISITS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                last = format!("visit {v}");
+                say(session, &last);
+            }
+            _ => {}
         }
     }
+    (last, is_error)
+}
+
+/// Call a tool as claude does: a tool_use line, the call, a tool_result line.
+async fn tool(session: &str, mcp: &Value, n: &mut u32, name: &str, input: Value) -> String {
+    *n += 1;
+    let id = format!("toolu_{n}");
     out(
-        json!({"type": "result", "subtype": "success", "is_error": is_error, "result": last,
-               "session_id": session, "num_turns": 1, "duration_ms": 1, "total_cost_usd": 0.0,
-               "usage": {"input_tokens": 1, "output_tokens": 1}}),
+        json!({"type": "assistant", "session_id": session, "message": {"role": "assistant",
+        "content": [{"type": "tool_use", "id": id, "name": format!("mcp__ofr__{name}"), "input": input}]}}),
     );
-    // Wait for stdin to close, as claude does in streaming input mode.
-    for _ in lines {}
+    let (text, err) = match call_tool(mcp, name, input).await {
+        Ok(r) => r,
+        Err(e) => (format!("MCP call failed: {e}"), true),
+    };
+    out(
+        json!({"type": "user", "session_id": session, "message": {"role": "user",
+        "content": [{"type": "tool_result", "tool_use_id": id, "content": text, "is_error": err}]}}),
+    );
+    text
 }
 
 /// Call a tool on the `ofr` server over MCP's streamable HTTP transport.

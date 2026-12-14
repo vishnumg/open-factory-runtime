@@ -90,6 +90,10 @@ id!(
     /// One run: one worker executing in one harness session, in its own sandbox.
     RunId
 );
+id!(
+    /// A question put to a person: a gate opening or a missing decision.
+    QuestionId
+);
 
 /// The seven states a run can be in. A task has no state of its own: it shows
 /// its root run's state.
@@ -221,6 +225,15 @@ pub struct TaskView {
     pub finished_at: Option<Timestamp>,
     /// The root run first, then child runs in the order they started.
     pub runs: Vec<RunView>,
+    /// The innermost blueprint stage the task is at, by name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage: Option<String>,
+    /// That stage's `displayName`, when it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage_display: Option<String>,
+    /// Every question put to a person, open or answered, oldest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub questions: Vec<QuestionView>,
 }
 
 /// One run.
@@ -245,6 +258,58 @@ pub struct RunView {
     pub result: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost_usd: Option<f64>,
+    /// The blueprint stage this run is working on, or last worked on: the stage
+    /// a child run was given, or the stage its scope is at. Absent without a blueprint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage: Option<String>,
+}
+
+/// A question a run put to a person: a blueprint gate (§5.3), or the missing
+/// decision when no edge's condition holds (ofr's choice, as Warp does).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuestionView {
+    pub id: QuestionId,
+    pub task: TaskId,
+    /// The run that waits for the answer.
+    pub run: RunId,
+    pub stage: String,
+    /// The gate's name; absent for a missing decision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate: Option<String>,
+    /// What the person is asked: the gate's prompt, or the agent's question.
+    pub prompt: String,
+    /// The gate's expected answers (its `outputs`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outputs: Option<String>,
+    /// What the agent added when it opened the gate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    pub opened_at: Timestamp,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<String>,
+    /// Who answered, as the caller named themselves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answered_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answered_at: Option<Timestamp>,
+}
+
+impl QuestionView {
+    pub fn is_open(&self) -> bool {
+        self.answer.is_none()
+    }
+}
+
+/// `POST /v1/tasks/{id}/gates/{stage}/{gate}` and
+/// `POST /v1/tasks/{id}/stages/{stage}/decision`: a person's answer.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Answer {
+    pub answer: String,
+    /// Who is answering. The control socket is owner-only, so this is a label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
 }
 
 /// One item of the activity stream. The same shape is stored, streamed over
@@ -309,6 +374,48 @@ pub enum ActivityKind {
         output: String,
         #[serde(default)]
         is_error: bool,
+    },
+    /// The task entered a blueprint stage (§5.3).
+    StageStarted {
+        stage: String,
+        worker: String,
+        /// `inline` in the scope worker's session, `child-run`, or `scope` for a nested scope.
+        execution: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        inputs: Option<String>,
+    },
+    /// The scope's worker named the edge out of a stage, or out of `start`.
+    StageFinished {
+        stage: String,
+        to: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        outputs: Option<String>,
+    },
+    /// A gate opened; the run is BLOCKED until a person answers.
+    GateOpened {
+        question: QuestionId,
+        stage: String,
+        gate: String,
+        prompt: String,
+        outputs: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
+    },
+    /// No edge's condition held, so the run asks a person; it is BLOCKED until answered.
+    DecisionAsked {
+        question: QuestionId,
+        stage: String,
+        prompt: String,
+    },
+    /// A person answered a gate or a decision.
+    Answered {
+        question: QuestionId,
+        stage: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gate: Option<String>,
+        answer: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        by: Option<String>,
     },
     /// The harness session finished a turn with this result.
     Result {

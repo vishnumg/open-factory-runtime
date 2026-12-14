@@ -5,13 +5,17 @@
 //! session from the harness adapter, and everything that happens is recorded
 //! in the store and broadcast on the activity stream.
 //!
-//! This is the first slice of phase 2: manual triggers that target a worker,
-//! one harness turn per run, and `spawn_worker` on the control server.
-//! Blueprints and gates come next.
+//! Manual triggers start tasks at a worker or a blueprint stage. With a
+//! blueprint, core walks it (§5.3): the scope's worker names each edge with
+//! `finish_stage`, gates pause runs until a person answers, and every stage of
+//! another worker is a child run. Without one, workers hand work on with
+//! `spawn_worker` (§5.2).
 
 pub mod adapters;
+mod blueprint;
 mod control;
 mod runtime;
+mod scope;
 
 pub use adapters::*;
 pub use control::CONTROL_SERVER_NAME;

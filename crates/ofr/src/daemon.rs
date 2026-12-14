@@ -1,4 +1,4 @@
-//! Commands that go through ofrd: `run`, `attach`, `cancel` and `factory`.
+//! Commands that go through ofrd: `run`, `attach`, `answer`, `cancel` and `factory`.
 //!
 //! Each is one or two `/v1` calls through ofr-client. When nothing answers on
 //! the socket, ofr starts a per-user ofrd in the background, like Gradle or Bazel.
@@ -10,8 +10,9 @@ use std::time::Duration;
 
 use futures::StreamExt;
 use ofr_client::{ActivityQuery, Client, Error};
-use ofr_types::{Activity, ActivityKind, RunId, RunState, SubmitTask, Target, TaskView};
+use ofr_types::{Activity, ActivityKind, Answer, QuestionView, RunId, RunState, SubmitTask, Target, TaskView};
 use serde_json::json;
+use tokio::io::AsyncBufReadExt;
 
 pub const OK: u8 = 0;
 pub const NOT_OK: u8 = 1;
@@ -199,6 +200,92 @@ pub async fn attach(ctx: &Ctx, id: &str) -> u8 {
     follow(ctx, &client, &task).await
 }
 
+/// Who is answering: the OS user, as a label (the socket is owner-only).
+fn answerer() -> Option<String> {
+    std::env::var("USER").ok().filter(|u| !u.is_empty())
+}
+
+/// Post an answer to an open question of a task.
+async fn post_answer(client: &Client, task: &str, q: &QuestionView, answer: &str) -> Result<QuestionView, Error> {
+    let body = Answer {
+        answer: answer.to_string(),
+        by: answerer(),
+    };
+    match &q.gate {
+        Some(g) => client.answer_gate(task, &q.stage, g, &body).await,
+        None => client.answer_decision(task, &q.stage, &body).await,
+    }
+}
+
+fn describe(q: &QuestionView) -> String {
+    match &q.gate {
+        Some(g) => format!("gate `{g}` of stage `{}`", q.stage),
+        None => format!("the question at stage `{}`", q.stage),
+    }
+}
+
+pub async fn answer(ctx: &Ctx, id: &str, answer: &str, stage: Option<&str>, gate: Option<&str>) -> u8 {
+    let client = match connect(ctx).await {
+        Ok(c) => c,
+        Err(e) => return ctx.fail(&e),
+    };
+    let task = match client.task(id).await {
+        Ok(t) => t,
+        Err(e) => return ctx.api_fail(&e),
+    };
+    let open: Vec<&QuestionView> = task
+        .questions
+        .iter()
+        .filter(|q| q.is_open())
+        .filter(|q| stage.is_none_or(|s| q.stage == s))
+        .filter(|q| gate.is_none_or(|g| q.gate.as_deref() == Some(g)))
+        .collect();
+    let q = match open.as_slice() {
+        [one] => *one,
+        [] if stage.is_some() && gate.is_some() => {
+            // Let ofrd say why: no such gate, or not open.
+            let body = Answer {
+                answer: answer.to_string(),
+                by: answerer(),
+            };
+            return match client
+                .answer_gate(&task.id.to_string(), stage.unwrap(), gate.unwrap(), &body)
+                .await
+            {
+                Ok(_) => OK,
+                Err(e) => ctx.api_fail(&e),
+            };
+        }
+        [] => return ctx.fail(&format!("task {} has no open question to answer", task.id.short())),
+        many => {
+            let list: Vec<String> = many
+                .iter()
+                .map(|q| match &q.gate {
+                    Some(g) => format!("--stage {} --gate {g}", q.stage),
+                    None => format!("--stage {}", q.stage),
+                })
+                .collect();
+            return ctx.fail(&format!(
+                "task {} has {} open questions; pick one with {}",
+                task.id.short(),
+                many.len(),
+                list.join(" or ")
+            ));
+        }
+    };
+    match post_answer(&client, &task.id.to_string(), q, answer).await {
+        Ok(q) if ctx.json => {
+            println!("{}", serde_json::to_string(&q).unwrap());
+            OK
+        }
+        Ok(q) => {
+            println!("answered {} of task {}", describe(&q), task.id.short());
+            OK
+        }
+        Err(e) => ctx.api_fail(&e),
+    }
+}
+
 pub async fn cancel(ctx: &Ctx, id: &str) -> u8 {
     let client = match connect(ctx).await {
         Ok(c) => c,
@@ -259,7 +346,8 @@ pub async fn factory_ls(ctx: &Ctx) -> u8 {
     }
 }
 
-/// Stream a task's activity until its root run ends. Ctrl-C detaches.
+/// Stream a task's activity until its root run ends. Ctrl-C detaches. In a
+/// terminal, an open gate or question is answered by typing a line.
 async fn follow(ctx: &Ctx, client: &Client, task: &TaskView) -> u8 {
     let root = task.runs.first().map(|r| r.id);
     let short = task.id.short();
@@ -271,7 +359,10 @@ async fn follow(ctx: &Ctx, client: &Client, task: &TaskView) -> u8 {
         Ok(s) => Box::pin(s),
         Err(e) => return ctx.api_fail(&e),
     };
-    let mut printer = Printer::new(ctx.json);
+    let mut printer = Printer::new(ctx.json, short.clone());
+    let interactive = !ctx.json && std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    let mut input = tokio::io::BufReader::new(tokio::io::stdin()).lines();
+    let mut open: Vec<QuestionView> = vec![];
     let detach = tokio::signal::ctrl_c();
     tokio::pin!(detach);
     loop {
@@ -279,16 +370,36 @@ async fn follow(ctx: &Ctx, client: &Client, task: &TaskView) -> u8 {
             item = stream.next() => match item {
                 Some(Ok(a)) => {
                     printer.print(&a);
-                    if let ActivityKind::RunState { state, .. } = &a.kind
-                        && a.run == root
-                        && state.is_final()
-                    {
-                        return if *state == RunState::Succeeded { OK } else { NOT_OK };
+                    match &a.kind {
+                        ActivityKind::GateOpened { question, stage, gate, prompt, .. } => {
+                            open.push(question_of(&a, *question, stage, Some(gate), prompt));
+                        }
+                        ActivityKind::DecisionAsked { question, stage, prompt } => {
+                            open.push(question_of(&a, *question, stage, None, prompt));
+                        }
+                        ActivityKind::Answered { question, .. } => open.retain(|q| q.id != *question),
+                        ActivityKind::RunState { state, .. } if a.run == root && state.is_final() => {
+                            return if *state == RunState::Succeeded { OK } else { NOT_OK };
+                        }
+                        _ => {}
+                    }
+                    if interactive && !open.is_empty() && matches!(a.kind, ActivityKind::GateOpened { .. } | ActivityKind::DecisionAsked { .. }) {
+                        eprintln!("type the answer to {} and press Enter:", describe(&open[0]));
                     }
                 }
                 Some(Err(e)) => return ctx.fail(&e.to_string()),
                 None => return ctx.fail("ofrd closed the activity stream"),
             },
+            line = input.next_line(), if interactive && !open.is_empty() => {
+                let Ok(Some(line)) = line else { continue };
+                let line = line.trim();
+                if line.is_empty() {
+                    continue;
+                }
+                if let Err(e) = post_answer(client, &task.id.to_string(), &open[0], line).await {
+                    eprintln!("error: {e}");
+                }
+            }
             _ = &mut detach => {
                 if !ctx.json {
                     eprintln!(
@@ -302,20 +413,46 @@ async fn follow(ctx: &Ctx, client: &Client, task: &TaskView) -> u8 {
     }
 }
 
+fn question_of(
+    a: &Activity,
+    id: ofr_types::QuestionId,
+    stage: &str,
+    gate: Option<&String>,
+    prompt: &str,
+) -> QuestionView {
+    QuestionView {
+        id,
+        task: a.task,
+        run: a.run.unwrap_or_default(),
+        stage: stage.to_string(),
+        gate: gate.cloned(),
+        prompt: prompt.to_string(),
+        outputs: None,
+        note: None,
+        opened_at: a.time,
+        answer: None,
+        answered_by: None,
+        answered_at: None,
+    }
+}
+
 /// Prints activity: readable lines by default, the stream's JSON with `--json`.
 struct Printer {
     json: bool,
     color: bool,
     workers: HashMap<RunId, String>,
+    /// The task's short id, for the commands it prints.
+    task: String,
 }
 
 impl Printer {
-    fn new(json: bool) -> Self {
+    fn new(json: bool, task: String) -> Self {
         let color = std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
         Self {
             json,
             color,
             workers: HashMap::new(),
+            task,
         }
     }
 
@@ -380,6 +517,59 @@ impl Printer {
                 s
             }
             ActivityKind::Notice { message } => format!("note: {message}"),
+            ActivityKind::StageStarted {
+                stage,
+                worker,
+                execution,
+                ..
+            } => {
+                let how = match execution.as_str() {
+                    "inline" => "inline".to_string(),
+                    "scope" => format!("nested scope, driven by {worker}"),
+                    _ => format!("child run of {worker}"),
+                };
+                format!(
+                    "{} {}",
+                    self.bold(&format!("stage {stage}")),
+                    self.dim(&format!("({how})"))
+                )
+            }
+            ActivityKind::StageFinished { stage, to, .. } => self.dim(&format!("{stage} → {to}")),
+            ActivityKind::GateOpened {
+                stage,
+                gate,
+                prompt,
+                outputs,
+                note,
+                ..
+            } => {
+                let mut s = format!(
+                    "{} {}",
+                    self.bold(&format!("gate {gate} open at {stage}:")),
+                    prompt.trim()
+                );
+                if let Some(n) = note {
+                    s.push_str(&format!("\nnote: {}", n.trim()));
+                }
+                s.push_str(&format!("\nexpects: {}", outputs.trim()));
+                s.push_str(&format!(
+                    "\nanswer with: ofr answer {} --stage {stage} --gate {gate} \"<answer>\"",
+                    self.task
+                ));
+                s
+            }
+            ActivityKind::DecisionAsked { stage, prompt, .. } => format!(
+                "{} {}\nanswer with: ofr answer {} --stage {stage} \"<answer>\"",
+                self.bold(&format!("question at {stage}:")),
+                prompt.trim(),
+                self.task
+            ),
+            ActivityKind::Answered { gate, answer, by, .. } => format!(
+                "answered{}{}: {}",
+                gate.as_ref().map(|g| format!(" gate {g}")).unwrap_or_default(),
+                by.as_ref().map(|b| format!(" by {b}")).unwrap_or_default(),
+                answer.trim()
+            ),
             ActivityKind::HarnessStarted { harness, model, .. } => {
                 format!(
                     "{harness} started{}",

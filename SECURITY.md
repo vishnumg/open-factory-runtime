@@ -26,7 +26,16 @@ read activity. There is no TCP listener for the API and no accounts.
 Agents reach `ofrd` through an MCP server on Docker's bridge gateway. Each run has
 its own URL and a random bearer token, compared in constant time, and both stop
 working when the run ends. A run can only spawn workers that its factory's
-`spawnableBy` allows (§5.2).
+`spawnableBy` allows (§5.2). With a blueprint, agents cannot start runs at all:
+they name edges and open gates, and ofrd checks both against the blueprint and
+starts every child run itself.
+
+## Gate answers
+
+Gates and questions are answered only through the owner-only control socket. The
+`by` an answer records is the name the caller gives (the CLI sends `$USER`), a
+label rather than authentication, since anyone who can use the socket is the owner.
+An answer is passed to the agent as a message, like any other untrusted text.
 
 ## Secrets
 

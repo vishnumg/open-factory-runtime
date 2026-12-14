@@ -1,0 +1,129 @@
+# Running tasks
+
+This guide covers how work moves through ofr: tasks and runs, blueprints and
+gates, conversations with the foreman, and what happens when `ofrd` restarts.
+
+## Tasks and runs
+
+Work enters ofr only through a trigger (§5.4): a manual submission (`ofr run`, the
+`/v1` API), a schedule, a webhook, a forge event or a Slack event. Each trigger
+starts a **task**, aimed at a worker or a blueprint stage. A task is made of one
+or more **runs**: the root run, plus a child run for each stage handled by
+another worker, or each worker spawned by an agent.
+
+Every run is one agent session in its own sandbox. A run has one of seven states:
+
+| State | Meaning |
+| --- | --- |
+| `QUEUED` | Accepted, not yet started |
+| `INPROGRESS` | The agent is working |
+| `BLOCKED` | Waiting for a person: a gate, a question, or the next message in a conversation |
+| `SUCCEEDED` | Finished successfully |
+| `FAILED` | The agent ran and failed (with a reason) |
+| `ERROR` | The run could not start or was cut off, such as a missing secret or a failing setup command |
+| `CANCELLED` | Cancelled by a person |
+
+A task's state is its root run's state, shown as `BLOCKED` while any of its runs
+waits for a person, together with its blueprint position.
+
+## What a run needs
+
+- **Docker** on the host running `ofrd`.
+- **The `claude` binary.** It is mounted read-only into the sandbox, so the image
+  needs no installation. Set `claude_path` in [ofrd.toml](ofrd.md) if it is not
+  on `PATH`.
+- **Claude credentials** in `ofrd`'s environment: `CLAUDE_CODE_OAUTH_TOKEN`
+  (created with `claude setup-token`) or `ANTHROPIC_API_KEY`, unless the
+  harness's `auth` names a secret. Your own `~/.claude` login is never copied into
+  a sandbox.
+- **Secrets** the factory declares, read from `ofrd`'s environment by name.
+- **git** in the runner image, when the run spec lists repositories.
+
+## The sandbox
+
+Before the agent starts, each repository in the run spec is cloned on its default
+branch into `/workspace/<name>`, as the agent user, and then the runner's setup
+commands run. With exactly one repository, setup commands and the agent start
+inside it; otherwise they start in `/workspace`. Skills are installed in the agent
+user's `~/.claude/skills`, leaving the checkout untouched.
+
+ofr clones repositories and does nothing more with them. Branches, pushes and pull
+requests are left to the agents and the factory.
+
+```text
+$ ofr run --worker triage "Triage issue 12"
+task 3f9c0a1b2d4e started for worker triage
+[triage] sandbox ready: rust:1-bookworm
+[triage] checked out vishnumg/open-factory-runtime at 5f42476  (/workspace/open-factory-runtime)
+[triage] $ rustup component add clippy rustfmt  (exit 0)
+[triage] claude-code started with claude-opus-5-5
+[triage] ...
+[triage] SUCCEEDED
+```
+
+## Blueprints and gates
+
+When a factory has a blueprint (§5.3), a task aimed at the foreman (or at no
+target) walks the blueprint from `start`; `--stage S` starts at that stage. The
+worker driving each scope names every edge it takes. Stages handled by other
+workers run as child runs, and a gate pauses the task until a person answers:
+
+```text
+$ ofr run "Add a --version flag"
+task 3f9c0a1b2d4e started for the foreman
+[foreman] stage triage (child run of triage)
+...
+[review] gate approval open at review: Read the pull request and the review.
+         expects: 'approved' to hand off, or 'changes' with what to change.
+         answer with: ofr answer 3f9c0a1b2d4e --stage review --gate approval "<answer>"
+type the answer to gate `approval` of stage `review` and press Enter:
+```
+
+In a terminal, type the answer at the prompt. Otherwise, or later, use:
+
+```sh
+ofr answer 3f9c0a1b2d4e "approved"
+```
+
+Add `--stage` and `--gate` when several gates are open. The answer records who
+gave it: your user name, or `--by NAME`, such as `--by "claude for vishnu"`.
+
+When no edge's condition holds, the worker asks a question instead of guessing,
+and the run is `BLOCKED` until `ofr answer` replies.
+
+The detailed blueprint semantics ofr applies where the spec is silent are listed
+in [Spec conformance](spec-conformance.md#blueprints).
+
+## Conversations with the foreman
+
+A task the foreman runs, started with `ofr run` or from a Slack thread, is a
+conversation. After each of the foreman's turns (or, with a blueprint, once the
+blueprint reaches `end`) the task waits for your reply, showing the foreman's
+message.
+
+- Type your next message in the terminal, or send it with `ofr say TASK "text"`.
+  It continues the same session in the same sandbox.
+- A message sent while the foreman is working is delivered when its turn ends.
+- `ofr end TASK` ends the conversation. The foreman can also end it with its
+  `end_task` tool. Either way, the task ends `SUCCEEDED`.
+- After `conversation_sleep_minutes` (default 30) with no message, the sandbox
+  stops; your next message starts it again and resumes the session. After
+  `conversation_end_days` (default 7) the task ends `SUCCEEDED`.
+
+Tasks aimed at another worker, and tasks started by schedules, webhooks and forge
+events, end after their turn.
+
+## Restarts
+
+Restarting `ofrd`, to upgrade it or after a reboot or crash, keeps tasks that were
+waiting:
+
+- A task waiting at a gate or for an answer is still waiting, and `ofr answer`
+  works as before. Once answered, its agent continues in the same container with
+  its whole conversation. A container the host stopped is started again.
+- A task whose agent was in the middle of a turn when `ofrd` stopped ends as
+  `ERROR` (`interrupted: ofrd stopped during this turn`). Start it again with
+  `ofr run`. ofr never retries automatically.
+
+Each task runs from a snapshot of its factory taken when the factory was added, so
+edits reach only tasks started after the next `ofr factory add`.

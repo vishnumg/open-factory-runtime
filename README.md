@@ -218,10 +218,9 @@ Running choices (phase 2):
   agent run in `/workspace/<name>`, as Warp works from the repository root. With
   several repositories, or none, they start in `/workspace`. Skills go to the agent
   user's `~/.claude/skills`, so a checkout is left untouched.
-- **Network policies combine across levels** (Warp's rule): once the factory or a
-  worker declares a `networkPolicy`, the allowed and denied hosts of both combine,
-  lowercased, and a denial beats an allowance. Hosts are literal names or IP
-  addresses; a scheme, path, port, CIDR range or wildcard fails validation.
+- **Network policy hosts are literal and lowercased** (Warp's rule; the spec says
+  "literal hostnames or IP addresses"): a scheme, path, port, CIDR range or wildcard
+  fails validation.
 - **What this phase lacks fails closed**: a run with a `networkPolicy` or
   `cloudProviders` is an ERROR until egress enforcement and cloud identity exist.
 - **Stopping or restarting ofrd fails runs in progress**, including runs waiting at a
@@ -229,7 +228,9 @@ Running choices (phase 2):
   restart recovery in phase 3.
 
 These follow from the spec and are not choices: a run gets every non-deferred
-repository plus its `requiredRepos` (§5.1).
+repository plus its `requiredRepos` (§5.1), and `networkPolicy` is a nullable
+override (§4): a worker's replaces the factory's, `null` inherits, and `{}` denies
+all non-platform egress.
 
 ## Layout
 

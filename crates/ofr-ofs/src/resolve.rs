@@ -198,15 +198,15 @@ impl Factory {
             })
         });
 
-        // Network policy, Warp's rule (the spec is silent): once any level
-        // declares one, the hosts of every level combine. Hosts are lowercased.
+        // Network policy: a nullable override (§4), so the worker's replaces the
+        // factory's and null inherits. Hosts are lowercased (Warp's normalisation).
         let mut network_policy = None;
         if let Some(p) = m.network_policy.value() {
-            network_policy = Some(combine_policies(network_policy, p));
+            network_policy = Some(lowercase_hosts(p));
             o.insert("networkPolicy".into(), self.origin(MANIFEST, "/networkPolicy"));
         }
         if let Some(p) = w.file.network_policy.value() {
-            network_policy = Some(combine_policies(network_policy, p));
+            network_policy = Some(lowercase_hosts(p));
             o.insert("networkPolicy".into(), self.origin(&wf, "/networkPolicy"));
         }
 
@@ -410,26 +410,16 @@ impl Factory {
     }
 }
 
-/// Adds one level's network policy to what the levels above declared: allowed
-/// and denied hosts each combine, lowercased and without repeats (Warp's rule).
-fn combine_policies(base: Option<NetworkPolicy>, level: &NetworkPolicy) -> NetworkPolicy {
-    let merge = |a: Option<Vec<String>>, b: &Option<Vec<String>>| {
-        let mut out = a.unwrap_or_default();
-        for host in b.iter().flatten() {
-            let host = host.to_ascii_lowercase();
-            if !out.contains(&host) {
-                out.push(host);
-            }
-        }
-        (!out.is_empty()).then_some(out)
+/// A network policy with its hosts lowercased, as Warp normalises them.
+fn lowercase_hosts(p: &NetworkPolicy) -> NetworkPolicy {
+    let lower = |hosts: &Option<Vec<String>>| {
+        hosts
+            .as_ref()
+            .map(|h| h.iter().map(|x| x.to_ascii_lowercase()).collect())
     };
-    let base = base.unwrap_or(NetworkPolicy {
-        allowed_hosts: None,
-        denied_hosts: None,
-    });
     NetworkPolicy {
-        allowed_hosts: merge(base.allowed_hosts, &level.allowed_hosts),
-        denied_hosts: merge(base.denied_hosts, &level.denied_hosts),
+        allowed_hosts: lower(&p.allowed_hosts),
+        denied_hosts: lower(&p.denied_hosts),
     }
 }
 
@@ -458,16 +448,12 @@ fn walk<'a>(
 #[cfg(test)]
 mod tests {
     #[test]
-    fn network_policies_combine_across_levels() {
-        let policy = |allowed: &[&str], denied: &[&str]| NetworkPolicy {
-            allowed_hosts: (!allowed.is_empty()).then(|| allowed.iter().map(|h| h.to_string()).collect()),
-            denied_hosts: (!denied.is_empty()).then(|| denied.iter().map(|h| h.to_string()).collect()),
+    fn network_policy_hosts_are_lowercased() {
+        let p = NetworkPolicy {
+            allowed_hosts: Some(vec!["GitHub.com".into()]),
+            denied_hosts: None,
         };
-        let factory = combine_policies(None, &policy(&["GitHub.com", "pypi.org"], &[]));
-        let worker = combine_policies(Some(factory), &policy(&["github.com", "npmjs.org"], &["pypi.org"]));
-        assert_eq!(worker, policy(&["github.com", "pypi.org", "npmjs.org"], &["pypi.org"]));
-        // `{}` alone still declares a policy: no hosts allowed.
-        assert_eq!(combine_policies(None, &policy(&[], &[])), policy(&[], &[]));
+        assert_eq!(lowercase_hosts(&p).allowed_hosts, Some(vec!["github.com".to_string()]));
     }
 
     use super::*;

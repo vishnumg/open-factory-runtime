@@ -131,6 +131,25 @@ enum Command {
         #[arg(long, value_name = "NAME")]
         by: Option<String>,
     },
+    /// Send your next message to the foreman of a conversation. While the
+    /// foreman works, it waits for the foreman's turn to end.
+    Say {
+        /// The task id, or a unique prefix of it.
+        task: String,
+        /// The message.
+        text: String,
+        /// Who is writing, as recorded with the message. Default: your user name.
+        #[arg(long, value_name = "NAME")]
+        by: Option<String>,
+    },
+    /// End a conversation with the foreman. The task ends SUCCEEDED.
+    End {
+        /// The task id, or a unique prefix of it.
+        task: String,
+        /// Who ends it, as recorded. Default: your user name.
+        #[arg(long, value_name = "NAME")]
+        by: Option<String>,
+    },
     /// Stop a task and every run in it.
     Cancel {
         /// The task id, or a unique prefix of it.
@@ -265,6 +284,8 @@ fn main() -> ExitCode {
                     Command::Ps { all, factory, limit } => daemon::ps(&ctx, *all, factory.as_deref(), *limit).await,
                     Command::Attach { task } => daemon::attach(&ctx, task).await,
                     Command::Cancel { task } => daemon::cancel(&ctx, task).await,
+                    Command::Say { task, text, by } => daemon::say(&ctx, task, text, by.as_deref()).await,
+                    Command::End { task, by } => daemon::end(&ctx, task, by.as_deref()).await,
                     Command::Answer {
                         task,
                         answer,

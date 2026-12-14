@@ -46,6 +46,8 @@ pub fn router(rt: Runtime, ingress_url: Option<String>) -> Router {
         .route("/v1/tasks/{id}", get(task).delete(cancel))
         .route("/v1/tasks/{id}/gates/{stage}/{gate}", post(answer_gate))
         .route("/v1/tasks/{id}/stages/{stage}/decision", post(answer_decision))
+        .route("/v1/tasks/{id}/messages", post(send_message))
+        .route("/v1/tasks/{id}/end", post(end_task))
         .route("/v1/activity", get(activity))
         .with_state(rt)
 }
@@ -282,6 +284,22 @@ async fn answer_decision(
     Json(body): Json<Answer>,
 ) -> ApiResult<QuestionView> {
     Ok(Json(rt.answer(&id, &stage, None, body)?))
+}
+
+async fn send_message(
+    State(rt): State<Runtime>,
+    Path(id): Path<String>,
+    Json(body): Json<ofr_types::SendMessage>,
+) -> ApiResult<ofr_types::TaskView> {
+    Ok(Json(rt.message(&id, body)?))
+}
+
+async fn end_task(
+    State(rt): State<Runtime>,
+    Path(id): Path<String>,
+    body: Option<Json<ofr_types::EndTask>>,
+) -> ApiResult<ofr_types::TaskView> {
+    Ok(Json(rt.end(&id, body.map(|b| b.0).unwrap_or_default())?))
 }
 
 #[derive(Debug, Deserialize)]

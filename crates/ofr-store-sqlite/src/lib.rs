@@ -200,7 +200,14 @@ impl SqliteStore {
         let mut stmt = conn.prepare_cached("SELECT body FROM questions WHERE task = ?1 ORDER BY opened_at, id")?;
         let rows = stmt
             .query_map([task.to_string()], |r| r.get::<_, String>(0))?
-            .map(|b| Ok(serde_json::from_str(&b?)?))
+            .map(|b| {
+                let mut q: QuestionView = serde_json::from_str(&b?)?;
+                // Rows from before questions had a kind: a question without a gate was a decision.
+                if q.kind == ofr_types::QuestionKind::Gate && q.gate.is_none() {
+                    q.kind = ofr_types::QuestionKind::Decision;
+                }
+                Ok(q)
+            })
             .collect::<anyhow::Result<Vec<_>>>()?;
         Ok(rows)
     }
@@ -567,6 +574,7 @@ mod tests {
             id: ofr_types::QuestionId::new(),
             task: t.id,
             run: root.id,
+            kind: ofr_types::QuestionKind::Gate,
             stage: "review".into(),
             gate: Some("approval".into()),
             prompt: "Approve?".into(),

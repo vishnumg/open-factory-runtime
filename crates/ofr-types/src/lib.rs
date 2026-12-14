@@ -547,8 +547,23 @@ pub struct RunView {
     pub stage: Option<String>,
 }
 
-/// A question a run put to a person: a blueprint gate (§5.3), or the missing
-/// decision when no edge's condition holds (ofr's choice, as Warp does).
+/// What a question asks for.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuestionKind {
+    /// A blueprint gate (§5.3).
+    #[default]
+    Gate,
+    /// The missing decision when no edge's condition holds.
+    Decision,
+    /// The foreman's turn ended and it waits for your next message: the task
+    /// is a conversation (ofr's choice). Answered with `POST /v1/tasks/{id}/messages`.
+    Reply,
+}
+
+/// A question a run put to a person: a blueprint gate (§5.3), the missing
+/// decision when no edge's condition holds (ofr's choice, as Warp does), or
+/// the foreman's "your turn" in a conversation.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct QuestionView {
@@ -556,6 +571,10 @@ pub struct QuestionView {
     pub task: TaskId,
     /// The run that waits for the answer.
     pub run: RunId,
+    #[serde(default)]
+    pub kind: QuestionKind,
+    /// The blueprint stage; empty for a reply.
+    #[serde(default)]
     pub stage: String,
     /// The gate's name; absent for a missing decision.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -591,6 +610,23 @@ impl QuestionView {
 pub struct Answer {
     pub answer: String,
     /// Who is answering. The control socket is owner-only, so this is a label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
+}
+
+/// `POST /v1/tasks/{id}/messages`: a person's next message to the foreman.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SendMessage {
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
+}
+
+/// `POST /v1/tasks/{id}/end`: end a conversation. The task ends SUCCEEDED.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EndTask {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub by: Option<String>,
 }
@@ -710,6 +746,30 @@ pub enum ActivityKind {
         answer: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         by: Option<String>,
+    },
+    /// The foreman's turn ended and the task waits for your next message.
+    /// BLOCKED until a message or End.
+    YourTurn {
+        question: QuestionId,
+        /// The foreman's last message.
+        message: String,
+    },
+    /// A person's message to the foreman. `queued` when the foreman was still
+    /// working, so it goes in when the turn ends.
+    UserMessage {
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        by: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        queued: bool,
+    },
+    /// A conversation ended: the foreman called `end_task`, a person pressed
+    /// End, or it was idle too long. The task ends SUCCEEDED.
+    ConversationEnded {
+        /// `foreman`, `idle`, or who pressed End.
+        by: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        summary: Option<String>,
     },
     /// The harness session finished a turn with this result.
     Result {

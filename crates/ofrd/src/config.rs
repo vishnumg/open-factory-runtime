@@ -75,6 +75,11 @@ pub struct Config {
     /// `http://localhost:5173`. Default: none, so no CORS headers.
     #[serde(default)]
     pub api_cors_origins: Vec<String>,
+    /// Minutes a conversation with the foreman waits for your message before
+    /// its sandbox sleeps (stopped, kept; your next message wakes it). Default: 30.
+    pub conversation_sleep_minutes: Option<u64>,
+    /// Days a conversation waits for your message before it ends SUCCEEDED. Default: 7.
+    pub conversation_end_days: Option<u64>,
 }
 
 fn home() -> PathBuf {
@@ -140,6 +145,11 @@ impl Config {
             && (s.vcpus == 0 || s.memory_gb == 0)
         {
             return Err(anyhow!("default_shape needs at least 1 vCPU and 1 GB"));
+        }
+        if config.conversation_sleep_minutes == Some(0) || config.conversation_end_days == Some(0) {
+            return Err(anyhow!(
+                "conversation_sleep_minutes and conversation_end_days are at least 1"
+            ));
         }
         Ok(config)
     }
@@ -234,6 +244,8 @@ control_listen = "172.17.0.1:7777"
 control_host = "host.docker.internal"
 ingress_listen = "127.0.0.1:8088"
 ingress_url = "https://ofr.example.com"
+conversation_sleep_minutes = 10
+conversation_end_days = 2
 
 [forges.github]
 token_secret = "OFR_CLONE_TOKEN"
@@ -241,6 +253,10 @@ token_secret = "OFR_CLONE_TOKEN"
         )
         .unwrap();
         assert_eq!(c.default_shape, Some(Shape { vcpus: 4, memory_gb: 8 }));
+        assert_eq!(
+            (c.conversation_sleep_minutes, c.conversation_end_days),
+            (Some(10), Some(2))
+        );
         assert_eq!(c.socket(), PathBuf::from("/tmp/ofrd.sock"));
         assert_eq!(c.github_token_secret(), "OFR_CLONE_TOKEN");
         assert_eq!(Config::default().github_token_secret(), "GITHUB_TOKEN");

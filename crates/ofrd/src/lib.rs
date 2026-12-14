@@ -54,6 +54,14 @@ pub async fn runtime(config: &Config) -> anyhow::Result<Runtime> {
         default_image: config.default_image.clone().unwrap_or(defaults.default_image),
         control_listen: config.control_listen,
         control_host: config.control_host.clone(),
+        conversation_sleep: config
+            .conversation_sleep_minutes
+            .map(|m| std::time::Duration::from_secs(m * 60))
+            .unwrap_or(defaults.conversation_sleep),
+        conversation_end: config
+            .conversation_end_days
+            .map(|d| std::time::Duration::from_secs(d * 24 * 3600))
+            .unwrap_or(defaults.conversation_end),
     };
     Runtime::start(
         Adapters {

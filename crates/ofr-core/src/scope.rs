@@ -366,6 +366,11 @@ fn question(
         id: QuestionId::new(),
         task: ctx.id,
         run: live.run.id,
+        kind: if gate.is_some() {
+            ofr_types::QuestionKind::Gate
+        } else {
+            ofr_types::QuestionKind::Decision
+        },
         stage: stage.to_string(),
         gate,
         prompt,
@@ -407,7 +412,11 @@ pub(crate) async fn run_task(
     let outcome = match result {
         Ok(outputs) => {
             live.run.result = Some(outputs);
-            Ok(())
+            if ctx.conversation && live.run.parent.is_none() {
+                crate::chat::converse(inner, ctx, &mut live).await
+            } else {
+                Ok(())
+            }
         }
         Err(stop) => Err(stop),
     };

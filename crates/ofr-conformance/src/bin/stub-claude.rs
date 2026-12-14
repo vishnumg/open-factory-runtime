@@ -16,6 +16,7 @@
 //! - `exit: CODE`: the process exits at once, with no result.
 //! - `finish: TO | OUTPUTS | INPUTS`: the agent calls `finish_stage`; empty parts are left out.
 //! - `gate: NAME | NOTE`: the agent calls `open_gate`.
+//! - `end: SUMMARY`: the agent calls `end_task`.
 //! - `visit`: the agent writes `visit N`, counting the messages that asked so in
 //!   this process, which shows a session was continued.
 //! - `history`: the agent writes `history N`, counting every message of this
@@ -200,6 +201,9 @@ async fn turn(session: &str, mcp: &Value, prompt: &str, n: &mut u32) -> (String,
                     input["note"] = note.into();
                 }
                 last = tool(session, mcp, n, "open_gate", input).await;
+            }
+            "end" => {
+                last = tool(session, mcp, n, "end_task", json!({"summary": unescape(rest)})).await;
             }
             "history" => {
                 let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());

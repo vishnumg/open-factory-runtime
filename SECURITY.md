@@ -42,8 +42,14 @@ risk of instructions planted in an issue or a payload; it does not remove it.
 
 ## Sandboxes
 
-- Every run gets its own Docker container, removed when the run ends, when it is
-  cancelled, and when `ofrd` stops or starts again.
+- Every run gets its own Docker container, removed when its task ends or is
+  cancelled. A task waiting for a person keeps its containers while `ofrd` is
+  stopped, so it can carry on after a restart; when `ofrd` starts, it removes
+  every other container an earlier `ofrd` left behind.
+- A task's journal, kept to recover it after a restart, holds what its run rows
+  and activity already hold: the agent's final messages, the edges and gates it
+  named, and the questions put to people. Secret values are not written to it;
+  a resumed session reads them again from the secrets adapter.
 - A runner's `setupCommands` run as root, as an image's build steps would. The
   agent runs as a non-root `agent` user, with passwordless sudo inside the
   container once the image has sudo, so it can still install tools.

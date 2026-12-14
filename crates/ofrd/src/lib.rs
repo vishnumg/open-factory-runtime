@@ -247,14 +247,16 @@ pub async fn serve(
             }
         });
     }
-    // Stopping the runtime first cancels its tasks and ends every activity
-    // stream, so open `ofr attach` connections do not hold shutdown up.
+    // Stopping the runtime first interrupts turns in progress, leaves waiting
+    // tasks for the next ofrd, and ends every activity stream, so open
+    // `ofr attach` connections do not hold shutdown up.
     let stopping = rt.clone();
     let (stopped_tx, stopped_rx) = tokio::sync::oneshot::channel::<()>();
     let signal = async move {
         shutdown.await;
         if tokio::time::timeout(STOP_GRACE, stopping.shutdown()).await.is_err() {
             tracing::warn!("the runtime did not stop within {}s", STOP_GRACE.as_secs());
+            stopping.halt();
         }
         let _ = stopped_tx.send(());
     };

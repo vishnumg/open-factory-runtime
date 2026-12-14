@@ -205,7 +205,57 @@ impl Runner for DockerRunner {
         Ok(Arc::new(sandbox))
     }
 
-    async fn cleanup(&self) -> anyhow::Result<()> {
+    async fn attach(&self, id: &str) -> Result<Arc<dyn Sandbox>, String> {
+        let c = self
+            .docker
+            .inspect_container(id, None::<bollard::query_parameters::InspectContainerOptions>)
+            .await
+            .map_err(|e| format!("its container {id} is gone: {e}"))?;
+        let mine = c
+            .config
+            .as_ref()
+            .and_then(|c| c.labels.as_ref())
+            .and_then(|l| l.get(DAEMON_LABEL))
+            .is_some_and(|d| *d == self.daemon);
+        if !mine {
+            return Err(format!("container {id} does not belong to this ofrd"));
+        }
+        let image = c.config.and_then(|c| c.image).unwrap_or_default();
+        // A host restart stops every container; start it again.
+        let running = c.state.and_then(|s| s.running).unwrap_or(false);
+        if !running {
+            self.docker
+                .start_container(id, None)
+                .await
+                .map_err(|e| format!("could not start its container {id} again: {e}"))?;
+        }
+        Ok(Arc::new(DockerSandbox {
+            docker: self.docker.clone(),
+            id: c.id.unwrap_or_else(|| id.to_string()),
+            image,
+            agent: OnceCell::new(),
+        }))
+    }
+
+    async fn remove(&self, id: &str) -> anyhow::Result<()> {
+        match self
+            .docker
+            .remove_container(
+                id,
+                Some(RemoveContainerOptions {
+                    force: true,
+                    ..Default::default()
+                }),
+            )
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(bollard::errors::Error::DockerResponseServerError { status_code: 404, .. }) => Ok(()),
+            Err(e) => Err(e).context("removing the container"),
+        }
+    }
+
+    async fn cleanup(&self, keep: &[String]) -> anyhow::Result<()> {
         let options = ListContainersOptions {
             all: true,
             filters: Some(HashMap::from([(
@@ -215,7 +265,9 @@ impl Runner for DockerRunner {
             ..Default::default()
         };
         for c in self.docker.list_containers(Some(options)).await? {
-            if let Some(id) = c.id {
+            if let Some(id) = c.id
+                && !keep.contains(&id)
+            {
                 tracing::info!(container = %id, "removing a container an earlier ofrd left behind");
                 let _ = self
                     .docker
@@ -328,6 +380,10 @@ fn quote(s: &str) -> String {
 
 #[async_trait]
 impl Sandbox for DockerSandbox {
+    fn id(&self) -> &str {
+        &self.id
+    }
+
     fn image(&self) -> &str {
         &self.image
     }

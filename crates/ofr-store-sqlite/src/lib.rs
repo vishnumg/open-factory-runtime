@@ -8,11 +8,12 @@ use std::sync::Mutex;
 
 use anyhow::Context;
 use jiff::Timestamp;
-use ofr_core::{ActivityFilter, Store};
+use ofr_core::{ActivityFilter, Store, TaskFilter};
 use ofr_types::{
     Activity, DeliveryView, FactoryView, QuestionView, RunId, RunState, RunView, Target, TaskId, TaskView,
 };
 use rusqlite::{Connection, OptionalExtension, Row, params};
+use serde_json::Value;
 
 const MIGRATIONS: &[&str] = &[
     r#"
@@ -78,6 +79,16 @@ CREATE TABLE deliveries (
 );
 CREATE INDEX deliveries_source ON deliveries (factory, source, received_at);
 CREATE INDEX deliveries_key ON deliveries (factory, source, key);
+"#,
+    r#"
+ALTER TABLE tasks ADD COLUMN recovery TEXT;
+CREATE TABLE steps (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    task TEXT NOT NULL REFERENCES tasks (id),
+    run TEXT NOT NULL,
+    body TEXT NOT NULL
+);
+CREATE INDEX steps_task ON steps (task, seq);
 "#,
 ];
 
@@ -297,13 +308,30 @@ impl Store for SqliteStore {
         Ok(ids)
     }
 
-    fn tasks(&self, factory: Option<&str>, limit: usize) -> anyhow::Result<Vec<TaskView>> {
+    /// Newest first by insertion order: tasks are inserted when submitted and
+    /// never deleted, and their times have a varying number of digits.
+    fn tasks(&self, filter: &TaskFilter) -> anyhow::Result<Vec<TaskView>> {
         let conn = self.conn.lock().unwrap();
+        let states = (!filter.states.is_empty())
+            .then(|| serde_json::to_string(&filter.states))
+            .transpose()?;
         let mut stmt = conn.prepare(
-            "SELECT * FROM tasks WHERE (?1 IS NULL OR factory = ?1) ORDER BY created_at DESC, id DESC LIMIT ?2",
+            "SELECT * FROM tasks
+             WHERE (?1 IS NULL OR factory = ?1)
+               AND (?2 IS NULL OR state IN (SELECT value FROM json_each(?2)))
+               AND (?3 IS NULL OR rowid < (SELECT rowid FROM tasks WHERE id = ?3))
+             ORDER BY rowid DESC LIMIT ?4",
         )?;
         let mut tasks = stmt
-            .query_map(params![factory, limit as i64], task_from_row)?
+            .query_map(
+                params![
+                    filter.factory,
+                    states,
+                    filter.before.map(|t| t.to_string()),
+                    filter.limit as i64
+                ],
+                task_from_row,
+            )?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         for t in &mut tasks {
             t.runs = Self::runs_of(&conn, t.id)?;
@@ -398,20 +426,66 @@ impl Store for SqliteStore {
         Ok(items)
     }
 
-    fn unfinished_runs(&self) -> anyhow::Result<Vec<RunView>> {
+    fn unfinished_tasks(&self) -> anyhow::Result<Vec<TaskId>> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare("SELECT * FROM runs WHERE state IN (?1, ?2, ?3)")?;
-        let runs = stmt
+        let mut stmt = conn.prepare("SELECT id FROM tasks WHERE state IN (?1, ?2, ?3) ORDER BY created_at")?;
+        let ids = stmt
             .query_map(
                 params![
                     RunState::Queued.as_str(),
                     RunState::Inprogress.as_str(),
                     RunState::Blocked.as_str()
                 ],
-                run_from_row,
+                |r| r.get::<_, String>(0),
             )?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(runs)
+        ids.into_iter()
+            .map(|id| id.parse().map_err(|e| anyhow::anyhow!("bad task id `{id}`: {e}")))
+            .collect()
+    }
+
+    fn put_recovery(&self, task: TaskId, recovery: &Value) -> anyhow::Result<()> {
+        self.conn.lock().unwrap().execute(
+            "UPDATE tasks SET recovery = ?2 WHERE id = ?1",
+            params![task.to_string(), serde_json::to_string(recovery)?],
+        )?;
+        Ok(())
+    }
+
+    fn recovery(&self, task: TaskId) -> anyhow::Result<Option<Value>> {
+        let conn = self.conn.lock().unwrap();
+        let body: Option<Option<String>> = conn
+            .query_row("SELECT recovery FROM tasks WHERE id = ?1", [task.to_string()], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        Ok(body.flatten().map(|b| serde_json::from_str(&b)).transpose()?)
+    }
+
+    fn put_step(&self, task: TaskId, run: RunId, step: &Value) -> anyhow::Result<()> {
+        self.conn.lock().unwrap().execute(
+            "INSERT INTO steps (task, run, body) VALUES (?1, ?2, ?3)",
+            params![task.to_string(), run.to_string(), serde_json::to_string(step)?],
+        )?;
+        Ok(())
+    }
+
+    fn steps(&self, task: TaskId) -> anyhow::Result<Vec<(RunId, Value)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT run, body FROM steps WHERE task = ?1 ORDER BY seq")?;
+        let rows = stmt
+            .query_map([task.to_string()], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows.into_iter()
+            .map(|(run, body)| {
+                Ok((
+                    run.parse().map_err(|e| anyhow::anyhow!("bad run id `{run}`: {e}"))?,
+                    serde_json::from_str(&body)?,
+                ))
+            })
+            .collect()
     }
 
     fn blob_dir(&self) -> PathBuf {
@@ -510,7 +584,19 @@ mod tests {
 
         let hex = t.id.0.simple().to_string();
         assert_eq!(store.task_ids_with_prefix(&hex[..12]).unwrap(), vec![t.id]);
-        assert_eq!(store.unfinished_runs().unwrap().len(), 1);
+        assert_eq!(store.unfinished_tasks().unwrap(), vec![t.id]);
+        assert_eq!(store.recovery(t.id).unwrap(), None);
+        store.put_recovery(t.id, &serde_json::json!({"factory": "/x"})).unwrap();
+        assert_eq!(store.recovery(t.id).unwrap().unwrap()["factory"], "/x");
+        store
+            .put_step(t.id, root.id, &serde_json::json!({"step": "opening"}))
+            .unwrap();
+        store
+            .put_step(t.id, root.id, &serde_json::json!({"step": "turn_started"}))
+            .unwrap();
+        let steps = store.steps(t.id).unwrap();
+        assert_eq!(steps.len(), 2);
+        assert_eq!(steps[1], (root.id, serde_json::json!({"step": "turn_started"})));
 
         let mut a = Activity {
             schema: ACTIVITY_SCHEMA,
@@ -556,7 +642,71 @@ mod tests {
         // Reopening keeps everything and does not migrate twice.
         drop(store);
         let store = SqliteStore::open(&dir.path().join("ofr.db"), &dir.path().join("blobs")).unwrap();
-        assert_eq!(store.tasks(Some("f"), 10).unwrap().len(), 1);
+        let in_f = TaskFilter {
+            factory: Some("f".into()),
+            ..Default::default()
+        };
+        assert_eq!(store.tasks(&in_f).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn tasks_filter_by_factory_and_state_and_page_newest_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteStore::open(&dir.path().join("ofr.db"), &dir.path().join("blobs")).unwrap();
+        let mut made = vec![];
+        for (factory, state) in [
+            ("f", RunState::Succeeded),
+            ("g", RunState::Blocked),
+            ("f", RunState::Blocked),
+            ("f", RunState::Queued),
+        ] {
+            let mut t = task(factory);
+            store.put_task(&t).unwrap();
+            // An update keeps the task's place in the list.
+            t.state = state;
+            store.put_task(&t).unwrap();
+            made.push(t.id);
+        }
+        let ids = |filter: TaskFilter| -> Vec<TaskId> { store.tasks(&filter).unwrap().iter().map(|t| t.id).collect() };
+
+        assert_eq!(ids(TaskFilter::default()), vec![made[3], made[2], made[1], made[0]]);
+        assert_eq!(
+            ids(TaskFilter {
+                factory: Some("f".into()),
+                ..Default::default()
+            }),
+            vec![made[3], made[2], made[0]]
+        );
+        assert_eq!(
+            ids(TaskFilter {
+                states: vec![RunState::Blocked, RunState::Queued],
+                ..Default::default()
+            }),
+            vec![made[3], made[2], made[1]]
+        );
+        assert_eq!(
+            ids(TaskFilter {
+                factory: Some("f".into()),
+                states: vec![RunState::Blocked],
+                ..Default::default()
+            }),
+            vec![made[2]]
+        );
+        // Paging: two at a time, then the rest before the last one seen.
+        assert_eq!(
+            ids(TaskFilter {
+                limit: 2,
+                ..Default::default()
+            }),
+            vec![made[3], made[2]]
+        );
+        assert_eq!(
+            ids(TaskFilter {
+                before: Some(made[2]),
+                ..Default::default()
+            }),
+            vec![made[1], made[0]]
+        );
     }
 
     fn delivery(key: &str, outcome: ofr_types::DeliveryOutcome) -> DeliveryView {

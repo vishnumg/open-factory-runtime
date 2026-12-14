@@ -190,6 +190,12 @@ default_shape = { vcpus = 2, memory_gb = 4 }
 ingress_listen = "127.0.0.1:8088"         # webhook deliveries (§5.6); off when absent
 ingress_url = "https://ofr.example.com"   # the public URL senders use; default http://<ingress_listen>
 
+api_listen = "127.0.0.1:7420"             # the /v1 API on TCP too, like dockerd -H tcp://; off when absent
+api_token_secret = "OFRD_API_TOKEN"       # env var holding the bearer token; required with api_listen
+api_tls_cert = "/etc/ofr/cert.pem"        # with api_tls_key: TLS; required for a non-loopback api_listen
+api_tls_key = "/etc/ofr/key.pem"
+api_cors_origins = ["http://localhost:5173"]  # browser apps allowed to call it; default none
+
 [forges.github]
 token_secret = "GITHUB_TOKEN"             # the secret that clones private repositories
 ```
@@ -202,6 +208,14 @@ were waiting: a task waiting at a gate or for an answer is still waiting, and
 container with its whole conversation. A container the host stopped is started
 again. A task whose agent was in the middle of a turn when `ofrd` stopped ends as
 ERROR (`interrupted: ofrd stopped during this turn`); start it again with `ofr run`.
+
+The TCP listener is for clients on other machines and for browser apps such as
+the [control centre](https://github.com/vishnumg/open-factory-control). Every
+request needs `Authorization: Bearer <token>`. Plain HTTP is allowed only on a
+loopback address, for a TLS proxy or tunnel in front. `ofr` reaches it like
+`DOCKER_HOST`: `ofr --host tcp://127.0.0.1:7420`, or `OFR_HOST`, with the token in
+`OFR_TOKEN`; `https://host:port` hosts are checked against the machine's trusted
+certificates.
 
 ### Exit codes and JSON
 

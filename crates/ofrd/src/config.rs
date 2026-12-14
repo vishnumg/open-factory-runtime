@@ -60,6 +60,21 @@ pub struct Config {
     /// The public base URL senders use to reach the ingress, such as a tunnel's
     /// `https://ofr.example.com`. Default: `http://` and `ingress_listen`.
     pub ingress_url: Option<String>,
+    /// Where the opt-in TCP listener serves the `/v1` API, such as
+    /// `127.0.0.1:7420`, like dockerd's `-H tcp://`. Off when absent. Every
+    /// request on it needs the token.
+    pub api_listen: Option<SocketAddr>,
+    /// The environment variable, by name, that holds the TCP listener's
+    /// bearer token. Required with `api_listen`.
+    pub api_token_secret: Option<String>,
+    /// A PEM certificate chain: with `api_tls_key`, the TCP listener speaks TLS.
+    pub api_tls_cert: Option<PathBuf>,
+    /// The PEM private key for `api_tls_cert`.
+    pub api_tls_key: Option<PathBuf>,
+    /// Origins a browser app may call the TCP listener from, such as
+    /// `http://localhost:5173`. Default: none, so no CORS headers.
+    #[serde(default)]
+    pub api_cors_origins: Vec<String>,
 }
 
 fn home() -> PathBuf {
@@ -81,6 +96,19 @@ pub fn default_config_path() -> PathBuf {
 }
 
 pub use ofr_types::default_socket_path;
+
+/// `http(s)://host[:port]`, nothing more: what a browser sends as `Origin`.
+fn is_origin(o: &str) -> bool {
+    let Some(rest) = o.strip_prefix("https://").or_else(|| o.strip_prefix("http://")) else {
+        return false;
+    };
+    let (host, port) = rest.split_once(':').map_or((rest, None), |(h, p)| (h, Some(p)));
+    !host.is_empty()
+        && host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
+        && port.is_none_or(|p| p.parse::<u16>().is_ok())
+}
 
 impl Config {
     /// Read a config file. A missing file at the default path is an empty config.
@@ -107,12 +135,54 @@ impl Config {
         {
             return Err(anyhow!("ingress_url must start with https:// or http://"));
         }
+        config.check_api()?;
         if let Some(s) = &config.default_shape
             && (s.vcpus == 0 || s.memory_gb == 0)
         {
             return Err(anyhow!("default_shape needs at least 1 vCPU and 1 GB"));
         }
         Ok(config)
+    }
+
+    /// The TCP listener's settings hang together, and it is never plain
+    /// HTTP off this machine: a non-loopback address needs TLS.
+    fn check_api(&self) -> anyhow::Result<()> {
+        let tls = match (&self.api_tls_cert, &self.api_tls_key) {
+            (Some(_), Some(_)) => true,
+            (None, None) => false,
+            _ => return Err(anyhow!("api_tls_cert and api_tls_key go together")),
+        };
+        let Some(addr) = self.api_listen else {
+            if self.api_token_secret.is_some() || tls || !self.api_cors_origins.is_empty() {
+                return Err(anyhow!(
+                    "api_token_secret, api_tls_* and api_cors_origins need api_listen: the TCP listener is off"
+                ));
+            }
+            return Ok(());
+        };
+        match self.api_token_secret.as_deref() {
+            None => {
+                return Err(anyhow!(
+                    "api_listen needs api_token_secret: every TCP request must carry a token"
+                ));
+            }
+            Some("") => return Err(anyhow!("api_token_secret names no variable")),
+            Some(_) => {}
+        }
+        if !tls && !addr.ip().is_loopback() {
+            return Err(anyhow!(
+                "api_listen {addr} is reachable from other machines, so it needs api_tls_cert and api_tls_key; \
+                 use a loopback address behind a TLS proxy or tunnel otherwise"
+            ));
+        }
+        for o in &self.api_cors_origins {
+            if !is_origin(o) {
+                return Err(anyhow!(
+                    "api_cors_origins: `{o}` is not an origin like http://localhost:5173 (scheme, host and optional port, no path)"
+                ));
+            }
+        }
+        Ok(())
     }
 
     pub fn socket(&self) -> PathBuf {
@@ -185,5 +255,35 @@ token_secret = "OFR_CLONE_TOKEN"
         );
         assert_eq!(Config::default().ingress_base_url(), None);
         assert!(Config::parse("ingress_url = \"https://x\"").is_err());
+    }
+
+    #[test]
+    fn the_tcp_listener_needs_a_token_and_tls_off_this_machine() {
+        let ok = |t: &str| Config::parse(t).unwrap();
+        let err = |t: &str| format!("{:#}", Config::parse(t).unwrap_err());
+
+        let c = ok(r#"
+api_listen = "127.0.0.1:7420"
+api_token_secret = "OFRD_API_TOKEN"
+api_cors_origins = ["http://localhost:5173", "https://ofr.example.com"]
+"#);
+        assert_eq!(c.api_cors_origins.len(), 2);
+        assert!(err(r#"api_listen = "127.0.0.1:7420""#).contains("needs api_token_secret"));
+        assert!(err("api_listen = \"0.0.0.0:7420\"\napi_token_secret = \"T\"").contains("needs api_tls_cert"));
+        ok(r#"
+api_listen = "0.0.0.0:7420"
+api_token_secret = "T"
+api_tls_cert = "/etc/ofr/cert.pem"
+api_tls_key = "/etc/ofr/key.pem"
+"#);
+        assert!(
+            err("api_listen = \"127.0.0.1:1\"\napi_token_secret = \"T\"\napi_tls_cert = \"/c\"")
+                .contains("go together")
+        );
+        assert!(err(r#"api_token_secret = "T""#).contains("need api_listen"));
+        for bad in ["*", "localhost:5173", "http://localhost:5173/", "http://x:port"] {
+            let t = format!("api_listen = \"127.0.0.1:1\"\napi_token_secret = \"T\"\napi_cors_origins = [\"{bad}\"]");
+            assert!(err(&t).contains("is not an origin"), "{bad}");
+        }
     }
 }

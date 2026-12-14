@@ -1,10 +1,13 @@
-//! ofr-client: a client for ofrd's `/v1` API, over its Unix socket.
+//! ofr-client: a client for ofrd's `/v1` API, over its Unix socket or its
+//! opt-in TCP listener (with a bearer token, and TLS for `https://`).
 //!
 //! One method per endpoint, typed with ofr-types. It never links the runtime,
 //! so the `ofr` CLI and other Rust tools stay small.
 
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
+use std::sync::Arc;
 
 use bytes::{Bytes, BytesMut};
 use futures::{Stream, StreamExt};
@@ -17,13 +20,14 @@ use ofr_types::{
     RunState, SubmitTask, TaskView, VersionView,
 };
 use serde::de::DeserializeOwned;
-use tokio::net::UnixStream;
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::{TcpStream, UnixStream};
 
 /// Why a call failed.
 #[derive(Debug)]
 pub enum Error {
-    /// Nothing answers on the socket.
-    Unavailable { socket: PathBuf, source: std::io::Error },
+    /// Nothing answers at the host.
+    Unavailable { host: Host, source: std::io::Error },
     /// ofrd answered with an error.
     Api { status: StatusCode, body: ErrorBody },
     /// Anything else: a broken connection or an unexpected response.
@@ -33,7 +37,7 @@ pub enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Unavailable { socket, source } => write!(f, "ofrd is not running on {} ({source})", socket.display()),
+            Self::Unavailable { host, source } => write!(f, "ofrd is not running on {host} ({source})"),
             Self::Api { body, .. } => f.write_str(&body.error),
             Self::Other(m) => f.write_str(m),
         }
@@ -44,10 +48,89 @@ impl std::error::Error for Error {}
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// Where ofrd's API is, like `DOCKER_HOST`: `unix:///path/ofrd.sock`,
+/// `tcp://host:port` (plain HTTP) or `https://host:port`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Host {
+    Unix(PathBuf),
+    Tcp(String),
+    Https(String),
+}
+
+impl FromStr for Host {
+    type Err = String;
+    fn from_str(s: &str) -> std::result::Result<Self, String> {
+        let authority = |rest: &str| -> std::result::Result<String, String> {
+            let rest = rest.trim_end_matches('/');
+            match rest.rsplit_once(':') {
+                Some((h, p)) if !h.is_empty() && p.parse::<u16>().is_ok() => Ok(rest.to_string()),
+                _ => Err(format!("`{s}` needs a host and a port, such as tcp://127.0.0.1:7420")),
+            }
+        };
+        if let Some(path) = s.strip_prefix("unix://") {
+            Ok(Self::Unix(PathBuf::from(path)))
+        } else if let Some(rest) = s.strip_prefix("tcp://").or_else(|| s.strip_prefix("http://")) {
+            Ok(Self::Tcp(authority(rest)?))
+        } else if let Some(rest) = s.strip_prefix("https://") {
+            Ok(Self::Https(authority(rest)?))
+        } else if s.starts_with('/') {
+            Ok(Self::Unix(PathBuf::from(s)))
+        } else {
+            Err(format!(
+                "`{s}` is not a host: use unix:///path, tcp://host:port or https://host:port"
+            ))
+        }
+    }
+}
+
+impl fmt::Display for Host {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unix(p) => write!(f, "{}", p.display()),
+            Self::Tcp(a) => write!(f, "tcp://{a}"),
+            Self::Https(a) => write!(f, "https://{a}"),
+        }
+    }
+}
+
+/// A connection to ofrd, whatever it runs over.
+trait Conn: AsyncRead + AsyncWrite + Unpin + Send + 'static {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send + 'static> Conn for T {}
+
 /// A client for one ofrd.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Client {
-    socket: PathBuf,
+    host: Host,
+    token: Option<String>,
+    tls: Option<tokio_rustls::TlsConnector>,
+}
+
+impl fmt::Debug for Client {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Client")
+            .field("host", &self.host)
+            .field("token", &self.token.as_ref().map(|_| "…"))
+            .finish()
+    }
+}
+
+fn tls_connector() -> Result<tokio_rustls::TlsConnector> {
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in rustls_native_certs::load_native_certs().certs {
+        let _ = roots.add(cert);
+    }
+    if roots.is_empty() {
+        return Err(Error::Other(
+            "no trusted root certificates found on this machine".into(),
+        ));
+    }
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| Error::Other(format!("TLS setup failed: {e}")))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(tokio_rustls::TlsConnector::from(Arc::new(config)))
 }
 
 /// Which activity to stream.
@@ -106,30 +189,70 @@ fn encode(s: &str) -> String {
 }
 
 impl Client {
+    /// A client for ofrd's Unix socket.
     pub fn new(socket: impl AsRef<Path>) -> Self {
         Self {
-            socket: socket.as_ref().to_path_buf(),
+            host: Host::Unix(socket.as_ref().to_path_buf()),
+            token: None,
+            tls: None,
         }
     }
 
-    pub fn socket(&self) -> &Path {
-        &self.socket
+    /// A client for any host. `token` is sent as a bearer token, which ofrd's
+    /// TCP listener requires.
+    pub fn connect(host: Host, token: Option<String>) -> Result<Self> {
+        let tls = match host {
+            Host::Https(_) => Some(tls_connector()?),
+            _ => None,
+        };
+        Ok(Self { host, token, tls })
+    }
+
+    pub fn host(&self) -> &Host {
+        &self.host
+    }
+
+    async fn open(&self) -> Result<(Box<dyn Conn>, String)> {
+        let unavailable = |source| Error::Unavailable {
+            host: self.host.clone(),
+            source,
+        };
+        Ok(match &self.host {
+            Host::Unix(path) => (
+                Box::new(UnixStream::connect(path).await.map_err(unavailable)?),
+                "ofrd".to_string(),
+            ),
+            Host::Tcp(addr) => (
+                Box::new(TcpStream::connect(addr).await.map_err(unavailable)?),
+                addr.clone(),
+            ),
+            Host::Https(addr) => {
+                let tcp = TcpStream::connect(addr).await.map_err(unavailable)?;
+                let name = addr.rsplit_once(':').map_or(addr.as_str(), |(h, _)| h);
+                let name = rustls::pki_types::ServerName::try_from(name.trim_matches(['[', ']']).to_string())
+                    .map_err(|e| Error::Other(format!("`{name}` is not a server name: {e}")))?;
+                let tls = self.tls.as_ref().expect("https has a TLS connector");
+                let stream = tls
+                    .connect(name, tcp)
+                    .await
+                    .map_err(|e| Error::Other(format!("TLS with {addr} failed: {e}")))?;
+                (Box::new(stream), addr.clone())
+            }
+        })
     }
 
     async fn send(&self, method: Method, path: &str, body: Option<Vec<u8>>) -> Result<Response<Incoming>> {
-        let stream = UnixStream::connect(&self.socket)
-            .await
-            .map_err(|source| Error::Unavailable {
-                socket: self.socket.clone(),
-                source,
-            })?;
+        let (stream, authority) = self.open().await?;
         let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
             .await
             .map_err(|e| Error::Other(format!("connecting to ofrd: {e}")))?;
         tokio::spawn(async move {
             let _ = conn.await;
         });
-        let mut req = Request::builder().method(method).uri(path).header("host", "ofrd");
+        let mut req = Request::builder().method(method).uri(path).header("host", authority);
+        if let Some(t) = &self.token {
+            req = req.header("authorization", format!("Bearer {t}"));
+        }
         if body.is_some() {
             req = req.header("content-type", "application/json");
         }
@@ -387,5 +510,25 @@ mod tests {
     #[test]
     fn encodes_path_segments() {
         assert_eq!(encode("my factory/x"), "my%20factory%2Fx");
+    }
+
+    #[test]
+    fn hosts_read_like_docker_host() {
+        let h = |s: &str| s.parse::<Host>();
+        assert_eq!(
+            h("unix:///run/ofr/ofrd.sock"),
+            Ok(Host::Unix("/run/ofr/ofrd.sock".into()))
+        );
+        assert_eq!(h("/run/ofr/ofrd.sock"), Ok(Host::Unix("/run/ofr/ofrd.sock".into())));
+        assert_eq!(h("tcp://127.0.0.1:7420"), Ok(Host::Tcp("127.0.0.1:7420".into())));
+        assert_eq!(h("http://box.local:7420/"), Ok(Host::Tcp("box.local:7420".into())));
+        assert_eq!(
+            h("https://ofr.example.com:443"),
+            Ok(Host::Https("ofr.example.com:443".into()))
+        );
+        for bad in ["tcp://127.0.0.1", "https://ofr.example.com", "ofrd.sock", "ftp://x:1"] {
+            assert!(h(bad).is_err(), "{bad}");
+        }
+        assert_eq!(h("https://x:443").unwrap().to_string(), "https://x:443");
     }
 }

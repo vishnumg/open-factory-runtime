@@ -199,6 +199,17 @@ enum FactoryCommand {
     },
     /// List the factories ofrd hosts.
     Ls,
+    /// Write the starter factory into an empty or missing directory on
+    /// ofrd's machine, and add it (`ofr init` and `ofr factory add` in one).
+    New {
+        dir: PathBuf,
+        /// Factory name. Defaults to the directory's name.
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// Stop hosting a factory. Its files stay where they are. Refused while
+    /// any of its tasks is open.
+    Rm { name: String },
 }
 
 fn main() -> ExitCode {
@@ -263,6 +274,10 @@ fn main() -> ExitCode {
                     } => daemon::answer(&ctx, task, answer, stage.as_deref(), gate.as_deref(), by.as_deref()).await,
                     Command::Factory(FactoryCommand::Add { dir }) => daemon::factory_add(&ctx, dir).await,
                     Command::Factory(FactoryCommand::Ls) => daemon::factory_ls(&ctx).await,
+                    Command::Factory(FactoryCommand::New { dir, name }) => {
+                        daemon::factory_new(&ctx, dir, name.as_deref()).await
+                    }
+                    Command::Factory(FactoryCommand::Rm { name }) => daemon::factory_rm(&ctx, name).await,
                     Command::Automation(AutomationCommand::Ls { which }) => {
                         daemon::automation_ls(&ctx, which.factory.as_deref(), which.dir.as_deref()).await
                     }

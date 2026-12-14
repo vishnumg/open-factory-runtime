@@ -2964,3 +2964,194 @@ async fn slack_automations_outside_the_rules_are_refused() {
     }
     ofrd.stop().await;
 }
+
+// Changing factories through ofrd (ofr's choice; the spec defines the tree,
+// §2, not how it is edited): a change set is checked as `factory add` checks
+// a factory, then written in place and the factory reloaded.
+
+fn status(err: ofr_client::Error) -> (u16, Vec<String>) {
+    match err {
+        ofr_client::Error::Api { status, body } => (status.as_u16(), body.diagnostics),
+        other => panic!("{other}"),
+    }
+}
+
+fn sha(dir: &Path, rel: &str) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(std::fs::read(dir.join(rel)).unwrap())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn factory_files_change_in_place_only_when_valid() {
+    if !docker_available().await {
+        return;
+    }
+    let ofrd = Ofrd::start(&[("SET_ONE", "x")]).await;
+    let f = basic("secrets: [SET_ONE, MISSING_ONE]\n", "description: helps");
+    let dir = f.path();
+    let c = &ofrd.client;
+    c.add_factory(&dir.to_string_lossy()).await.unwrap();
+
+    let files = c.factory_files("case").await.unwrap();
+    let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(
+        paths,
+        [
+            "factory.yaml",
+            "runners/box.yaml",
+            "workers/foreman/worker.md",
+            "workers/helper/worker.md"
+        ]
+    );
+    let manifest_file = c.factory_file("case", "factory.yaml").await.unwrap();
+    assert_eq!(manifest_file.sha256, sha(dir, "factory.yaml"));
+
+    let secrets = c.factory_secrets("case").await.unwrap();
+    let secrets: Vec<(&str, bool)> = secrets.iter().map(|s| (s.name.as_str(), s.set)).collect();
+    assert_eq!(secrets, [("SET_ONE", true), ("MISSING_ONE", false)]);
+
+    // A valid change: a new worker and an edited manifest, together.
+    let edited = format!("{}description: edited\n", manifest_file.content);
+    let change = ofr_types::FactoryChanges {
+        writes: vec![
+            ofr_types::FileWrite {
+                path: "factory.yaml".into(),
+                content: edited.clone(),
+                base: Some(manifest_file.sha256.clone()),
+            },
+            ofr_types::FileWrite {
+                path: "workers/extra/worker.md".into(),
+                content: worker("description: extra", "Extra."),
+                base: None,
+            },
+        ],
+        deletes: vec![],
+        by: Some("conformance".into()),
+    };
+    let view = c.change_factory("case", &change).await.unwrap();
+    assert_eq!(view.workers.len(), 3);
+    assert_eq!(view.description.as_deref(), Some("edited"));
+    assert_eq!(std::fs::read_to_string(dir.join("factory.yaml")).unwrap(), edited);
+    let config = c.factory_config("case").await.unwrap();
+    assert_eq!(config.manifest["description"], "edited");
+    assert!(config.resolved["workers"]["extra"].is_object(), "{}", config.resolved);
+
+    // An invalid change (a second foreman, §5.2) is refused and nothing is written.
+    let helper = std::fs::read_to_string(dir.join("workers/helper/worker.md")).unwrap();
+    let bad = ofr_types::FactoryChanges {
+        writes: vec![ofr_types::FileWrite {
+            path: "workers/helper/worker.md".into(),
+            content: worker("workerRole: foreman", "Another foreman."),
+            base: Some(sha(dir, "workers/helper/worker.md")),
+        }],
+        ..Default::default()
+    };
+    let (code, diagnostics) = status(c.change_factory("case", &bad).await.unwrap_err());
+    assert_eq!(code, 422);
+    assert!(diagnostics.iter().any(|d| d.contains("§5.2")), "{diagnostics:?}");
+    assert_eq!(
+        std::fs::read_to_string(dir.join("workers/helper/worker.md")).unwrap(),
+        helper
+    );
+
+    // A stale base is a conflict.
+    let stale = ofr_types::FactoryChanges {
+        writes: vec![ofr_types::FileWrite {
+            path: "factory.yaml".into(),
+            content: manifest_file.content.clone(),
+            base: Some(manifest_file.sha256.clone()),
+        }],
+        ..Default::default()
+    };
+    assert_eq!(status(c.change_factory("case", &stale).await.unwrap_err()).0, 409);
+
+    // Paths outside the tree are refused.
+    for path in ["../outside.txt", "README.md", "/etc/passwd", "workers/../factory.yaml"] {
+        let escape = ofr_types::FactoryChanges {
+            writes: vec![ofr_types::FileWrite {
+                path: path.into(),
+                content: "x".into(),
+                base: None,
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            status(c.change_factory("case", &escape).await.unwrap_err()).0,
+            400,
+            "{path}"
+        );
+    }
+    assert!(!dir.parent().unwrap().join("outside.txt").exists());
+
+    // Renaming the factory in place is refused.
+    let renamed = ofr_types::FactoryChanges {
+        writes: vec![ofr_types::FileWrite {
+            path: "factory.yaml".into(),
+            content: edited.replace("name: case", "name: other"),
+            base: Some(sha(dir, "factory.yaml")),
+        }],
+        ..Default::default()
+    };
+    assert_eq!(status(c.change_factory("case", &renamed).await.unwrap_err()).0, 400);
+
+    // A delete removes the file and the directory it leaves empty.
+    let delete = ofr_types::FactoryChanges {
+        deletes: vec![ofr_types::FileDelete {
+            path: "workers/extra/worker.md".into(),
+            base: sha(dir, "workers/extra/worker.md"),
+        }],
+        ..Default::default()
+    };
+    assert_eq!(c.change_factory("case", &delete).await.unwrap().workers.len(), 2);
+    assert!(!dir.join("workers/extra").exists());
+    ofrd.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn factories_are_created_and_removed() {
+    if !docker_available().await {
+        return;
+    }
+    let ofrd = Ofrd::start(&[]).await;
+    let c = &ofrd.client;
+    let parent = tempfile::tempdir().unwrap();
+    let dir = parent.path().join("fresh");
+    let view = c.new_factory(&dir.to_string_lossy(), "fresh").await.unwrap();
+    assert_eq!(view.name, "fresh");
+    assert!(dir.join("factory.yaml").exists());
+    // Only into an empty or missing directory.
+    assert_eq!(
+        status(c.new_factory(&dir.to_string_lossy(), "again").await.unwrap_err()).0,
+        409
+    );
+
+    let removed = c.remove_factory("fresh").await.unwrap();
+    assert_eq!(removed.name, "fresh");
+    assert!(c.factories().await.unwrap().iter().all(|f| f.name != "fresh"));
+    assert!(dir.join("factory.yaml").exists(), "files stay");
+    assert_eq!(status(c.remove_factory("fresh").await.unwrap_err()).0, 404);
+
+    // Not while a task is open.
+    let f = gated();
+    let task = submit_to(c, f.path(), Target::default(), "finish: review | | look").await;
+    until(c, &task, 0, is_question).await;
+    assert_eq!(status(c.remove_factory("case").await.unwrap_err()).0, 409);
+    c.cancel(&task.id.short()).await.unwrap();
+    finish(c, &task).await;
+    // The task ends a moment before ofrd lets go of it.
+    let mut removed = Err(());
+    for _ in 0..50 {
+        match c.remove_factory("case").await {
+            Ok(v) => {
+                removed = Ok(v);
+                break;
+            }
+            Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+        }
+    }
+    assert!(removed.is_ok(), "the factory was not removed after its task ended");
+    ofrd.stop().await;
+}

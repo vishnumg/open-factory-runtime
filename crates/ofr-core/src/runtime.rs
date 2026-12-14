@@ -235,7 +235,7 @@ pub(crate) struct Inner {
     pub ingress_lock: tokio::sync::Mutex<()>,
     /// Live tasks by the thread they started in: factory, channel, thread.
     pub threads: Mutex<HashMap<(String, String, String), Vec<TaskId>>>,
-    tasks: Mutex<HashMap<TaskId, Arc<TaskCtx>>>,
+    pub(crate) tasks: Mutex<HashMap<TaskId, Arc<TaskCtx>>>,
     /// Serializes record-then-broadcast so sequence order is broadcast order.
     activity_lock: Mutex<()>,
     bus: broadcast::Sender<Activity>,
@@ -244,6 +244,8 @@ pub(crate) struct Inner {
     interrupt: CancellationToken,
     /// Serializes making factory copies with removing unused ones.
     copies: Mutex<()>,
+    /// Serializes changes to factories' files.
+    pub(crate) changes: tokio::sync::Mutex<()>,
     /// Set once restart recovery has picked up every task, so the copies
     /// those tasks use are not removed before.
     recovered: std::sync::atomic::AtomicBool,
@@ -310,6 +312,7 @@ impl Runtime {
             shutdown,
             interrupt: CancellationToken::new(),
             copies: Mutex::new(()),
+            changes: tokio::sync::Mutex::new(()),
             recovered: Default::default(),
             me: me.clone(),
         });
@@ -374,44 +377,14 @@ impl Runtime {
     /// Load a factory. `strict` refuses it when a name in an alias key cannot
     /// be looked up; ofrd reloading its factories at start only warns, and
     /// those triggers never match.
-    async fn load(&self, path: &str, added_at: Option<Timestamp>, strict: bool) -> Result<FactoryView, RuntimeError> {
+    pub(crate) async fn load(
+        &self,
+        path: &str,
+        added_at: Option<Timestamp>,
+        strict: bool,
+    ) -> Result<FactoryView, RuntimeError> {
         let root = std::path::absolute(path).map_err(|e| RuntimeError::Invalid(format!("{path}: {e}")))?;
-        let report = ofr_ofs::load(&root).map_err(|e| RuntimeError::Invalid(e.to_string()))?;
-        if report.errors() > 0 || report.factory.is_none() {
-            let diagnostics: Vec<String> = report.diagnostics.iter().map(|d| d.to_string()).collect();
-            return Err(RuntimeError::Refused {
-                message: format!(
-                    "the factory at {} has {} error(s); run `ofr validate` to see them",
-                    root.display(),
-                    report.errors()
-                ),
-                diagnostics,
-            });
-        }
-        let factory = report.factory.unwrap();
-        // ofr's event catalogs and signature schemes, on top of the spec's rules (§5.4, §5.6).
-        let catalog = crate::triggers::check(&factory);
-        if !catalog.is_empty() {
-            return Err(RuntimeError::Refused {
-                message: format!(
-                    "the factory at {} has {} error(s) against ofr's event sources",
-                    root.display(),
-                    catalog.len()
-                ),
-                diagnostics: catalog.iter().map(|d| d.to_string()).collect(),
-            });
-        }
-        let triggers = self
-            .look_up_aliases(&factory, strict)
-            .await
-            .map_err(|d| RuntimeError::Refused {
-                message: format!(
-                    "the factory at {} has {} name(s) ofr could not look up",
-                    root.display(),
-                    d.len()
-                ),
-                diagnostics: d.iter().map(|d| d.to_string()).collect(),
-            })?;
+        let (_, triggers) = self.check(&root, &root, strict).await?;
         // Tasks run from a copy of the factory as it was added, so an edit on
         // disk reaches only tasks started after the factory is added again,
         // and a task ofrd recovers after a restart runs the factory it started with.
@@ -453,6 +426,54 @@ impl Runtime {
         self.inner.prune_copies();
         self.inner.schedule_wake.notify_one();
         Ok(view)
+    }
+
+    /// Check the factory tree at `dir` against the spec and ofr's event
+    /// sources, and look up the names in its alias keys. `shown` is the path
+    /// messages name (a change is checked in a scratch copy).
+    pub(crate) async fn check(
+        &self,
+        dir: &std::path::Path,
+        shown: &std::path::Path,
+        strict: bool,
+    ) -> Result<(ofr_ofs::Factory, HashMap<String, Vec<ofr_ofs::model::Trigger>>), RuntimeError> {
+        let report = ofr_ofs::load(dir).map_err(|e| RuntimeError::Invalid(e.to_string()))?;
+        if report.errors() > 0 || report.factory.is_none() {
+            let diagnostics: Vec<String> = report.diagnostics.iter().map(|d| d.to_string()).collect();
+            return Err(RuntimeError::Refused {
+                message: format!(
+                    "the factory at {} has {} error(s); run `ofr validate` to see them",
+                    shown.display(),
+                    report.errors()
+                ),
+                diagnostics,
+            });
+        }
+        let factory = report.factory.unwrap();
+        // ofr's event catalogs and signature schemes, on top of the spec's rules (§5.4, §5.6).
+        let catalog = crate::triggers::check(&factory);
+        if !catalog.is_empty() {
+            return Err(RuntimeError::Refused {
+                message: format!(
+                    "the factory at {} has {} error(s) against ofr's event sources",
+                    shown.display(),
+                    catalog.len()
+                ),
+                diagnostics: catalog.iter().map(|d| d.to_string()).collect(),
+            });
+        }
+        let triggers = self
+            .look_up_aliases(&factory, strict)
+            .await
+            .map_err(|d| RuntimeError::Refused {
+                message: format!(
+                    "the factory at {} has {} name(s) ofr could not look up",
+                    shown.display(),
+                    d.len()
+                ),
+                diagnostics: d.iter().map(|d| d.to_string()).collect(),
+            })?;
+        Ok((factory, triggers))
     }
 
     pub fn factories(&self) -> Vec<FactoryView> {
@@ -1059,7 +1080,7 @@ fn journal(store: &dyn Store, task: TaskId) -> anyhow::Result<Vec<(RunId, Step)>
 
 impl Inner {
     /// Where factory copies are kept.
-    fn copies_dir(&self) -> PathBuf {
+    pub(crate) fn copies_dir(&self) -> PathBuf {
         self.adapters.store.blob_dir().join("factories")
     }
 

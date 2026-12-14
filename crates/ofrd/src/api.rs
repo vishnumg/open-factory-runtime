@@ -3,7 +3,7 @@
 use std::convert::Infallible;
 use std::sync::Arc;
 
-use axum::extract::{Path, Query, Request, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -12,7 +12,9 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures::{Stream, StreamExt};
 use ofr_core::{ActivityFilter, Runtime, RuntimeError, TaskFilter};
-use ofr_types::{API_VERSION, AddFactory, Answer, ErrorBody, FireAutomation, QuestionView, SubmitTask, VersionView};
+use ofr_types::{
+    API_VERSION, AddFactory, Answer, ErrorBody, FactoryChanges, FireAutomation, QuestionView, SubmitTask, VersionView,
+};
 use serde::Deserialize;
 use subtle::ConstantTimeEq;
 use tower_http::cors::{AllowOrigin, CorsLayer};
@@ -24,7 +26,15 @@ pub fn router(rt: Runtime, ingress_url: Option<String>) -> Router {
     Router::new()
         .route("/v1/version", get(version))
         .route("/v1/factories", get(factories).post(add_factory))
-        .route("/v1/factories/{f}", get(factory))
+        .route("/v1/factories/{f}", get(factory).delete(remove_factory))
+        .route("/v1/factories/{f}/files", get(factory_files))
+        .route("/v1/factories/{f}/files/{*path}", get(factory_file))
+        .route(
+            "/v1/factories/{f}/changes",
+            post(change_factory).layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
+        )
+        .route("/v1/factories/{f}/secrets", get(factory_secrets))
+        .route("/v1/factories/{f}/config", get(factory_config))
         .route("/v1/factories/{f}/tasks", post(submit))
         .route(
             "/v1/factories/{f}/automations",
@@ -136,11 +146,45 @@ async fn factories(State(rt): State<Runtime>) -> Json<Vec<ofr_types::FactoryView
 }
 
 async fn add_factory(State(rt): State<Runtime>, Json(body): Json<AddFactory>) -> ApiResult<ofr_types::FactoryView> {
-    Ok(Json(rt.add_factory(&body.path).await?))
+    Ok(Json(match &body.init {
+        Some(init) => rt.new_factory(&body.path, &init.name).await?,
+        None => rt.add_factory(&body.path).await?,
+    }))
 }
 
 async fn factory(State(rt): State<Runtime>, Path(f): Path<String>) -> ApiResult<ofr_types::FactoryView> {
     Ok(Json(rt.factory(&f)?))
+}
+
+async fn remove_factory(State(rt): State<Runtime>, Path(f): Path<String>) -> ApiResult<ofr_types::FactoryView> {
+    Ok(Json(rt.remove_factory(&f).await?))
+}
+
+async fn factory_files(State(rt): State<Runtime>, Path(f): Path<String>) -> ApiResult<Vec<ofr_types::FactoryFileView>> {
+    Ok(Json(rt.factory_files(&f)?))
+}
+
+async fn factory_file(
+    State(rt): State<Runtime>,
+    Path((f, path)): Path<(String, String)>,
+) -> ApiResult<ofr_types::FactoryFileContent> {
+    Ok(Json(rt.factory_file(&f, &path)?))
+}
+
+async fn change_factory(
+    State(rt): State<Runtime>,
+    Path(f): Path<String>,
+    Json(body): Json<FactoryChanges>,
+) -> ApiResult<ofr_types::FactoryView> {
+    Ok(Json(rt.change_factory(&f, body).await?))
+}
+
+async fn factory_secrets(State(rt): State<Runtime>, Path(f): Path<String>) -> ApiResult<Vec<ofr_types::SecretStatus>> {
+    Ok(Json(rt.factory_secrets(&f)?))
+}
+
+async fn factory_config(State(rt): State<Runtime>, Path(f): Path<String>) -> ApiResult<ofr_types::FactoryConfig> {
+    Ok(Json(rt.factory_config(&f)?))
 }
 
 async fn submit(

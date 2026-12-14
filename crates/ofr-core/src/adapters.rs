@@ -27,6 +27,8 @@ use tokio::io::AsyncWrite;
 pub trait Store: Send + Sync {
     fn put_factory(&self, factory: &FactoryView) -> anyhow::Result<()>;
     fn factories(&self) -> anyhow::Result<Vec<FactoryView>>;
+    /// Forget a factory. Its tasks' rows stay.
+    fn delete_factory(&self, name: &str) -> anyhow::Result<()>;
     /// Insert or update a task row. `runs` is ignored: runs are rows of their own.
     fn put_task(&self, task: &TaskView) -> anyhow::Result<()>;
     /// Insert or update a run row.

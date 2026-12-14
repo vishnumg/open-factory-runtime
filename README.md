@@ -112,7 +112,9 @@ Other commands: `ofr ps` lists unfinished tasks, newest first (`-a` for all,
 `--factory NAME` for one factory), `ofr attach TASK` follows a task from its start, `ofr cancel TASK`
 cancels it (a unique prefix of the id is enough), and `ofr factory add DIR` and
 `ofr factory ls` manage the factories `ofrd` hosts. `ofr factory add` also reloads
-a factory after you edit it.
+a factory after you edit it. `ofr factory new DIR [--name NAME]` writes the starter
+factory into an empty or missing directory and adds it, and `ofr factory rm NAME`
+stops hosting a factory (its files stay; refused while any of its tasks is open).
 
 ### Automations: `ofr automation ls`, `ofr automation fire NAME`, `ofr deliveries`
 
@@ -443,6 +445,16 @@ Running choices (phase 2):
     (`factory.yaml`, `stages/`, `workers/`, `skills/` and the other §2
     directories), so an edit reaches only tasks started after `ofr factory add`
     runs again. Copies no factory or task uses are removed.
+  - Factories can be changed through `ofrd` (`POST /v1/factories/{f}/changes`, for
+    control surfaces such as a web UI): a change set writes and deletes files of
+    the §2 tree, each with the SHA-256 of the file as the writer read it (a
+    mismatch is a conflict). It is applied to a scratch copy and checked as
+    `ofr factory add` checks a factory; only then are the files written in place
+    and the factory reloaded, and if the reload fails they are put back. The
+    directory stays the source of truth; ofr does no git work. A factory cannot
+    be renamed this way. `GET /v1/factories/{f}/files`, `/files/{path}`,
+    `/secrets` (declared secrets, set or missing, never values) and `/config`
+    (factory.yaml and the resolved factory) read it.
   - Stopping `ofrd` interrupts turns in progress and leaves waiting tasks and
     their containers for the next `ofrd`.
 

@@ -115,7 +115,7 @@ pub(crate) fn sandboxes<'a>(steps: impl IntoIterator<Item = &'a Step>) -> Vec<St
 }
 
 /// What a factory tree holds (§2). Only these are copied.
-const FACTORY_ENTRIES: &[&str] = &[
+pub(crate) const FACTORY_ENTRIES: &[&str] = &[
     "factory.yaml",
     "stages",
     "workers",

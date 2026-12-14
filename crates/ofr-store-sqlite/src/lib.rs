@@ -226,6 +226,14 @@ impl Store for SqliteStore {
         Ok(views)
     }
 
+    fn delete_factory(&self, name: &str) -> anyhow::Result<()> {
+        self.conn
+            .lock()
+            .unwrap()
+            .execute("DELETE FROM factories WHERE name = ?1", params![name])?;
+        Ok(())
+    }
+
     fn put_task(&self, t: &TaskView) -> anyhow::Result<()> {
         self.conn.lock().unwrap().execute(
             "INSERT INTO tasks (id, hex, factory, target, prompt, state, created_at, finished_at, stage, stage_display, trigger)

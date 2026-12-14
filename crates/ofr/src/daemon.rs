@@ -557,6 +557,43 @@ pub async fn factory_add(ctx: &Ctx, dir: &Path) -> u8 {
     }
 }
 
+pub async fn factory_new(ctx: &Ctx, dir: &Path, name: Option<&str>) -> u8 {
+    let abs = match std::path::absolute(dir) {
+        Ok(p) => p,
+        Err(e) => return ctx.fail(&format!("{}: {e}", dir.display())),
+    };
+    let name = match name {
+        Some(n) => n.to_string(),
+        None => match abs.file_name() {
+            Some(n) => n.to_string_lossy().into_owned(),
+            None => return ctx.fail("cannot tell the factory name from the directory; pass --name"),
+        },
+    };
+    let client = match connect(ctx).await {
+        Ok(c) => c,
+        Err(e) => return ctx.fail(&e),
+    };
+    match client.new_factory(&abs.to_string_lossy(), &name).await {
+        Ok(f) if ctx.json => println!("{}", serde_json::to_string(&f).unwrap()),
+        Ok(f) => println!("created and added factory `{}` in {}", f.name, f.path),
+        Err(e) => return ctx.api_fail(&e),
+    }
+    OK
+}
+
+pub async fn factory_rm(ctx: &Ctx, name: &str) -> u8 {
+    let client = match connect(ctx).await {
+        Ok(c) => c,
+        Err(e) => return ctx.fail(&e),
+    };
+    match client.remove_factory(name).await {
+        Ok(f) if ctx.json => println!("{}", serde_json::to_string(&f).unwrap()),
+        Ok(f) => println!("removed factory `{}`; its files stay in {}", f.name, f.path),
+        Err(e) => return ctx.api_fail(&e),
+    }
+    OK
+}
+
 pub async fn factory_ls(ctx: &Ctx) -> u8 {
     let client = match connect(ctx).await {
         Ok(c) => c,

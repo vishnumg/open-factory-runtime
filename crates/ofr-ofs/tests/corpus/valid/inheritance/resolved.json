@@ -197,5 +197,106 @@
       }
     }
   },
-  "stages": {}
+  "stages": {},
+  "automations": {
+    "nightly": {
+      "worker": "opus",
+      "workerRole": "custom",
+      "harness": {
+        "type": "claude-code",
+        "model": "claude-haiku-5-5"
+      },
+      "networkPolicy": {
+        "allowedHosts": [
+          "registry.npmjs.org"
+        ]
+      },
+      "secrets": [
+        "NIGHTLY_TOKEN"
+      ],
+      "mcpServers": {
+        "sentry": {
+          "url": "https://mcp.sentry.dev/mcp"
+        }
+      },
+      "repositories": [
+        {
+          "owner": "acme",
+          "name": "app",
+          "codeForge": "github"
+        },
+        {
+          "owner": "acme",
+          "name": "docs",
+          "codeForge": "github"
+        }
+      ],
+      "skills": [],
+      "prompt": "Keeps the inherited harness type, clears reasoningLevel and auth.\n",
+      "origins": {
+        "automation": "automations/nightly/automation.md",
+        "harness.model": "automations/nightly/automation.md:3",
+        "harness.type": "automations/nightly/automation.md:3 (bare model: runs on the default harness)",
+        "mcpServers.sentry": "automations/nightly/automation.md:6",
+        "networkPolicy": "factory.yaml:10",
+        "prompt": "workers/opus/worker.md",
+        "repositories.0": "factory.yaml:5",
+        "repositories.1": "automations/nightly/automation.md:8",
+        "secrets": "automations/nightly/automation.md:4",
+        "worker": "workers/opus/worker.md"
+      }
+    },
+    "on-label": {
+      "worker": "foreman",
+      "workerRole": "foreman",
+      "harness": {
+        "type": "claude-code",
+        "model": "claude-sonnet-5-5",
+        "reasoningLevel": "high",
+        "auth": {
+          "source": "secret",
+          "secretName": "ANTHROPIC_API_KEY"
+        }
+      },
+      "networkPolicy": {
+        "allowedHosts": [
+          "registry.npmjs.org"
+        ]
+      },
+      "secrets": [
+        "NPM_READ_TOKEN",
+        "GH_TOKEN"
+      ],
+      "mcpServers": {
+        "github": {
+          "command": "github-mcp",
+          "args": [
+            "stdio"
+          ]
+        }
+      },
+      "repositories": [
+        {
+          "owner": "acme",
+          "name": "app",
+          "codeForge": "github"
+        }
+      ],
+      "skills": [],
+      "prompt": "You are the foreman.\n",
+      "origins": {
+        "automation": "automations/on-label/automation.md",
+        "harness.auth": "factory.yaml:17",
+        "harness.model": "factory.yaml:15",
+        "harness.reasoningLevel": "factory.yaml:16",
+        "harness.type": "factory.yaml:14",
+        "mcpServers.github": "factory.yaml:20",
+        "networkPolicy": "factory.yaml:10",
+        "prompt": "workers/foreman/worker.md",
+        "repositories.0": "factory.yaml:5",
+        "secrets": "factory.yaml:18",
+        "worker": "workers/foreman/worker.md"
+      }
+    }
+  }
 }

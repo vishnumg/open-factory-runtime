@@ -2,10 +2,12 @@
 //!
 //! It is the only process that runs factories and the only writer to the
 //! store. It serves the `/v1` API on an owner-only Unix socket, like Docker's;
-//! the `ofr` CLI and any other tool are its clients.
+//! the `ofr` CLI and any other tool are its clients. When `ingress_listen` is
+//! set, a separate TCP listener takes webhook deliveries (§5.6).
 
 pub mod api;
 pub mod config;
+pub mod ingress;
 
 use std::collections::HashMap;
 use std::os::unix::fs::PermissionsExt;
@@ -126,13 +128,43 @@ pub fn lock_data_dir(data: &Path) -> anyhow::Result<std::fs::File> {
 /// How long ofrd waits for the runtime, then for open connections, once told to stop.
 const STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// Serve the API on `listener` until `shutdown` resolves, then stop the runtime.
+/// The ingress listener and the base URL senders use to reach it.
+pub struct Ingress {
+    pub listener: tokio::net::TcpListener,
+    pub url: String,
+}
+
+/// Bind the ingress listener, when the config turns it on.
+pub async fn bind_ingress(config: &Config) -> anyhow::Result<Option<Ingress>> {
+    let (Some(addr), Some(url)) = (config.ingress_listen, config.ingress_base_url()) else {
+        return Ok(None);
+    };
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .with_context(|| format!("listening for webhook deliveries on {addr}"))?;
+    Ok(Some(Ingress { listener, url }))
+}
+
+/// Serve the API on `listener`, and webhook deliveries on `ingress` when it is
+/// on, until `shutdown` resolves, then stop the runtime.
 pub async fn serve(
     rt: Runtime,
     listener: tokio::net::UnixListener,
+    ingress: Option<Ingress>,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> anyhow::Result<()> {
-    let app = api::router(rt.clone());
+    let app = api::router(rt.clone(), ingress.as_ref().map(|i| i.url.clone()));
+    if let Some(i) = ingress {
+        let app = ingress::router(rt.clone());
+        let stop = rt.stopped();
+        tracing::info!(addr = %i.listener.local_addr()?, url = %i.url, "ingress listening");
+        tokio::spawn(async move {
+            let server = axum::serve(i.listener, app).with_graceful_shutdown(stop);
+            if let Err(e) = server.await {
+                tracing::error!(error = %e, "the ingress listener stopped");
+            }
+        });
+    }
     // Stopping the runtime first cancels its tasks and ends every activity
     // stream, so open `ofr attach` connections do not hold shutdown up.
     let stopping = rt.clone();

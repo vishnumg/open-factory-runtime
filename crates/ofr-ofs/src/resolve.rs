@@ -126,6 +126,10 @@ pub struct ResolvedFactory {
     pub schema_version: String,
     pub workers: IndexMap<String, RunSpec>,
     pub stages: IndexMap<String, RunSpec>,
+    /// Automations that target a worker, with their overrides applied (§4).
+    /// An automation that targets a stage carries no overrides, so it is not here.
+    #[serde(skip_serializing_if = "IndexMap::is_empty")]
+    pub automations: IndexMap<String, RunSpec>,
 }
 
 const MANIFEST: &str = "factory.yaml";
@@ -147,11 +151,17 @@ impl Factory {
                 stages.insert(name.to_string(), self.stage_run_spec(name, stage, scope_worker, &ptr));
             }
         }
+        let automations = self
+            .automations
+            .keys()
+            .filter_map(|n| Some((n.clone(), self.automation_run_spec(n)?)))
+            .collect();
         ResolvedFactory {
             name: m.name.clone(),
             schema_version: m.schema_version.clone(),
             workers,
             stages,
+            automations,
         }
     }
 
@@ -289,19 +299,7 @@ impl Factory {
             }
         }
         for (i, rr) in w.file.required_repos.iter().flatten().enumerate() {
-            let decl = m.repositories.iter().find(|x| {
-                x.owner == rr.owner
-                    && x.name == rr.name
-                    && (rr.code_forge.is_none() || effective_forge(m, x).as_deref() == rr.code_forge.as_deref())
-            });
-            let forge = decl
-                .and_then(|x| effective_forge(m, x))
-                .or_else(|| rr.code_forge.clone());
-            let repo = ResolvedRepo {
-                owner: rr.owner.clone(),
-                name: rr.name.clone(),
-                code_forge: forge,
-            };
+            let repo = self.required_repo(rr);
             if !repos.contains(&repo) {
                 o.insert(
                     format!("repositories.{}", repos.len()),
@@ -340,6 +338,108 @@ impl Factory {
             prompt: w.prompt.clone(),
             origins: sort_origins(o),
         }
+    }
+
+    /// A `requiredRepos` entry, resolved against the repositories factory.yaml declares.
+    fn required_repo(&self, rr: &RepoRef) -> ResolvedRepo {
+        let m = self.manifest();
+        let decl = m.repositories.iter().find(|x| {
+            x.owner == rr.owner
+                && x.name == rr.name
+                && (rr.code_forge.is_none() || effective_forge(m, x).as_deref() == rr.code_forge.as_deref())
+        });
+        ResolvedRepo {
+            owner: rr.owner.clone(),
+            name: rr.name.clone(),
+            code_forge: decl
+                .and_then(|x| effective_forge(m, x))
+                .or_else(|| rr.code_forge.clone()),
+        }
+    }
+
+    /// The worker an automation starts: its `worker`, or the foreman (§5.4).
+    /// `None` when it targets a stage.
+    pub fn automation_worker(&self, name: &str) -> Option<String> {
+        let a = self.automations.get(name)?;
+        if a.file.stage.is_some() {
+            return None;
+        }
+        a.file.worker.clone().or_else(|| self.foreman().map(|w| w.name.clone()))
+    }
+
+    /// The repositories an automation's `requiredRepos` add to every run it
+    /// triggers, on top of each worker's own (§4 "additive repositories").
+    pub fn automation_repos(&self, name: &str) -> Vec<ResolvedRepo> {
+        let mut out: Vec<ResolvedRepo> = vec![];
+        for rr in self
+            .automations
+            .get(name)
+            .and_then(|a| a.file.required_repos.as_ref())
+            .into_iter()
+            .flatten()
+        {
+            let r = self.required_repo(rr);
+            if !out.contains(&r) {
+                out.push(r);
+            }
+        }
+        out
+    }
+
+    /// The run spec of the worker an automation targets, with the automation as
+    /// the last level of the chain: workerDefaults → worker → automation (§4).
+    /// `None` when the automation targets a stage, which carries no overrides.
+    pub fn automation_run_spec(&self, name: &str) -> Option<RunSpec> {
+        let a = self.automations.get(name)?;
+        let worker = self.automation_worker(name)?;
+        if !self.workers.contains_key(&worker) {
+            return None;
+        }
+        let mut spec = self.worker_run_spec(&worker);
+        let af = format!("automations/{name}/automation.md");
+        let mut o = std::mem::take(&mut spec.origins);
+        self.apply_harness(
+            &mut spec.harness,
+            &mut o,
+            &af,
+            "",
+            &a.file.model,
+            a.file.harness.as_ref(),
+        );
+        if let Some(r) = a.file.runner.value() {
+            spec.runner = self.runners.get(r).map(|s| ResolvedRunner {
+                name: r.clone(),
+                spec: s.clone(),
+            });
+            o.insert("runner".into(), self.origin(&af, "/runner"));
+        }
+        if let Some(s) = &a.file.secrets {
+            spec.secrets = s.clone();
+            o.insert("secrets".into(), self.origin(&af, "/secrets"));
+        }
+        if let Some(servers) = &a.file.mcp_servers {
+            o.retain(|k, _| !k.starts_with("mcpServers."));
+            spec.mcp_servers = servers.clone();
+            for k in servers.keys() {
+                o.insert(
+                    format!("mcpServers.{k}"),
+                    self.origin(&af, &format!("/mcpServers/{}", escape(k))),
+                );
+            }
+        }
+        for (i, rr) in a.file.required_repos.iter().flatten().enumerate() {
+            let repo = self.required_repo(rr);
+            if !spec.repositories.contains(&repo) {
+                o.insert(
+                    format!("repositories.{}", spec.repositories.len()),
+                    self.origin(&af, &format!("/requiredRepos/{i}")),
+                );
+                spec.repositories.push(repo);
+            }
+        }
+        o.insert("automation".into(), af);
+        spec.origins = sort_origins(o);
+        Some(spec)
     }
 
     fn stage_run_spec(&self, name: &str, stage: &Stage, scope_worker: &str, ptr: &str) -> RunSpec {

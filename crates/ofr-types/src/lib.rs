@@ -272,6 +272,148 @@ pub struct TaskView {
     /// Every question put to a person, open or answered, oldest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub questions: Vec<QuestionView>,
+    /// The automation and event that started the task; absent for a manual submit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger: Option<TriggerView>,
+}
+
+/// What started a task from an automation (§5.4).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TriggerView {
+    /// The automation, `automations/<name>/automation.md`.
+    pub automation: String,
+    /// The trigger's `provider` and `event`, such as `github` and `issue_labeled`.
+    /// Absent when a person fired the automation by hand.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event: Option<String>,
+    /// The schedule's `name`, for a named schedule.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule: Option<String>,
+    /// The webhook, `webhooks/<name>.yaml`, for a custom webhook.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webhook: Option<String>,
+    /// ofr's id of the delivery that carried the event.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery: Option<String>,
+    /// Who fired the automation by hand.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fired_by: Option<String>,
+}
+
+impl fmt::Display for TriggerView {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "automation {}", self.automation)?;
+        match (&self.provider, &self.event) {
+            (Some(p), Some(e)) => write!(f, " on {p} {e}")?,
+            _ => write!(f, ", fired by {}", self.fired_by.as_deref().unwrap_or("hand"))?,
+        }
+        if let Some(w) = &self.webhook {
+            write!(f, " from webhook {w}")?;
+        }
+        if let Some(s) = &self.schedule {
+            write!(f, " (schedule {s})")?;
+        }
+        Ok(())
+    }
+}
+
+/// An automation as ofrd runs it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutomationView {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    pub enabled: bool,
+    pub target: Target,
+    pub triggers: Vec<TriggerSummary>,
+}
+
+/// One of an automation's triggers.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TriggerSummary {
+    pub provider: String,
+    pub event: String,
+    /// A schedule's `cron` and `name`, and when it fires next.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cron: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_fire: Option<Timestamp>,
+    /// The webhook a `webhook` trigger listens to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webhook: Option<String>,
+    /// Where its deliveries go, relative to ofrd's ingress listener, such as
+    /// `/hooks/ofr-dev/webhooks/ci-alerts`. Absent for schedules.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// The full URL to give the sender, when ofrd's ingress listener is on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+}
+
+/// `POST /v1/factories/{f}/automations/{a}/fire`: start an automation's task
+/// now, as if its trigger had fired, with an optional event payload.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FireAutomation {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
+}
+
+/// What became of one delivery to ofrd's ingress (§5.6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryOutcome {
+    /// Authenticated and matched against the factory's automations.
+    Accepted,
+    /// Seen before: nothing started.
+    Duplicate,
+    /// Refused: bad credentials or signature, not JSON, or too large.
+    Rejected,
+}
+
+/// One delivery to ofrd's ingress, kept with the factory's recent deliveries.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeliveryView {
+    /// ofr's id for the delivery.
+    pub id: String,
+    pub factory: String,
+    /// Where it arrived: `webhooks/<name>` or `forges/github`.
+    pub source: String,
+    pub received_at: Timestamp,
+    /// The sender's delivery id, or a hash of the body; duplicates share it.
+    pub key: String,
+    pub outcome: DeliveryOutcome,
+    /// The HTTP status ofrd answered with.
+    pub status: u16,
+    /// The event it carried, such as `github` `issue_labeled`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event: Option<String>,
+    /// Why it was refused or ignored, or what matched.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    /// The tasks it started, one per matching automation.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub started: Vec<StartedTask>,
+}
+
+/// A task an event started.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StartedTask {
+    pub automation: String,
+    pub task: TaskId,
 }
 
 /// One run.
@@ -373,7 +515,13 @@ pub struct Activity {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ActivityKind {
     /// A trigger started a task.
-    TaskSubmitted { target: Target, prompt: String },
+    TaskSubmitted {
+        target: Target,
+        prompt: String,
+        /// The automation and event, when an automation started it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        trigger: Option<Box<TriggerView>>,
+    },
     /// A run moved to a new state.
     RunState {
         worker: String,

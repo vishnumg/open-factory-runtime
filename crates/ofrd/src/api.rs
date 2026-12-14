@@ -10,16 +10,24 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures::{Stream, StreamExt};
 use ofr_core::{ActivityFilter, Runtime, RuntimeError};
-use ofr_types::{API_VERSION, AddFactory, Answer, ErrorBody, QuestionView, SubmitTask, VersionView};
+use ofr_types::{API_VERSION, AddFactory, Answer, ErrorBody, FireAutomation, QuestionView, SubmitTask, VersionView};
 use serde::Deserialize;
 
-/// The router for the control socket.
-pub fn router(rt: Runtime) -> Router {
+/// The router for the control socket. `ingress_url` is the ingress
+/// listener's public base URL, when it is on, for automations' URLs.
+pub fn router(rt: Runtime, ingress_url: Option<String>) -> Router {
+    let automations_url = ingress_url.clone();
     Router::new()
         .route("/v1/version", get(version))
         .route("/v1/factories", get(factories).post(add_factory))
         .route("/v1/factories/{f}", get(factory))
         .route("/v1/factories/{f}/tasks", post(submit))
+        .route(
+            "/v1/factories/{f}/automations",
+            get(move |state, path| automations(state, path, automations_url.clone())),
+        )
+        .route("/v1/factories/{f}/automations/{a}/fire", post(fire))
+        .route("/v1/factories/{f}/deliveries", get(deliveries))
         .route("/v1/tasks/{id}", get(task).delete(cancel))
         .route("/v1/tasks/{id}/gates/{stage}/{gate}", post(answer_gate))
         .route("/v1/tasks/{id}/stages/{stage}/decision", post(answer_decision))
@@ -86,6 +94,41 @@ async fn submit(
     Json(body): Json<SubmitTask>,
 ) -> Result<(StatusCode, Json<ofr_types::TaskView>), ApiError> {
     Ok((StatusCode::CREATED, Json(rt.submit(&f, body)?)))
+}
+
+async fn automations(
+    State(rt): State<Runtime>,
+    Path(f): Path<String>,
+    base: Option<String>,
+) -> ApiResult<Vec<ofr_types::AutomationView>> {
+    let mut list = rt.automations(&f)?;
+    if let Some(base) = base {
+        for t in list.iter_mut().flat_map(|a| a.triggers.iter_mut()) {
+            t.url = t.path.as_ref().map(|p| format!("{}{p}", base.trim_end_matches('/')));
+        }
+    }
+    Ok(Json(list))
+}
+
+async fn fire(
+    State(rt): State<Runtime>,
+    Path((f, a)): Path<(String, String)>,
+    Json(body): Json<FireAutomation>,
+) -> Result<(StatusCode, Json<ofr_types::TaskView>), ApiError> {
+    Ok((StatusCode::CREATED, Json(rt.fire(&f, &a, body)?)))
+}
+
+#[derive(Debug, Deserialize)]
+struct DeliveriesQuery {
+    limit: Option<usize>,
+}
+
+async fn deliveries(
+    State(rt): State<Runtime>,
+    Path(f): Path<String>,
+    Query(q): Query<DeliveriesQuery>,
+) -> ApiResult<Vec<ofr_types::DeliveryView>> {
+    Ok(Json(rt.deliveries(&f, q.limit.unwrap_or(50).min(500))?))
 }
 
 async fn task(State(rt): State<Runtime>, Path(id): Path<String>) -> ApiResult<ofr_types::TaskView> {

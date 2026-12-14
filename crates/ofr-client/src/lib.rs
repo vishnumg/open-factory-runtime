@@ -13,7 +13,8 @@ use hyper::body::Incoming;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use ofr_types::{
-    Activity, AddFactory, Answer, ErrorBody, FactoryView, QuestionView, SubmitTask, TaskView, VersionView,
+    Activity, AddFactory, Answer, AutomationView, DeliveryView, ErrorBody, FactoryView, FireAutomation, QuestionView,
+    SubmitTask, TaskView, VersionView,
 };
 use serde::de::DeserializeOwned;
 use tokio::net::UnixStream;
@@ -161,6 +162,40 @@ impl Client {
             Method::POST,
             &format!("/v1/factories/{}/tasks", encode(factory)),
             Self::json(request),
+        )
+        .await
+    }
+
+    /// `GET /v1/factories/{f}/automations`
+    pub async fn automations(&self, factory: &str) -> Result<Vec<AutomationView>> {
+        self.call(
+            Method::GET,
+            &format!("/v1/factories/{}/automations", encode(factory)),
+            None,
+        )
+        .await
+    }
+
+    /// `POST /v1/factories/{f}/automations/{a}/fire`: start an automation's task now.
+    pub async fn fire(&self, factory: &str, automation: &str, request: &FireAutomation) -> Result<TaskView> {
+        self.call(
+            Method::POST,
+            &format!(
+                "/v1/factories/{}/automations/{}/fire",
+                encode(factory),
+                encode(automation)
+            ),
+            Self::json(request),
+        )
+        .await
+    }
+
+    /// `GET /v1/factories/{f}/deliveries`: recent deliveries to the ingress, newest first.
+    pub async fn deliveries(&self, factory: &str, limit: usize) -> Result<Vec<DeliveryView>> {
+        self.call(
+            Method::GET,
+            &format!("/v1/factories/{}/deliveries?limit={limit}", encode(factory)),
+            None,
         )
         .await
     }

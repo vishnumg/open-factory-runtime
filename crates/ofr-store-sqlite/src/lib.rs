@@ -9,7 +9,9 @@ use std::sync::Mutex;
 use anyhow::Context;
 use jiff::Timestamp;
 use ofr_core::{ActivityFilter, Store};
-use ofr_types::{Activity, FactoryView, QuestionView, RunId, RunState, RunView, Target, TaskId, TaskView};
+use ofr_types::{
+    Activity, DeliveryView, FactoryView, QuestionView, RunId, RunState, RunView, Target, TaskId, TaskView,
+};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
 const MIGRATIONS: &[&str] = &[
@@ -63,7 +65,24 @@ CREATE TABLE questions (
 );
 CREATE INDEX questions_task ON questions (task, opened_at);
 "#,
+    r#"
+ALTER TABLE tasks ADD COLUMN trigger TEXT;
+CREATE TABLE deliveries (
+    id TEXT PRIMARY KEY,
+    factory TEXT NOT NULL,
+    source TEXT NOT NULL,
+    key TEXT NOT NULL,
+    outcome TEXT NOT NULL,
+    received_at TEXT NOT NULL,
+    body TEXT NOT NULL
+);
+CREATE INDEX deliveries_source ON deliveries (factory, source, received_at);
+CREATE INDEX deliveries_key ON deliveries (factory, source, key);
+"#,
 ];
+
+/// Deliveries kept per factory and source; older ones are dropped (ofr's choice).
+pub const DELIVERIES_KEPT: usize = 50;
 
 /// The SQLite store.
 pub struct SqliteStore {
@@ -151,6 +170,10 @@ fn task_from_row(r: &Row<'_>) -> rusqlite::Result<TaskView> {
         stage: r.get("stage")?,
         stage_display: r.get("stage_display")?,
         questions: vec![],
+        trigger: r
+            .get::<_, Option<String>>("trigger")?
+            .map(|t| serde_json::from_str(&t).map_err(|e| conv_err(e.to_string())))
+            .transpose()?,
     })
 }
 
@@ -194,8 +217,8 @@ impl Store for SqliteStore {
 
     fn put_task(&self, t: &TaskView) -> anyhow::Result<()> {
         self.conn.lock().unwrap().execute(
-            "INSERT INTO tasks (id, hex, factory, target, prompt, state, created_at, finished_at, stage, stage_display)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+            "INSERT INTO tasks (id, hex, factory, target, prompt, state, created_at, finished_at, stage, stage_display, trigger)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
              ON CONFLICT (id) DO UPDATE SET state = excluded.state, finished_at = excluded.finished_at,
                 stage = excluded.stage, stage_display = excluded.stage_display",
             params![
@@ -209,6 +232,7 @@ impl Store for SqliteStore {
                 t.finished_at.as_ref().map(ts),
                 t.stage,
                 t.stage_display,
+                t.trigger.as_ref().map(serde_json::to_string).transpose()?,
             ],
         )?;
         Ok(())
@@ -325,6 +349,55 @@ impl Store for SqliteStore {
         Ok(items)
     }
 
+    fn put_delivery(&self, d: &DeliveryView) -> anyhow::Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let outcome = serde_json::to_value(d.outcome)?;
+        conn.execute(
+            "INSERT INTO deliveries (id, factory, source, key, outcome, received_at, body)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT (id) DO UPDATE SET outcome = excluded.outcome, body = excluded.body",
+            params![
+                d.id,
+                d.factory,
+                d.source,
+                d.key,
+                outcome.as_str().unwrap_or_default(),
+                ts(&d.received_at),
+                serde_json::to_string(d)?,
+            ],
+        )?;
+        conn.execute(
+            "DELETE FROM deliveries WHERE factory = ?1 AND source = ?2 AND id NOT IN (
+                SELECT id FROM deliveries WHERE factory = ?1 AND source = ?2
+                ORDER BY received_at DESC, rowid DESC LIMIT ?3)",
+            params![d.factory, d.source, DELIVERIES_KEPT as i64],
+        )?;
+        Ok(())
+    }
+
+    fn accepted_delivery(&self, factory: &str, source: &str, key: &str) -> anyhow::Result<Option<String>> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn
+            .query_row(
+                "SELECT id FROM deliveries WHERE factory = ?1 AND source = ?2 AND key = ?3 AND outcome = 'accepted'
+                 ORDER BY received_at LIMIT 1",
+                params![factory, source, key],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    fn deliveries(&self, factory: &str, limit: usize) -> anyhow::Result<Vec<DeliveryView>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare("SELECT body FROM deliveries WHERE factory = ?1 ORDER BY received_at DESC, rowid DESC LIMIT ?2")?;
+        let items = stmt
+            .query_map(params![factory, limit as i64], |r| r.get::<_, String>(0))?
+            .map(|b| Ok(serde_json::from_str(&b?)?))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        Ok(items)
+    }
+
     fn unfinished_runs(&self) -> anyhow::Result<Vec<RunView>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare("SELECT * FROM runs WHERE state IN (?1, ?2, ?3)")?;
@@ -367,6 +440,12 @@ mod tests {
             stage: None,
             stage_display: None,
             questions: vec![],
+            trigger: Some(ofr_types::TriggerView {
+                automation: "nightly".into(),
+                provider: Some("schedule".into()),
+                event: Some("cron_fired".into()),
+                ..Default::default()
+            }),
         }
     }
 
@@ -427,6 +506,7 @@ mod tests {
         assert_eq!(got.runs[1].result.as_deref(), Some("done"));
         assert_eq!(got.stage.as_deref(), Some("review"));
         assert_eq!(got.questions, vec![q]);
+        assert_eq!(got.trigger.as_ref().unwrap().automation, "nightly");
 
         let hex = t.id.0.simple().to_string();
         assert_eq!(store.task_ids_with_prefix(&hex[..12]).unwrap(), vec![t.id]);
@@ -477,5 +557,56 @@ mod tests {
         drop(store);
         let store = SqliteStore::open(&dir.path().join("ofr.db"), &dir.path().join("blobs")).unwrap();
         assert_eq!(store.tasks(Some("f"), 10).unwrap().len(), 1);
+    }
+
+    fn delivery(key: &str, outcome: ofr_types::DeliveryOutcome) -> DeliveryView {
+        DeliveryView {
+            id: uuid_like(),
+            factory: "f".into(),
+            source: "webhooks/ci".into(),
+            received_at: Timestamp::now(),
+            key: key.into(),
+            outcome,
+            status: 202,
+            provider: None,
+            event: None,
+            note: None,
+            started: vec![],
+        }
+    }
+
+    fn uuid_like() -> String {
+        TaskId::new().short()
+    }
+
+    #[test]
+    fn deliveries_keep_the_latest_and_find_duplicates() {
+        use ofr_types::DeliveryOutcome::*;
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteStore::open(&dir.path().join("ofr.db"), &dir.path().join("blobs")).unwrap();
+        let first = delivery("k1", Accepted);
+        store.put_delivery(&first).unwrap();
+        store.put_delivery(&delivery("k2", Rejected)).unwrap();
+        assert_eq!(
+            store.accepted_delivery("f", "webhooks/ci", "k1").unwrap(),
+            Some(first.id.clone())
+        );
+        assert_eq!(
+            store.accepted_delivery("f", "webhooks/ci", "k2").unwrap(),
+            None,
+            "a refused delivery is no duplicate"
+        );
+        assert_eq!(store.accepted_delivery("f", "webhooks/other", "k1").unwrap(), None);
+        for i in 0..DELIVERIES_KEPT {
+            store.put_delivery(&delivery(&format!("n{i}"), Accepted)).unwrap();
+        }
+        let kept = store.deliveries("f", 500).unwrap();
+        assert_eq!(kept.len(), DELIVERIES_KEPT);
+        assert_eq!(kept[0].key, format!("n{}", DELIVERIES_KEPT - 1), "newest first");
+        assert_eq!(
+            store.accepted_delivery("f", "webhooks/ci", "k1").unwrap(),
+            None,
+            "the oldest are dropped"
+        );
     }
 }

@@ -58,13 +58,13 @@ enum Command {
         #[arg(default_value = ".")]
         dir: PathBuf,
     },
-    /// Print the resolved factory: every worker's and stage's run spec, with
-    /// where each value came from.
+    /// Print the resolved factory: every worker's, stage's and worker-targeted
+    /// automation's run spec, with where each value came from.
     Config {
         /// The factory root, the directory containing factory.yaml.
         #[arg(default_value = ".")]
         dir: PathBuf,
-        /// Only these workers or stages.
+        /// Only these workers, stages or automations.
         names: Vec<String>,
     },
     /// Start a task: a manual trigger with a target and a prompt. Streams the
@@ -121,6 +121,55 @@ enum Command {
     /// Manage the factories ofrd hosts.
     #[command(subcommand)]
     Factory(FactoryCommand),
+    /// A factory's automations (§5.4): list them, or fire one now.
+    #[command(subcommand)]
+    Automation(AutomationCommand),
+    /// Recent webhook deliveries to a factory, newest first: what arrived,
+    /// whether it was refused or a duplicate, and which tasks it started.
+    Deliveries {
+        #[command(flatten)]
+        which: Which,
+        /// How many to show.
+        #[arg(short = 'n', long, default_value_t = 20)]
+        limit: usize,
+    },
+}
+
+/// Which factory: the directory, or a name ofrd already hosts.
+#[derive(clap::Args, Clone)]
+struct Which {
+    /// The factory directory. Default: the current directory.
+    #[arg(short = 'f', long = "file", value_name = "DIR", conflicts_with = "factory")]
+    dir: Option<PathBuf>,
+    /// A factory ofrd already hosts, by name.
+    #[arg(long)]
+    factory: Option<String>,
+}
+
+#[derive(Subcommand)]
+enum AutomationCommand {
+    /// List the automations, their triggers, each schedule's next fire and
+    /// each webhook's URL.
+    Ls {
+        #[command(flatten)]
+        which: Which,
+    },
+    /// Start an automation's task now, as if its trigger had fired, and follow it.
+    Fire {
+        /// The automation, `automations/<name>/automation.md`.
+        name: String,
+        #[command(flatten)]
+        which: Which,
+        /// A JSON file to hand the task as the event's payload.
+        #[arg(long, value_name = "FILE")]
+        payload: Option<PathBuf>,
+        /// Who is firing it, as recorded with the task. Default: your user name.
+        #[arg(long, value_name = "NAME")]
+        by: Option<String>,
+        /// Print the task id and return at once.
+        #[arg(short, long)]
+        detach: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -182,6 +231,32 @@ fn main() -> ExitCode {
                     } => daemon::answer(&ctx, task, answer, stage.as_deref(), gate.as_deref(), by.as_deref()).await,
                     Command::Factory(FactoryCommand::Add { dir }) => daemon::factory_add(&ctx, dir).await,
                     Command::Factory(FactoryCommand::Ls) => daemon::factory_ls(&ctx).await,
+                    Command::Automation(AutomationCommand::Ls { which }) => {
+                        daemon::automation_ls(&ctx, which.factory.as_deref(), which.dir.as_deref()).await
+                    }
+                    Command::Automation(AutomationCommand::Fire {
+                        name,
+                        which,
+                        payload,
+                        by,
+                        detach,
+                    }) => {
+                        daemon::automation_fire(
+                            &ctx,
+                            daemon::FireArgs {
+                                name: name.clone(),
+                                factory: which.factory.clone(),
+                                dir: which.dir.clone(),
+                                payload: payload.clone(),
+                                by: by.clone(),
+                                detach: *detach,
+                            },
+                        )
+                        .await
+                    }
+                    Command::Deliveries { which, limit } => {
+                        daemon::deliveries(&ctx, which.factory.as_deref(), which.dir.as_deref(), *limit).await
+                    }
                     _ => unreachable!(),
                 }
             })
@@ -357,14 +432,22 @@ fn config(dir: &Path, names: &[String], json: bool) -> u8 {
     if !names.is_empty() {
         let unknown: Vec<&str> = names
             .iter()
-            .filter(|n| !resolved.workers.contains_key(*n) && !resolved.stages.contains_key(*n))
+            .filter(|n| {
+                !resolved.workers.contains_key(*n)
+                    && !resolved.stages.contains_key(*n)
+                    && !resolved.automations.contains_key(*n)
+            })
             .map(String::as_str)
             .collect();
         if !unknown.is_empty() {
-            return fail(json, &format!("no worker or stage named {}", unknown.join(", ")));
+            return fail(
+                json,
+                &format!("no worker, stage or automation named {}", unknown.join(", ")),
+            );
         }
         resolved.workers.retain(|k, _| names.contains(k));
         resolved.stages.retain(|k, _| names.contains(k));
+        resolved.automations.retain(|k, _| names.contains(k));
     }
     let mut value = serde_json::to_value(&resolved).expect("run specs serialize");
     if json {
@@ -375,7 +458,7 @@ fn config(dir: &Path, names: &[String], json: bool) -> u8 {
     let mut lines = Vec::new();
     let header = json!({"name": value["name"], "schemaVersion": value["schemaVersion"]});
     yaml_out::render(&header, &Default::default(), "", 0, &mut lines);
-    for section in ["workers", "stages"] {
+    for section in ["workers", "stages", "automations"] {
         let Some(map) = value.get_mut(section).and_then(Value::as_object_mut) else {
             continue;
         };

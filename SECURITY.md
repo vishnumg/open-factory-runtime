@@ -10,6 +10,22 @@ through GitHub's security advisories for this repository.
 the socket 0600, so only the user who runs `ofrd` can submit tasks, cancel them or
 read activity. There is no TCP listener for the API and no accounts.
 
+## Webhook ingress
+
+The ingress listener is off unless `ingress_listen` is set. It is a separate TCP
+listener that serves only `POST /hooks/...`, so nothing on it reaches the `/v1`
+API. Every delivery is authenticated before its body is read: a bearer token or
+URL token compared in constant time, or a signature checked with HMAC-SHA256
+(`github`, `standard-webhooks`, whose timestamps must be within five minutes).
+Secrets come from `ofrd`'s environment and never appear in the delivery records.
+Unknown and disabled webhooks answer 404, so the listener does not say which
+exist. Bodies over 256 KB are refused. A URL token is a credential: rotate it if
+the URL leaks. There is no rate limit yet.
+
+A delivery's body reaches agents as `/ofr/event-payload.json`, and the prompt says
+it comes from outside the factory and is data, not instructions. That lowers the
+risk of instructions planted in an issue or a payload; it does not remove it.
+
 ## Sandboxes
 
 - Every run gets its own Docker container, removed when the run ends, when it is

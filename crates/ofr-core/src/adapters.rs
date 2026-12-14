@@ -213,6 +213,9 @@ pub struct HarnessSession {
     pub factory_root: PathBuf,
     pub sandbox: Arc<dyn Sandbox>,
     pub user: AgentUser,
+    /// Where the session starts: the repository when the run has exactly one,
+    /// otherwise the sandbox's workspace.
+    pub workdir: String,
     /// The MCP servers the agent sees, in the spec's shape (`command`/`args`/`env`
     /// or `url`/`headers`), with secrets expanded and ofr's control server added.
     pub mcp_servers: Map<String, Value>,

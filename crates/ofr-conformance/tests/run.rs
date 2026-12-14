@@ -607,13 +607,23 @@ fn repos_factory(name: &str, image: &str, extra_repo: &str, writer_front: &str) 
             "runners/box.yaml",
             format!(
                 "platform:\n  os: linux\n  linux:\n    dockerImage: {image}\n\
-                 setupCommands:\n  - test -f /workspace/app/README.md\n"
+                 setupCommands:\n  - test -f /workspace/app/README.md\n  - pwd\n"
             ),
         ),
         ("workers/foreman/worker.md", worker("workerRole: foreman", "Foreman.")),
         ("workers/helper/worker.md", worker("description: helps", "Helper.")),
         ("workers/writer/worker.md", worker(writer_front, "Writer.")),
     ])
+}
+
+fn setup_outputs(activity: &[Activity]) -> Vec<String> {
+    activity
+        .iter()
+        .filter_map(|a| match &a.kind {
+            ActivityKind::SetupCommand { output, .. } => Some(output.trim().to_string()),
+            _ => None,
+        })
+        .collect()
 }
 
 fn checkouts(activity: &[Activity]) -> Vec<(String, String)> {
@@ -650,7 +660,7 @@ async fn repositories_are_checked_out_before_setup() {
         &ofrd.client,
         f.path(),
         Some("helper"),
-        "file: /workspace/app/README.md\nfile: /workspace/docs/README.md\nwhoami",
+        "file: /workspace/app/README.md\nfile: /workspace/docs/README.md\npwd\nwhoami",
     )
     .await;
     let (task, activity) = finish(&ofrd.client, &task).await;
@@ -670,17 +680,23 @@ async fn repositories_are_checked_out_before_setup() {
         "{m:?}"
     );
     let agent = m.last().unwrap().clone();
+    // With one repository, setup commands and the agent start inside it.
+    assert!(m.contains(&"/workspace/app".to_string()), "{m:?}");
+    assert_eq!(setup_outputs(&activity), ["", "/workspace/app"]);
 
     // requiredRepos adds the deferred repository.
     let task = submit(
         &ofrd.client,
         f.path(),
         Some("writer"),
-        "file: /workspace/docs/README.md",
+        "file: /workspace/docs/README.md\npwd",
     )
     .await;
     let (task, activity) = finish(&ofrd.client, &task).await;
     assert_eq!(task.state, RunState::Succeeded, "{activity:#?}");
+    // With several, they start in the workspace that holds them.
+    assert!(messages(&activity).contains(&"/workspace".to_string()));
+    assert_eq!(setup_outputs(&activity), ["", "/workspace"]);
     assert_eq!(
         checkouts(&activity),
         [

@@ -1,0 +1,8 @@
+factory.yaml:7:7: error[§5.1]: `https://github.com` is not a literal hostname or IP address
+  help: write a bare host such as `registry.npmjs.org`: no scheme, path, port, CIDR range or wildcard
+factory.yaml:8:7: error[§5.1]: `*.pypi.org` is not a literal hostname or IP address
+  help: write a bare host such as `registry.npmjs.org`: no scheme, path, port, CIDR range or wildcard
+factory.yaml:9:7: error[§5.1]: `10.0.0.0/8` is not a literal hostname or IP address
+  help: write a bare host such as `registry.npmjs.org`: no scheme, path, port, CIDR range or wildcard
+workers/foreman/worker.md:5:17: error[§5.1]: `example.com:8080` is not a literal hostname or IP address
+  help: write a bare host such as `registry.npmjs.org`: no scheme, path, port, CIDR range or wildcard

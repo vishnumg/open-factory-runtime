@@ -198,14 +198,15 @@ impl Factory {
             })
         });
 
-        // Network policy: the worker's, else the factory's (§5.1).
+        // Network policy, Warp's rule (the spec is silent): once any level
+        // declares one, the hosts of every level combine. Hosts are lowercased.
         let mut network_policy = None;
         if let Some(p) = m.network_policy.value() {
-            network_policy = Some(p.clone());
+            network_policy = Some(combine_policies(network_policy, p));
             o.insert("networkPolicy".into(), self.origin(MANIFEST, "/networkPolicy"));
         }
         if let Some(p) = w.file.network_policy.value() {
-            network_policy = Some(p.clone());
+            network_policy = Some(combine_policies(network_policy, p));
             o.insert("networkPolicy".into(), self.origin(&wf, "/networkPolicy"));
         }
 
@@ -409,6 +410,29 @@ impl Factory {
     }
 }
 
+/// Adds one level's network policy to what the levels above declared: allowed
+/// and denied hosts each combine, lowercased and without repeats (Warp's rule).
+fn combine_policies(base: Option<NetworkPolicy>, level: &NetworkPolicy) -> NetworkPolicy {
+    let merge = |a: Option<Vec<String>>, b: &Option<Vec<String>>| {
+        let mut out = a.unwrap_or_default();
+        for host in b.iter().flatten() {
+            let host = host.to_ascii_lowercase();
+            if !out.contains(&host) {
+                out.push(host);
+            }
+        }
+        (!out.is_empty()).then_some(out)
+    };
+    let base = base.unwrap_or(NetworkPolicy {
+        allowed_hosts: None,
+        denied_hosts: None,
+    });
+    NetworkPolicy {
+        allowed_hosts: merge(base.allowed_hosts, &level.allowed_hosts),
+        denied_hosts: merge(base.denied_hosts, &level.denied_hosts),
+    }
+}
+
 fn sort_origins(o: IndexMap<String, String>) -> IndexMap<String, String> {
     let mut v: Vec<_> = o.into_iter().collect();
     v.sort_by(|a, b| a.0.cmp(&b.0));
@@ -433,6 +457,19 @@ fn walk<'a>(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn network_policies_combine_across_levels() {
+        let policy = |allowed: &[&str], denied: &[&str]| NetworkPolicy {
+            allowed_hosts: (!allowed.is_empty()).then(|| allowed.iter().map(|h| h.to_string()).collect()),
+            denied_hosts: (!denied.is_empty()).then(|| denied.iter().map(|h| h.to_string()).collect()),
+        };
+        let factory = combine_policies(None, &policy(&["GitHub.com", "pypi.org"], &[]));
+        let worker = combine_policies(Some(factory), &policy(&["github.com", "npmjs.org"], &["pypi.org"]));
+        assert_eq!(worker, policy(&["github.com", "pypi.org", "npmjs.org"], &["pypi.org"]));
+        // `{}` alone still declares a policy: no hosts allowed.
+        assert_eq!(combine_policies(None, &policy(&[], &[])), policy(&[], &[]));
+    }
+
     use super::*;
 
     #[test]

@@ -1,6 +1,7 @@
 //! Execution conformance cases: worker runs, spawn_worker, blueprints with
 //! stages, edges, gates and nested scopes, repository checkout, automations
-//! started by schedules, webhooks and GitHub events, and restart recovery.
+//! started by schedules, webhooks, GitHub events and Slack events, tasks
+//! that talk in the Slack thread they started in, and restart recovery.
 //!
 //! Each case writes a factory, runs it through ofrd's `/v1` API on a Unix
 //! socket, with real Docker containers and a stub harness that speaks claude's
@@ -17,7 +18,7 @@ use std::time::Duration;
 
 use futures::StreamExt;
 use ofr_client::{ActivityQuery, Client, TaskQuery};
-use ofr_core::{Adapters, Forge, Harness, Mount, Runtime, RuntimeConfig};
+use ofr_core::{Adapters, Forge, Harness, Integration, Mount, Runtime, RuntimeConfig};
 use ofr_types::{Activity, ActivityKind, Answer, RunState, SubmitTask, Target, TaskView};
 
 /// The image cases run in. The stub is built on the host, so the image's glibc
@@ -61,6 +62,8 @@ struct Ofrd {
     server: tokio::task::JoinHandle<Result<(), String>>,
     data: PathBuf,
     rt: Runtime,
+    /// The stub Slack Web API this ofrd's Slack integration calls.
+    slack: StubSlack,
 }
 
 impl Ofrd {
@@ -76,7 +79,8 @@ impl Ofrd {
     /// Start ofrd on the data an earlier one left in `dir`.
     async fn start_in(dir: tempfile::TempDir, secrets: &[(&str, &str)], login: &[(&str, &str)]) -> Self {
         let data = dir.path().join("data");
-        let runtime = runtime(&data, secrets, login).await;
+        let slack = StubSlack::start().await;
+        let runtime = runtime(&data, secrets, login, &slack.url).await;
         let rt = runtime.clone();
         let socket = dir.path().join("ofrd.sock");
         let listener = ofrd::bind_socket(&socket).await.unwrap();
@@ -102,6 +106,7 @@ impl Ofrd {
             server,
             data,
             rt,
+            slack,
         }
     }
 
@@ -126,7 +131,7 @@ impl Ofrd {
 /// A Claude login for `auth.source: environment`, the same on every machine.
 const STUB_LOGIN: &[(&str, &str)] = &[("CLAUDE_CODE_OAUTH_TOKEN", "stub-login")];
 
-async fn runtime(data: &Path, secrets: &[(&str, &str)], login: &[(&str, &str)]) -> Runtime {
+async fn runtime(data: &Path, secrets: &[(&str, &str)], login: &[(&str, &str)], slack: &str) -> Runtime {
     let store = ofr_store_sqlite::SqliteStore::open(&data.join("ofr.db"), &data.join("blobs")).unwrap();
     let runner = ofr_runner_docker::DockerRunner::connect(&data.to_string_lossy()).unwrap();
     let stub = PathBuf::from(env!("CARGO_BIN_EXE_stub-claude"));
@@ -144,6 +149,10 @@ async fn runtime(data: &Path, secrets: &[(&str, &str)], login: &[(&str, &str)]) 
                 Arc::new(claude) as Arc<dyn Harness>,
             )]),
             forges: HashMap::from([("stub".to_string(), Arc::new(StubForge) as Arc<dyn Forge>)]),
+            integrations: HashMap::from([(
+                "slack".to_string(),
+                Arc::new(ofr_integration_slack::Slack::new(slack)) as Arc<dyn Integration>,
+            )]),
         },
         RuntimeConfig {
             default_image: image(),
@@ -152,6 +161,92 @@ async fn runtime(data: &Path, secrets: &[(&str, &str)], login: &[(&str, &str)]) 
     )
     .await
     .unwrap()
+}
+
+/// A stand-in for Slack's Web API: a workspace with channels `#ofr` (C_OFR)
+/// and `#general` (C_GEN), a user `dana` (U_DANA, dana@example.com), and
+/// messages whose text is `message <ts>` unless a case sets it. It records
+/// every call, as `(method, form)`.
+/// One call to the stub Slack API: its method and form.
+type SlackCall = (String, HashMap<String, String>);
+
+#[derive(Clone)]
+struct StubSlack {
+    url: String,
+    calls: Arc<std::sync::Mutex<Vec<SlackCall>>>,
+    texts: Arc<std::sync::Mutex<HashMap<String, String>>>,
+}
+
+impl StubSlack {
+    async fn start() -> Self {
+        use axum::extract::{Form, Path as P, State};
+        use serde_json::json;
+        let me = Self {
+            url: String::new(),
+            calls: Default::default(),
+            texts: Default::default(),
+        };
+        async fn api(
+            State(me): State<StubSlack>,
+            P(method): P<String>,
+            Form(f): Form<HashMap<String, String>>,
+        ) -> axum::Json<serde_json::Value> {
+            me.calls.lock().unwrap().push((method.clone(), f.clone()));
+            let text = |ts: &str| {
+                me.texts
+                    .lock()
+                    .unwrap()
+                    .get(ts)
+                    .cloned()
+                    .unwrap_or_else(|| format!("message {ts}"))
+            };
+            axum::Json(match method.as_str() {
+                "conversations.list" => json!({"ok": true, "channels": [
+                    {"id": "C_OFR", "name": "ofr"}, {"id": "C_GEN", "name": "general"}]}),
+                "users.list" => json!({"ok": true, "members": [{"id": "U_DANA", "name": "dana"}]}),
+                "users.lookupByEmail" if f.get("email").map(String::as_str) == Some("dana@example.com") => {
+                    json!({"ok": true, "user": {"id": "U_DANA"}})
+                }
+                "users.lookupByEmail" => json!({"ok": false, "error": "users_not_found"}),
+                "conversations.replies" => {
+                    let ts = f.get("ts").cloned().unwrap_or_default();
+                    json!({"ok": true, "messages": [{"ts": ts, "user": "U_DANA", "text": text(&ts)}]})
+                }
+                "chat.postMessage" | "reactions.add" => json!({"ok": true}),
+                _ => json!({"ok": false, "error": "unknown_method"}),
+            })
+        }
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/api", l.local_addr().unwrap());
+        let me = Self { url, ..me };
+        let app = axum::Router::new()
+            .route("/api/{method}", axum::routing::post(api))
+            .with_state(me.clone());
+        tokio::spawn(axum::serve(l, app).into_future());
+        me
+    }
+
+    /// The calls of one method so far.
+    fn calls(&self, method: &str) -> Vec<HashMap<String, String>> {
+        self.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(m, _)| m == method)
+            .map(|(_, f)| f.clone())
+            .collect()
+    }
+
+    /// Wait until a call of `method` satisfies `want`.
+    async fn wait_for(&self, method: &str, want: impl Fn(&HashMap<String, String>) -> bool) -> HashMap<String, String> {
+        for _ in 0..200 {
+            if let Some(c) = self.calls(method).into_iter().find(|c| want(c)) {
+                return c;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("no such {method} call; calls: {:#?}", self.calls.lock().unwrap());
+    }
 }
 
 /// A code forge that serves bare repositories from a host directory, mounted
@@ -2035,7 +2130,7 @@ async fn a_task_without_a_journal_ends_in_error() {
         .unwrap();
     assert!(started.status.success(), "{}", String::from_utf8_lossy(&started.stderr));
 
-    let rt = runtime(&data, &[], STUB_LOGIN).await;
+    let rt = runtime(&data, &[], STUB_LOGIN, "http://127.0.0.1:9/api").await;
     let t = rt.task(&task.id.to_string()).unwrap();
     assert_eq!(t.state, RunState::Error);
     assert_eq!(t.runs[0].state, RunState::Error);
@@ -2455,6 +2550,415 @@ async fn automations_outside_the_catalog_are_refused() {
         "error[§5.4]: `@every 5s`: `@every` takes at least one minute",
         "does not declare",
         "webhooks/sentry.yaml:2:1: error[§5.6]: ofr cannot verify the signature scheme `sentry` yet",
+    ] {
+        assert!(all.contains(want), "missing {want:?} in:\n{all}");
+    }
+    ofrd.stop().await;
+}
+
+const SLACK_SECRETS: &[(&str, &str)] = &[
+    ("SLACK_SIGNING_SECRET", "slack-signing-123"),
+    ("SLACK_BOT_TOKEN", "xoxb-stub-123456"),
+];
+
+/// A Slack Events API `event_callback` envelope, delivered to app `A_OFR`
+/// whose bot user is `U_BOT`.
+fn slack_envelope(id: &str, event: serde_json::Value) -> Vec<u8> {
+    serde_json::to_vec(&serde_json::json!({
+        "type": "event_callback",
+        "team_id": "T1",
+        "api_app_id": "A_OFR",
+        "event_id": id,
+        "event_time": 1,
+        "authorizations": [{"user_id": "U_BOT", "is_bot": true}],
+        "event": event,
+    }))
+    .unwrap()
+}
+
+/// Deliver a body to the Slack endpoint, signed with `secret` (Slack's v0 scheme).
+async fn send_slack(ofrd: &Ofrd, body: &[u8], secret: &str) -> (u16, serde_json::Value) {
+    use hmac::{KeyInit, Mac};
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        .to_string();
+    let mut mac = <hmac::Hmac<sha2::Sha256> as KeyInit>::new_from_slice(secret.as_bytes()).unwrap();
+    mac.update(format!("v0:{ts}:").as_bytes());
+    mac.update(body);
+    let sig: String = mac.finalize().into_bytes().iter().map(|b| format!("{b:02x}")).collect();
+    hook(
+        ofrd,
+        "/hooks/case/integrations/slack",
+        &[
+            ("x-slack-request-timestamp", &ts),
+            ("x-slack-signature", &format!("v0={sig}")),
+            ("content-type", "application/json"),
+        ],
+        body,
+    )
+    .await
+}
+
+/// A delivery's record, by its id.
+async fn delivery(ofrd: &Ofrd, id: &serde_json::Value) -> ofr_types::DeliveryView {
+    ofrd.client
+        .deliveries("case", 50)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|d| serde_json::Value::String(d.id.clone()) == *id)
+        .unwrap_or_else(|| panic!("no delivery {id}"))
+}
+
+fn slack_manifest(extra: &str) -> String {
+    manifest(&format!(
+        "integrations:\n  - type: slack\nsecrets: [SLACK_SIGNING_SECRET, SLACK_BOT_TOKEN]\n{extra}"
+    ))
+}
+
+/// The Slack integration (spec: `integrations`; §5.4 events are the
+/// runtime's; Warp's Slack where the spec is silent): a signed `app_mention`
+/// starts its automation, with the thread in the payload, and the task talks
+/// in that thread: 👀, its gate, an answer taken from a reply, and its result.
+/// Slack's URL check is answered, a retry starts nothing, a bad signature is
+/// refused and the app's own posts never match.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slack_mention_starts_its_automation_and_talks_in_its_thread() {
+    if !docker_available().await {
+        return;
+    }
+    let ofrd = Ofrd::start(SLACK_SECRETS).await;
+    let f = factory(&[
+        (
+            "factory.yaml",
+            slack_manifest(
+                "blueprint:
+  worker: foreman
+  start:
+    to: review
+  stages:
+    review:
+      worker: rev
+      prompt: |
+        history
+      gates:
+        approval:
+          prompt: Approve?
+          outputs: \"'yes'\"
+      to: end
+",
+            ),
+        ),
+        ("runners/box.yaml", runner("")),
+        ("workers/foreman/worker.md", worker("workerRole: foreman", "Foreman.")),
+        ("workers/rev/worker.md", worker("description: reviews", "Reviewer.")),
+        (
+            "automations/mention/automation.md",
+            automation(
+                "triggers:\n  - provider: slack\n    event: app_mention\n    filter: {channels: [\"#ofr\"], keywords: [FLAKY]}",
+                "file: /ofr/event-payload.json\nfinish: review | | look",
+            ),
+        ),
+    ]);
+    ofrd.client.add_factory(&f.path().to_string_lossy()).await.unwrap();
+    let list = ofrd.client.automations("case").await.unwrap();
+    assert_eq!(
+        list[0].triggers[0].path.as_deref(),
+        Some("/hooks/case/integrations/slack")
+    );
+
+    // Slack checks the URL first.
+    let check = br#"{"type":"url_verification","challenge":"abc123","token":"x"}"#;
+    let (status, body) = send_slack(&ofrd, check, "slack-signing-123").await;
+    assert_eq!((status, &body["challenge"]), (200, &serde_json::json!("abc123")));
+
+    let mention = |channel: &str| {
+        serde_json::json!({"type": "app_mention", "user": "U_DANA", "channel": channel,
+            "ts": "100.1", "event_ts": "100.1", "text": "<@U_BOT> the login test is flaky again"})
+    };
+    let (status, _) = send_slack(&ofrd, &slack_envelope("Ev0", mention("C_OFR")), "wrong").await;
+    assert_eq!(status, 401, "a bad signature is refused");
+    let (status, _) = send_slack(&ofrd, &slack_envelope("Ev9", mention("C_GEN")), "slack-signing-123").await;
+    assert_eq!(status, 200);
+    assert!(
+        ofrd.client.tasks(&TaskQuery::default()).await.unwrap().is_empty(),
+        "another channel does not match"
+    );
+    let (status, answer) = send_slack(&ofrd, &slack_envelope("Ev1", mention("C_OFR")), "slack-signing-123").await;
+    assert_eq!(status, 200, "{answer}");
+    let started = started_by(&ofrd, "case", &answer["deliveryId"]).await;
+    assert_eq!(started.len(), 1, "{:?}", delivery(&ofrd, &answer["deliveryId"]).await);
+    let (status, dup) = send_slack(&ofrd, &slack_envelope("Ev1", mention("C_OFR")), "slack-signing-123").await;
+    assert_eq!(
+        (status, &dup["duplicate"]),
+        (200, &serde_json::json!(true)),
+        "Slack's retry"
+    );
+
+    let task = ofrd.client.task(&started[0].task.to_string()).await.unwrap();
+    let thread = task.trigger.as_ref().unwrap().thread.clone().unwrap();
+    assert_eq!((thread.channel.as_str(), thread.thread.as_str()), ("C_OFR", "100.1"));
+    ofrd.slack
+        .wait_for("reactions.add", |c| c["name"] == "eyes" && c["timestamp"] == "100.1")
+        .await;
+    let seen = until(&ofrd.client, &task, 0, is_question).await;
+    let payload = &messages(&seen)[0];
+    assert!(
+        payload.contains("\"thread\"") && payload.contains("message 100.1"),
+        "{payload}"
+    );
+    let gate = ofrd
+        .slack
+        .wait_for("chat.postMessage", |c| c["markdown_text"].contains("approval"))
+        .await;
+    assert_eq!(
+        (gate["channel"].as_str(), gate["thread_ts"].as_str()),
+        ("C_OFR", "100.1")
+    );
+    assert!(gate["markdown_text"].contains("Approve?"), "{gate:?}");
+
+    // The app's own post in the thread is never an answer or an event.
+    let own = serde_json::json!({"type": "message", "channel": "C_OFR", "channel_type": "channel",
+        "user": "U_BOT", "bot_id": "B1", "app_id": "A_OFR", "ts": "100.15", "thread_ts": "100.1", "text": "yes"});
+    let (_, body) = send_slack(&ofrd, &slack_envelope("Ev2", own), "slack-signing-123").await;
+    assert!(delivery(&ofrd, &body["deliveryId"]).await.note.unwrap().contains("own"));
+
+    // A reply in the thread answers the gate.
+    let reply = serde_json::json!({"type": "message", "channel": "C_OFR", "channel_type": "channel",
+        "user": "U_DANA", "ts": "100.2", "thread_ts": "100.1",
+        "text": "history\nsay: finish: end | shipped"});
+    let (status, body) = send_slack(&ofrd, &slack_envelope("Ev3", reply), "slack-signing-123").await;
+    assert_eq!(status, 200);
+    let d = delivery(&ofrd, &body["deliveryId"]).await;
+    assert!(d.note.as_deref().unwrap().starts_with("answered approval"), "{d:?}");
+    let (done, activity) = finish(&ofrd.client, &task).await;
+    assert_eq!(done.state, RunState::Succeeded, "{activity:#?}");
+    assert_eq!(done.questions[0].answered_by.as_deref(), Some("slack:U_DANA"));
+    ofrd.slack
+        .wait_for("reactions.add", |c| {
+            c["name"] == "white_check_mark" && c["timestamp"] == "100.2"
+        })
+        .await;
+    ofrd.slack
+        .wait_for("reactions.add", |c| {
+            c["name"] == "white_check_mark" && c["timestamp"] == "100.1"
+        })
+        .await;
+    let result = ofrd
+        .slack
+        .wait_for("chat.postMessage", |c| c["markdown_text"] == "shipped")
+        .await;
+    assert_eq!(result["thread_ts"], "100.1");
+    for c in ofrd.slack.calls.lock().unwrap().iter() {
+        assert!(!c.1.values().any(|v| v.contains("slack-signing-123")));
+    }
+
+    // After the task ended, a reply in the thread is an ordinary event.
+    let later = serde_json::json!({"type": "message", "channel": "C_OFR", "channel_type": "channel",
+        "user": "U_DANA", "ts": "100.3", "thread_ts": "100.1", "text": "thanks"});
+    let (_, body) = send_slack(&ofrd, &slack_envelope("Ev4", later), "slack-signing-123").await;
+    let d = delivery(&ofrd, &body["deliveryId"]).await;
+    assert_eq!(
+        (d.event.as_deref(), d.note.as_deref()),
+        (Some("message_posted"), Some("no automation matched"))
+    );
+    ofrd.stop().await;
+}
+
+/// Warp's Slack filter keys: `emojis` without colons or skin tones,
+/// `item_user_ids` and `keywords` on the reacted message, aliases looked up
+/// by name or email, legacy `message_im`, events without a thread, and edits,
+/// which are not new messages.
+#[tokio::test(flavor = "multi_thread")]
+async fn slack_filters_match_as_warp_documents() {
+    if !docker_available().await {
+        return;
+    }
+    let ofrd = Ofrd::start(SLACK_SECRETS).await;
+    let f = factory(&[
+        ("factory.yaml", slack_manifest("")),
+        ("runners/box.yaml", runner("")),
+        ("workers/foreman/worker.md", worker("workerRole: foreman", "Foreman.")),
+        (
+            "automations/ship/automation.md",
+            automation(
+                "triggers:\n  - provider: slack\n    event: reaction_added\n    filter: {emojis: [\":rocket:\"], itemUsers: [dana], keywords: [deploy]}",
+                "say: shipping",
+            ),
+        ),
+        (
+            "automations/dm/automation.md",
+            automation(
+                "triggers:\n  - provider: slack\n    event: message_im\n    filter: {users: [dana@example.com]}",
+                "say: dm",
+            ),
+        ),
+        (
+            "automations/welcome/automation.md",
+            automation(
+                "triggers:\n  - provider: slack\n    event: member_joined_channel\n    filter: {channel_ids: [C_GEN]}",
+                "say: welcome",
+            ),
+        ),
+    ]);
+    ofrd.client.add_factory(&f.path().to_string_lossy()).await.unwrap();
+    ofrd.slack
+        .texts
+        .lock()
+        .unwrap()
+        .insert("200.1".into(), "please deploy the app".into());
+    let send = |id: &'static str, e: serde_json::Value| {
+        let ofrd = &ofrd;
+        async move {
+            let (status, body) = send_slack(ofrd, &slack_envelope(id, e), "slack-signing-123").await;
+            assert_eq!(status, 200, "{body}");
+            delivery(ofrd, &body["deliveryId"]).await
+        }
+    };
+    let reaction = |item_user: &str, ts: &str| {
+        serde_json::json!({"type": "reaction_added", "user": "U_X", "reaction": "rocket::skin-tone-2",
+            "item_user": item_user, "item": {"type": "message", "channel": "C_OFR", "ts": ts}, "event_ts": "1"})
+    };
+    let mut tasks = vec![];
+    let d = send("Ev1", reaction("U_DANA", "200.1")).await;
+    assert_eq!(d.started.len(), 1, "{d:?}");
+    tasks.push(d.started[0].task);
+    assert!(
+        send("Ev2", reaction("U_X", "200.1")).await.started.is_empty(),
+        "item_user_ids"
+    );
+    assert!(
+        send("Ev3", reaction("U_DANA", "200.9")).await.started.is_empty(),
+        "keywords"
+    );
+
+    let dm = |user: &str, kind: &str| {
+        serde_json::json!({"type": "message", "channel": "D1", "channel_type": kind,
+            "user": user, "ts": "300.1", "text": "hi"})
+    };
+    let d = send("Ev4", dm("U_DANA", "im")).await;
+    assert_eq!((d.event.as_deref(), d.started.len()), (Some("message_dm"), 1), "{d:?}");
+    tasks.push(d.started[0].task);
+    assert!(send("Ev5", dm("U_X", "im")).await.started.is_empty(), "users");
+    assert!(
+        send("Ev6", dm("U_DANA", "mpim")).await.started.is_empty(),
+        "message_im is one-to-one"
+    );
+
+    let join = serde_json::json!({"type": "member_joined_channel", "user": "U_X", "channel": "C_GEN"});
+    let d = send("Ev7", join).await;
+    assert_eq!(d.started.len(), 1, "{d:?}");
+    tasks.push(d.started[0].task);
+    let edit = serde_json::json!({"type": "message", "subtype": "message_changed", "channel": "C_OFR",
+        "channel_type": "channel", "ts": "400.1"});
+    let d = send("Ev8", edit).await;
+    assert!(d.note.unwrap().contains("not a new message"));
+
+    for (id, want) in tasks.iter().zip(["shipping", "dm", "welcome"]) {
+        let task = ofrd.client.task(&id.to_string()).await.unwrap();
+        let (task, activity) = finish(&ofrd.client, &task).await;
+        assert_eq!(task.state, RunState::Succeeded, "{activity:#?}");
+        assert_eq!(messages(&activity)[0], want);
+    }
+    // A task with no thread posts nothing; the reaction's task posts in the
+    // reacted message's thread.
+    ofrd.slack
+        .wait_for("chat.postMessage", |c| {
+            c["thread_ts"] == "200.1" && c["markdown_text"] == "shipping"
+        })
+        .await;
+    assert!(
+        !ofrd
+            .slack
+            .calls("chat.postMessage")
+            .iter()
+            .any(|c| c["markdown_text"] == "welcome")
+    );
+    ofrd.stop().await;
+}
+
+/// Slack automations ofr cannot run are refused when the factory is added:
+/// no `slack` integration, undeclared secrets, unknown events or keys, an
+/// alias beside its native key, and names that do not resolve to exactly one
+/// Slack object.
+#[tokio::test(flavor = "multi_thread")]
+async fn slack_automations_outside_the_rules_are_refused() {
+    if !docker_available().await {
+        return;
+    }
+    let ofrd = Ofrd::start(SLACK_SECRETS).await;
+    let f = factory(&[
+        ("factory.yaml", manifest("integrations:\n  - type: linear\n")),
+        ("runners/box.yaml", runner("")),
+        ("workers/foreman/worker.md", worker("workerRole: foreman", "Foreman.")),
+        (
+            "automations/bad/automation.md",
+            automation(
+                "triggers:\n  - provider: slack\n    event: app_mention\n    filter: {emojis: [x]}\n  - provider: slack\n    event: pin_added",
+                "x",
+            ),
+        ),
+    ]);
+    let err = ofrd.client.add_factory(&f.path().to_string_lossy()).await.unwrap_err();
+    let ofr_client::Error::Api { body, .. } = err else {
+        panic!("{err}")
+    };
+    let all = body.diagnostics.join("\n");
+    for want in [
+        "error[§5.4]: a `slack` trigger needs the factory's `slack` integration",
+        "error[§5.4]: ofr talks to Slack with the secret `SLACK_SIGNING_SECRET`, which factory.yaml does not declare",
+        "error[§5.4]: `slack` `app_mention` has no filter key `emojis`",
+        "error[§5.4]: `slack` has no event `pin_added` in ofr",
+    ] {
+        assert!(all.contains(want), "missing {want:?} in:\n{all}");
+    }
+
+    let f = factory(&[
+        ("factory.yaml", slack_manifest("")),
+        ("runners/box.yaml", runner("")),
+        ("workers/foreman/worker.md", worker("workerRole: foreman", "Foreman.")),
+        (
+            "automations/bad/automation.md",
+            automation(
+                "triggers:\n  - provider: slack\n    event: app_mention\n    filter: {channels: [ofr], channel_ids: [C1]}\n  - provider: slack\n    event: message_posted\n    filter: {channels: {in: [ofr]}}",
+                "x",
+            ),
+        ),
+    ]);
+    let err = ofrd.client.add_factory(&f.path().to_string_lossy()).await.unwrap_err();
+    let ofr_client::Error::Api { body, .. } = err else {
+        panic!("{err}")
+    };
+    let all = body.diagnostics.join("\n");
+    for want in [
+        "filter `channels` and `channel_ids` cannot both be set",
+        "filter `channels`: takes a plain list of exact names",
+    ] {
+        assert!(all.contains(want), "missing {want:?} in:\n{all}");
+    }
+
+    let f = factory(&[
+        ("factory.yaml", slack_manifest("")),
+        ("runners/box.yaml", runner("")),
+        ("workers/foreman/worker.md", worker("workerRole: foreman", "Foreman.")),
+        (
+            "automations/bad/automation.md",
+            automation(
+                "triggers:\n  - provider: slack\n    event: app_mention\n    filter: {channels: [\"#nope\"], users: [nobody@example.com]}",
+                "x",
+            ),
+        ),
+    ]);
+    let err = ofrd.client.add_factory(&f.path().to_string_lossy()).await.unwrap_err();
+    let ofr_client::Error::Api { body, .. } = err else {
+        panic!("{err}")
+    };
+    let all = body.diagnostics.join("\n");
+    for want in [
+        "automations/bad/automation.md:5:14: error[§5.4]: `channels`: cannot look up `nope`: no channel named `nope` that the app can see",
+        "`users`: cannot look up `nobody@example.com`: Slack's users.lookupByEmail failed: users_not_found",
     ] {
         assert!(all.contains(want), "missing {want:?} in:\n{all}");
     }

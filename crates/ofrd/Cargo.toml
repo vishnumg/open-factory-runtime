@@ -19,6 +19,7 @@ clap.workspace = true
 futures.workspace = true
 ofr-core.workspace = true
 ofr-forge-github.workspace = true
+ofr-integration-slack.workspace = true
 ofr-harness-claude-cli.workspace = true
 ofr-ofs.workspace = true
 ofr-runner-docker.workspace = true

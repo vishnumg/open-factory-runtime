@@ -7,7 +7,9 @@
 //!
 //! Manual triggers and automations (§5.4) start tasks at a worker or a
 //! blueprint stage. Automations fire on schedules and on events delivered to
-//! ofrd's ingress: custom webhooks (§5.6) and GitHub's webhooks. With a
+//! ofrd's ingress: custom webhooks (§5.6), GitHub's webhooks and Slack's
+//! events. A task started from a Slack thread talks there: it posts its
+//! questions and result, and takes answers from replies. With a
 //! blueprint, core walks it (§5.3): the scope's worker names each edge with
 //! `finish_stage`, gates pause runs until a person answers, and every stage of
 //! another worker is a child run. Without one, workers hand work on with
@@ -20,6 +22,7 @@ pub mod adapters;
 mod automations;
 mod blueprint;
 mod control;
+mod conversation;
 pub mod ingress;
 mod journal;
 mod runtime;

@@ -8,6 +8,7 @@ members = [
     "crates/ofr-secrets-env",
     "crates/ofr-runner-docker",
     "crates/ofr-forge-github",
+    "crates/ofr-integration-slack",
     "crates/ofr-harness-claude-cli",
     "crates/ofr-client",
     "crates/ofrd",
@@ -30,6 +31,7 @@ ofr-store-sqlite = { path = "crates/ofr-store-sqlite", version = "0.1.0" }
 ofr-secrets-env = { path = "crates/ofr-secrets-env", version = "0.1.0" }
 ofr-runner-docker = { path = "crates/ofr-runner-docker", version = "0.1.0" }
 ofr-forge-github = { path = "crates/ofr-forge-github", version = "0.1.0" }
+ofr-integration-slack = { path = "crates/ofr-integration-slack", version = "0.1.0" }
 ofr-harness-claude-cli = { path = "crates/ofr-harness-claude-cli", version = "0.1.0" }
 ofr-client = { path = "crates/ofr-client", version = "0.1.0" }
 ofrd = { path = "crates/ofrd", version = "0.1.0" }
@@ -50,6 +52,7 @@ hyper = { version = "1.13.1", features = ["client", "http1"] }
 hyper-util = { version = "0.1.22", features = ["tokio"] }
 jiff = { version = "1.1.1", features = ["serde"] }
 rcgen = "0.14.12"
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "form", "json", "system-proxy"] }
 rmcp = { version = "3.13.0", default-features = false }
 rustls = "0.23.49"
 rustls-native-certs = "0.8.5"

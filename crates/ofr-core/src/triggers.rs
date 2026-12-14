@@ -3,8 +3,9 @@
 //!
 //! The spec leaves provider and event names and filter keys to the runtime
 //! (§5.4 "Specific provider/event names and filter keys are runtime-defined").
-//! ofr's sources in this part are `schedule`, `webhook` and `github`. Names,
-//! keys and matchers follow Warp's catalog, where the spec is silent.
+//! ofr's sources are `schedule`, `webhook`, `github` and the `slack`
+//! integration. Names, keys and matchers follow Warp's catalog, where the spec
+//! is silent.
 
 use std::collections::BTreeMap;
 
@@ -12,11 +13,28 @@ use jiff::{SignedDuration, Timestamp};
 use ofr_ofs::{Diagnostic, Factory};
 use serde_json::{Map, Value};
 
+use crate::adapters::Lookup;
 use crate::ingress::SIGNATURE_SCHEMES;
+use ofr_types::ThreadRef;
 
 /// The secret that verifies GitHub's webhook deliveries (ofr's choice). A
 /// factory with `github` triggers declares it in factory.yaml `secrets`.
 pub const GITHUB_WEBHOOK_SECRET: &str = "GITHUB_WEBHOOK_SECRET";
+
+/// The secret that verifies Slack's event deliveries (its app's signing
+/// secret), and the bot token ofr posts and looks names up with (ofr's
+/// choice). A factory with `slack` triggers declares both in `secrets`.
+pub const SLACK_SIGNING_SECRET: &str = "SLACK_SIGNING_SECRET";
+pub const SLACK_BOT_TOKEN: &str = "SLACK_BOT_TOKEN";
+
+/// The secret holding an integration's credential for posting and lookups.
+pub fn token_secret(integration: &str) -> Option<&'static str> {
+    (integration == "slack").then_some(SLACK_BOT_TOKEN)
+}
+
+/// Providers that are integrations (`integrations[].type`), which a factory
+/// attaches before its triggers can name them (Warp's rule).
+const INTEGRATIONS: &[&str] = &["slack"];
 
 /// How a filter key's value is written.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -31,6 +49,11 @@ enum KeyKind {
     WebhookIds,
     /// A JSON pattern matched against the payload.
     Payload,
+    /// A list of emoji names, compared without colons or skin tones.
+    Emojis,
+    /// A plain list of names that stand for the ids of another key, looked
+    /// up when the factory is added.
+    Alias { of: &'static str, lookup: Lookup },
 }
 
 /// A filter key, and whether it compares ignoring case.
@@ -71,6 +94,26 @@ const WEBHOOK_IDS: Key = Key {
     kind: KeyKind::WebhookIds,
     ignore_case: false,
 };
+const CHANNEL_IDS: Key = list("channel_ids", false);
+const USER_IDS: Key = list("user_ids", false);
+const ITEM_USER_IDS: Key = list("item_user_ids", false);
+const EMOJIS: Key = Key {
+    name: "emojis",
+    kind: KeyKind::Emojis,
+    ignore_case: true,
+};
+const fn alias(name: &'static str, of: &'static str, lookup: Lookup) -> Key {
+    Key {
+        name,
+        kind: KeyKind::Alias { of, lookup },
+        ignore_case: false,
+    }
+}
+const CHANNELS: Key = alias("channels", "channel_ids", Lookup::Channel);
+const USERS: Key = alias("users", "user_ids", Lookup::User);
+const ITEM_USERS: Key = alias("itemUsers", "item_user_ids", Lookup::User);
+const SLACK_MESSAGE: &[&Key] = &[&CHANNEL_IDS, &USER_IDS, &KEYWORDS, &CHANNELS, &USERS];
+
 const PAYLOAD: Key = Key {
     name: "payload",
     kind: KeyKind::Payload,
@@ -136,6 +179,49 @@ const CATALOG: &[Provider] = &[
             name: "cron_fired",
             keys: &[],
         }],
+    },
+    Provider {
+        name: "slack",
+        events: &[
+            EventDef {
+                name: "app_mention",
+                keys: SLACK_MESSAGE,
+            },
+            EventDef {
+                name: "message_dm",
+                keys: SLACK_MESSAGE,
+            },
+            // Warp's legacy names: one-to-one and group DMs.
+            EventDef {
+                name: "message_im",
+                keys: SLACK_MESSAGE,
+            },
+            EventDef {
+                name: "message_mpim",
+                keys: SLACK_MESSAGE,
+            },
+            EventDef {
+                name: "message_posted",
+                keys: SLACK_MESSAGE,
+            },
+            EventDef {
+                name: "reaction_added",
+                keys: &[
+                    &CHANNEL_IDS,
+                    &USER_IDS,
+                    &KEYWORDS,
+                    &EMOJIS,
+                    &ITEM_USER_IDS,
+                    &CHANNELS,
+                    &USERS,
+                    &ITEM_USERS,
+                ],
+            },
+            EventDef {
+                name: "member_joined_channel",
+                keys: &[&CHANNEL_IDS, &USER_IDS, &CHANNELS, &USERS],
+            },
+        ],
     },
     Provider {
         name: "webhook",
@@ -226,6 +312,14 @@ pub fn check(f: &Factory) -> Vec<Diagnostic> {
                 if let Err(m) = check_value(key, v) {
                     out.push(f.error_at(&file, &ptr, RULE, format!("filter `{k}`: {m}")));
                 }
+                if let KeyKind::Alias { of, .. } = key.kind
+                    && filter.contains_key(of)
+                {
+                    out.push(
+                        f.error_at(&file, &ptr, RULE, format!("filter `{k}` and `{of}` cannot both be set"))
+                            .help(format!("`{k}` names what `{of}` holds by id; use one of them")),
+                    );
+                }
                 if key.kind == KeyKind::WebhookIds
                     && let Some(id) = webhook_id(v)
                     && !f.webhooks.contains_key(id)
@@ -265,6 +359,35 @@ pub fn check(f: &Factory) -> Vec<Diagnostic> {
                     )
                     .help(format!("add `{GITHUB_WEBHOOK_SECRET}` to `secrets` in factory.yaml, and set the same value on the GitHub webhook")),
                 );
+            }
+            if INTEGRATIONS.contains(&t.provider.as_str()) {
+                let p = &t.provider;
+                if !f.manifest().integrations.iter().any(|i| i.kind == *p) {
+                    out.push(
+                        f.error_at(
+                            &file,
+                            &at("/provider"),
+                            RULE,
+                            format!("a `{p}` trigger needs the factory's `{p}` integration"),
+                        )
+                        .help(format!("add `integrations: [{{type: {p}}}]` to factory.yaml")),
+                    );
+                }
+                for secret in [SLACK_SIGNING_SECRET, SLACK_BOT_TOKEN] {
+                    if !declared.iter().any(|s| s == secret) {
+                        out.push(
+                            f.error_at(
+                                &file,
+                                &at("/provider"),
+                                RULE,
+                                format!(
+                                    "ofr talks to Slack with the secret `{secret}`, which factory.yaml does not declare"
+                                ),
+                            )
+                            .help(format!("add `{secret}` to `secrets` in factory.yaml")),
+                        );
+                    }
+                }
             }
             if let Some(s) = &t.schedule
                 && let Err(m) = Cron::parse(&s.cron)
@@ -309,7 +432,15 @@ fn webhook_id(v: &Value) -> Option<&str> {
 
 fn check_value(key: &Key, v: &Value) -> Result<(), String> {
     match key.kind {
-        KeyKind::List | KeyKind::Keywords => check_list(v),
+        KeyKind::List | KeyKind::Keywords | KeyKind::Emojis => check_list(v),
+        KeyKind::Alias { of, .. } => match v {
+            Value::Array(a) if !a.is_empty() && a.iter().all(|x| x.as_str().is_some_and(|s| !s.trim().is_empty())) => {
+                Ok(())
+            }
+            _ => Err(format!(
+                "takes a plain list of exact names, such as `[eng]`; use `{of}` for `in`/`not_in`"
+            )),
+        },
         KeyKind::SkipBots => match v.as_str() {
             Some("all" | "self" | "none") => Ok(()),
             _ => Err("takes one value: `all` (the default), `self` or `none`".into()),
@@ -405,13 +536,15 @@ pub struct Event {
     /// Whether a bot sent it (`skip_bots`).
     pub bot: bool,
     pub payload: Value,
+    /// The conversation it happened in, for an integration's events.
+    pub thread: Option<ThreadRef>,
 }
 
 /// Whether a trigger matches an event: the same provider and event, and every
 /// filter key holds (§5.4: keys combine with AND, absent keys match anything).
 /// A filter that cannot be evaluated never matches.
 pub fn matches(trigger: &ofr_ofs::model::Trigger, ev: &Event) -> bool {
-    if trigger.provider != ev.provider || trigger.event != ev.event {
+    if trigger.provider != ev.provider || !same_event(&trigger.event, ev) {
         return false;
     }
     let Some(def) = event_def(&ev.provider, &ev.event) else {
@@ -435,9 +568,32 @@ pub fn matches(trigger: &ofr_ofs::model::Trigger, ev: &Event) -> bool {
             KeyKind::SkipBots => true,
             KeyKind::WebhookIds => webhook_id(v).is_some_and(|id| ev.webhook.as_deref() == Some(id)),
             KeyKind::Payload => pattern(v, Some(&ev.payload)),
-            KeyKind::List | KeyKind::Keywords => list_matches(key, v, ev.attrs.get(k)),
+            KeyKind::List | KeyKind::Keywords | KeyKind::Emojis => list_matches(key, v, ev.attrs.get(k)),
+            // Names that were not looked up never match (see `with_ids`).
+            KeyKind::Alias { .. } => false,
         }
     })
+}
+
+/// Whether a trigger's event names the event. Slack's legacy `message_im` and
+/// `message_mpim` are the one-to-one and group cases of `message_dm`.
+fn same_event(name: &str, ev: &Event) -> bool {
+    if name == ev.event {
+        return true;
+    }
+    let kind = ev.payload["event"]["channel_type"].as_str();
+    ev.provider == "slack"
+        && ev.event == "message_dm"
+        && matches!(
+            (name, kind),
+            ("message_im", Some("im")) | ("message_mpim", Some("mpim"))
+        )
+}
+
+/// An emoji's name without colons or a skin tone: `:+1::skin-tone-2:` is `+1`.
+fn emoji_name(s: &str) -> String {
+    let s = s.trim().trim_matches(':');
+    s.split("::").next().unwrap_or(s).to_string()
 }
 
 fn norm(v: &Value, ignore_case: bool) -> Option<String> {
@@ -466,11 +622,12 @@ fn list_matches(key: &Key, matcher: &Value, attr: Option<&Value>) -> bool {
         return true;
     }
     let Some(attr) = attr else { return false };
+    let n = |x: &Value| norm(x, key.ignore_case).map(|s| if key.kind == KeyKind::Emojis { emoji_name(&s) } else { s });
     let values: Vec<String> = match attr {
-        Value::Array(a) => a.iter().filter_map(|x| norm(x, key.ignore_case)).collect(),
-        x => norm(x, key.ignore_case).into_iter().collect(),
+        Value::Array(a) => a.iter().filter_map(n).collect(),
+        x => n(x).into_iter().collect(),
     };
-    let wanted = |list: &Vec<Value>| -> Vec<String> { list.iter().filter_map(|x| norm(x, key.ignore_case)).collect() };
+    let wanted = |list: &Vec<Value>| -> Vec<String> { list.iter().filter_map(n).collect() };
     let hit = |list: &Vec<Value>| -> bool {
         let w = wanted(list);
         if key.kind == KeyKind::Keywords {
@@ -664,7 +821,226 @@ pub fn github_event(kind: &str, payload: &Value) -> Option<Event> {
         attrs: a,
         bot: payload["sender"]["type"].as_str() == Some("Bot"),
         payload: payload.clone(),
+        thread: None,
     })
+}
+
+/// The names a trigger's alias keys hold (`channels`, `users`, `itemUsers`),
+/// with what each one names: `(key, lookup, name)`.
+pub fn alias_names(t: &ofr_ofs::model::Trigger) -> Vec<(String, Lookup, String)> {
+    let Some(def) = event_def(&t.provider, &t.event) else {
+        return vec![];
+    };
+    let mut out = vec![];
+    for (k, v) in t.filter.iter().flatten() {
+        if let Some(KeyKind::Alias { lookup, .. }) = def.keys.iter().find(|x| x.name == k).map(|x| x.kind) {
+            for name in v.as_array().into_iter().flatten().filter_map(Value::as_str) {
+                let name = match lookup {
+                    Lookup::Channel => name.trim().trim_start_matches('#'),
+                    Lookup::User => name.trim(),
+                };
+                out.push((k.clone(), lookup, name.to_string()));
+            }
+        }
+    }
+    out
+}
+
+/// The trigger with each alias key replaced by its native key, holding the
+/// ids `id` finds for its names. An alias with a name `id` cannot find stays,
+/// and never matches, so a lookup that failed never widens a filter.
+pub fn with_ids(t: &ofr_ofs::model::Trigger, id: impl Fn(Lookup, &str) -> Option<String>) -> ofr_ofs::model::Trigger {
+    let mut t = t.clone();
+    let names = alias_names(&t);
+    let Some(filter) = t.filter.as_mut() else {
+        return t;
+    };
+    let Some(def) = event_def(&t.provider, &t.event) else {
+        return t;
+    };
+    for key in def.keys {
+        let KeyKind::Alias { of, .. } = key.kind else { continue };
+        let mine: Vec<_> = names.iter().filter(|(k, ..)| k == key.name).collect();
+        if mine.is_empty() {
+            continue;
+        }
+        let ids: Option<Vec<Value>> = mine.iter().map(|(_, l, n)| id(*l, n).map(Value::String)).collect();
+        if let Some(ids) = ids {
+            filter.remove(key.name);
+            filter.insert(of.to_string(), Value::Array(ids));
+        }
+    }
+    t
+}
+
+/// A Slack message's visible text: its `text`, and the text in its blocks
+/// and attachments (Warp's rule for `keywords`).
+pub fn slack_text(m: &Value) -> String {
+    fn walk(v: &Value, out: &mut Vec<String>) {
+        match v {
+            Value::Object(o) => {
+                for (k, x) in o {
+                    match (k.as_str(), x) {
+                        ("text" | "fallback" | "pretext" | "title", Value::String(s)) => out.push(s.clone()),
+                        _ => walk(x, out),
+                    }
+                }
+            }
+            Value::Array(a) => a.iter().for_each(|x| walk(x, out)),
+            _ => {}
+        }
+    }
+    let mut out = vec![];
+    if let Some(t) = m["text"].as_str() {
+        out.push(t.to_string());
+    }
+    walk(&m["blocks"], &mut out);
+    walk(&m["attachments"], &mut out);
+    out.join("\n")
+}
+
+/// A reply in a thread, which may answer a question a task asked there.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Reply {
+    pub user: String,
+    pub text: String,
+    /// The reply's own message id, which ofr reacts to.
+    pub message: String,
+}
+
+/// What a Slack Events API delivery (`event_callback`) carries.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SlackEvent {
+    /// The event, mapped onto Warp's names; `None` when ofr's catalog lacks it.
+    pub event: Option<Event>,
+    /// Why there is no event.
+    pub note: Option<String>,
+    /// Posted or reacted by the receiving app itself, which never matches.
+    pub own: bool,
+    /// A message in a thread: a possible answer to a task's question.
+    pub reply: Option<Reply>,
+}
+
+/// Message subtypes that are new messages (Warp: "Message events cover new
+/// messages, not edits or deletions").
+const NEW_MESSAGES: &[&str] = &["bot_message", "thread_broadcast", "file_share", "me_message"];
+
+/// Maps a Slack `event_callback` onto Warp's Slack events. A reaction's
+/// `keywords` and its thread need the reacted message, which the caller adds.
+pub fn slack_event(envelope: &Value) -> SlackEvent {
+    let e = &envelope["event"];
+    let s = |v: &Value| v.as_str().map(String::from);
+    let ids = |v: &Value| s(v).map(|x| Value::Array(vec![Value::String(x)]));
+    let app = envelope["api_app_id"].as_str();
+    let bot_users: Vec<&str> = envelope["authorizations"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|a| a["is_bot"].as_bool() == Some(true))
+        .filter_map(|a| a["user_id"].as_str())
+        .collect();
+    let own = (app.is_some() && (e["app_id"].as_str() == app || e["bot_profile"]["app_id"].as_str() == app))
+        || e["user"].as_str().is_some_and(|u| bot_users.contains(&u));
+    let kind = e["type"].as_str().unwrap_or_default();
+    let mut attrs = BTreeMap::new();
+    let mut thread = None;
+    let mut reply = None;
+    let mut message = |attrs: &mut BTreeMap<String, Value>| {
+        let channel = s(&e["channel"]).unwrap_or_default();
+        let ts = s(&e["ts"]).unwrap_or_default();
+        let root = s(&e["thread_ts"]);
+        if let Some(c) = ids(&e["channel"]) {
+            attrs.insert("channel_ids".into(), c);
+        }
+        if let Some(u) = ids(&e["user"]).or_else(|| ids(&e["bot_id"])) {
+            attrs.insert("user_ids".into(), u);
+        }
+        attrs.insert("keywords".into(), Value::String(slack_text(e)));
+        if let Some(r) = root.as_ref().filter(|r| **r != ts) {
+            let _ = r;
+            reply = Some(Reply {
+                user: s(&e["user"]).unwrap_or_default(),
+                text: s(&e["text"]).unwrap_or_default(),
+                message: ts.clone(),
+            });
+        }
+        thread = Some(ThreadRef {
+            integration: "slack".into(),
+            channel,
+            thread: root.unwrap_or_else(|| ts.clone()),
+            message: ts,
+        });
+    };
+    let name = match kind {
+        "app_mention" => {
+            message(&mut attrs);
+            Some("app_mention")
+        }
+        "message" => match e["subtype"].as_str() {
+            Some(sub) if !NEW_MESSAGES.contains(&sub) => None,
+            _ => {
+                message(&mut attrs);
+                match e["channel_type"].as_str() {
+                    Some("im" | "mpim") => Some("message_dm"),
+                    _ => Some("message_posted"),
+                }
+            }
+        },
+        "reaction_added" if e["item"]["type"].as_str() == Some("message") => {
+            let item = &e["item"];
+            if let Some(c) = ids(&item["channel"]) {
+                attrs.insert("channel_ids".into(), c);
+            }
+            if let Some(u) = ids(&e["user"]) {
+                attrs.insert("user_ids".into(), u);
+            }
+            if let Some(r) = s(&e["reaction"]) {
+                attrs.insert("emojis".into(), Value::Array(vec![Value::String(emoji_name(&r))]));
+            }
+            if let Some(u) = ids(&e["item_user"]) {
+                attrs.insert("item_user_ids".into(), u);
+            }
+            let ts = s(&item["ts"]).unwrap_or_default();
+            thread = Some(ThreadRef {
+                integration: "slack".into(),
+                channel: s(&item["channel"]).unwrap_or_default(),
+                thread: ts.clone(),
+                message: ts,
+            });
+            Some("reaction_added")
+        }
+        "member_joined_channel" => {
+            if let Some(c) = ids(&e["channel"]) {
+                attrs.insert("channel_ids".into(), c);
+            }
+            if let Some(u) = ids(&e["user"]) {
+                attrs.insert("user_ids".into(), u);
+            }
+            Some("member_joined_channel")
+        }
+        _ => None,
+    };
+    let note = match (name, e["subtype"].as_str()) {
+        (Some(_), _) => None,
+        (None, Some(sub)) if kind == "message" => {
+            Some(format!("a Slack `message` of subtype `{sub}` is not a new message"))
+        }
+        (None, _) => Some(format!("Slack event `{kind}` is not in ofr's catalog")),
+    };
+    SlackEvent {
+        event: name.map(|n| Event {
+            provider: "slack".into(),
+            event: n.into(),
+            webhook: None,
+            attrs,
+            bot: false,
+            payload: envelope.clone(),
+            thread,
+        }),
+        note,
+        own,
+        reply,
+    }
 }
 
 #[cfg(test)]
@@ -775,6 +1151,7 @@ mod tests {
             attrs: BTreeMap::new(),
             bot: false,
             payload: json!({"status": "failed", "data": {"issue": {"level": "fatal"}}, "tags": ["db", "eu"]}),
+            thread: None,
         };
         let t = |f| trigger("webhook", "received", f);
         assert!(matches(&t(json!({"webhook_ids": ["ci"]})), &ev));
@@ -817,6 +1194,72 @@ mod tests {
         assert!(check_value(&SKIP_BOTS, &json!(["all"])).is_err());
         assert!(check_pattern(&json!({"a": {"exists": "yes"}}), "payload").is_err());
         assert!(check_pattern(&json!({"a": {"b": {"contains": "x"}}}), "payload").is_ok());
+    }
+
+    #[test]
+    fn slack_events_map_onto_warps_names() {
+        let env =
+            |e: Value| json!({"api_app_id": "A1", "authorizations": [{"user_id": "UB", "is_bot": true}], "event": e});
+        let m = slack_event(&env(
+            json!({"type": "app_mention", "user": "U1", "channel": "C1", "ts": "1.1",
+            "text": "hey", "blocks": [{"elements": [{"text": "Flaky test"}]}]}),
+        ));
+        let ev = m.event.unwrap();
+        assert_eq!(ev.event, "app_mention");
+        assert!(!m.own && m.reply.is_none());
+        assert_eq!(ev.thread.as_ref().unwrap().thread, "1.1");
+        let t = |f| trigger("slack", "app_mention", f);
+        assert!(matches(
+            &t(json!({"keywords": ["flaky"], "channel_ids": ["C1"], "user_ids": ["U1"]})),
+            &ev
+        ));
+        assert!(!matches(&t(json!({"channel_ids": ["C2"]})), &ev));
+        assert!(
+            !matches(&t(json!({"channels": ["eng"]})), &ev),
+            "a name not looked up never matches"
+        );
+        let resolved = with_ids(&t(json!({"channels": ["#eng"]})), |_, n| {
+            (n == "eng").then(|| "C1".into())
+        });
+        assert_eq!(resolved.filter.unwrap()["channel_ids"], json!(["C1"]));
+
+        let reply = slack_event(&env(json!({"type": "message", "channel_type": "channel", "user": "U1",
+            "channel": "C1", "ts": "1.2", "thread_ts": "1.1", "text": "yes"})));
+        assert_eq!(reply.event.as_ref().unwrap().event, "message_posted");
+        assert_eq!(reply.reply.unwrap().message, "1.2");
+        assert!(
+            slack_event(&env(
+                json!({"type": "message", "user": "UB", "channel": "C1", "ts": "1"})
+            ))
+            .own
+        );
+        assert!(
+            slack_event(&env(
+                json!({"type": "message", "bot_profile": {"app_id": "A1"}, "ts": "1"})
+            ))
+            .own
+        );
+        let edit = slack_event(&env(json!({"type": "message", "subtype": "message_changed"})));
+        assert!(edit.event.is_none() && edit.note.unwrap().contains("not a new message"));
+
+        let r = slack_event(&env(
+            json!({"type": "reaction_added", "user": "U1", "reaction": "+1::skin-tone-3",
+            "item_user": "U2", "item": {"type": "message", "channel": "C1", "ts": "5.5"}}),
+        ))
+        .event
+        .unwrap();
+        let t = |f| trigger("slack", "reaction_added", f);
+        assert!(matches(&t(json!({"emojis": [":+1:"], "item_user_ids": ["U2"]})), &r));
+        assert!(!matches(&t(json!({"emojis": ["eyes"]})), &r));
+
+        let dm = slack_event(&env(
+            json!({"type": "message", "channel_type": "im", "user": "U1", "channel": "D1", "ts": "2"}),
+        ))
+        .event
+        .unwrap();
+        assert!(matches(&trigger("slack", "message_dm", json!({})), &dm));
+        assert!(matches(&trigger("slack", "message_im", json!({})), &dm));
+        assert!(!matches(&trigger("slack", "message_mpim", json!({})), &dm));
     }
 
     #[test]

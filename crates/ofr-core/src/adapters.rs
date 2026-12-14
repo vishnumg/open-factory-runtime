@@ -1,5 +1,5 @@
-//! The adapter slots this part of ofr uses: harness, runner, store, secrets and
-//! code forge.
+//! The adapter slots this part of ofr uses: harness, runner, store, secrets,
+//! code forge and integration.
 //!
 //! Core knows only these traits. Adapter crates implement them, and ofrd picks
 //! one per slot from its config. No backend is privileged.
@@ -300,4 +300,33 @@ pub trait Session: Send {
     async fn send(&mut self, message: &str) -> anyhow::Result<HarnessOutcome>;
     /// End the session; the harness process exits.
     async fn close(self: Box<Self>);
+}
+
+/// What [`Integration::lookup`] resolves a name to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Lookup {
+    /// A conversation, by its exact name, such as `#eng`.
+    Channel,
+    /// A person, by user name or email address.
+    User,
+}
+
+/// A collaboration tool a factory attaches with `integrations` (factory.yaml),
+/// such as Slack (`type: slack`).
+///
+/// Its events reach ofrd through the ingress, and core maps them onto ofr's
+/// event catalog. This slot is how ofr talks back: a task started from a
+/// conversation posts its questions and result in that conversation's thread.
+/// Each call takes the factory's own credential, by value.
+#[async_trait]
+pub trait Integration: Send + Sync {
+    /// Post a message in a thread.
+    async fn post(&self, token: &str, channel: &str, thread: &str, text: &str) -> anyhow::Result<()>;
+    /// React to a message with an emoji, by name without colons.
+    async fn react(&self, token: &str, channel: &str, message: &str, emoji: &str) -> anyhow::Result<()>;
+    /// A thread's messages, oldest first, as the tool returns them.
+    async fn thread(&self, token: &str, channel: &str, thread: &str) -> anyhow::Result<Vec<Value>>;
+    /// The id of the one object a name refers to. `Err` says why there is not
+    /// exactly one.
+    async fn lookup(&self, token: &str, kind: Lookup, name: &str) -> Result<String, String>;
 }

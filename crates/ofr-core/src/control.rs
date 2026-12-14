@@ -77,7 +77,7 @@ pub(crate) struct Drive {
 }
 
 /// An edge named with `finish_stage`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Finish {
     pub to: String,
     pub outputs: Option<String>,

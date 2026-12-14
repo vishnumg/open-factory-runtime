@@ -523,6 +523,8 @@ pub enum ActivityKind {
         trigger: Option<Box<TriggerView>>,
     },
     /// A run moved to a new state.
+    /// ofrd started again and picked the task up where it was waiting.
+    TaskRecovered,
     RunState {
         worker: String,
         state: RunState,

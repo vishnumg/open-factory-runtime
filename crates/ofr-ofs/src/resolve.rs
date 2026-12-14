@@ -4,7 +4,7 @@
 //! (`file:line`) so `ofr config` can show where it came from.
 
 use indexmap::IndexMap;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::load::{Factory, Skill};
 use crate::model::*;
@@ -76,7 +76,7 @@ pub struct ResolvedRunner {
     pub spec: RunnerFile,
 }
 
-#[derive(Debug, Clone, Serialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ResolvedRepo {
     pub owner: String,

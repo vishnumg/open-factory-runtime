@@ -9,8 +9,9 @@ Phase 2 is under way: the `ofrd` daemon runs a factory's blueprint end to end
 (§5.3): stages, edges, gates and nested scopes, each run a `claude -p` session in
 its own local Docker sandbox, and `ofr run` streams what happens. Phase 3 has
 begun: each run's repositories are cloned into its workspace before it starts,
-and automations (§5.4) start tasks on their own, from cron schedules, custom
-webhooks (§5.6) and GitHub events. Network policy arrives in a later phase;
+automations (§5.4) start tasks on their own, from cron schedules, custom
+webhooks (§5.6) and GitHub events, and tasks waiting for a person outlive a
+restart of `ofrd`. Network policy arrives in a later phase;
 until then ofr refuses or says so (see below).
 
 ## Use it
@@ -195,6 +196,13 @@ token_secret = "GITHUB_TOKEN"             # the secret that clones private repos
 
 Logs are JSON on stderr; `RUST_LOG` sets the level.
 
+Restarting `ofrd`, to upgrade it or after a reboot or a crash, keeps tasks that
+were waiting: a task waiting at a gate or for an answer is still waiting, and
+`ofr answer` works as before; once answered, its agent carries on in the same
+container with its whole conversation. A container the host stopped is started
+again. A task whose agent was in the middle of a turn when `ofrd` stopped ends as
+ERROR (`interrupted: ofrd stopped during this turn`); start it again with `ofr run`.
+
 ### Exit codes and JSON
 
 | Code | Meaning |
@@ -322,9 +330,27 @@ Running choices (phase 2):
   the last 50 deliveries per webhook, without their bodies. GitHub deliveries are
   verified with the factory's `GITHUB_WEBHOOK_SECRET` secret, which factory.yaml
   must declare when an automation has a `github` trigger.
-- **Stopping or restarting ofrd fails runs in progress**, including runs waiting at a
-  gate, with a reason; nothing is retried automatically. Resuming them comes with
-  restart recovery in phase 3.
+- **Restart recovery** (the spec and Warp's docs are silent, beyond Warp ending
+  an infrastructure-killed task as ERROR, not retryable):
+  - Each task keeps a journal of the steps whose outcome came from outside:
+    sandboxes opening, turns starting and ending (with the edge and gates named in
+    them), child runs starting, and questions put to a person. A restarted `ofrd`
+    runs each unfinished task again from the top, taking those steps from the
+    journal without doing, recording or broadcasting them twice, until it reaches
+    where the task was. Tasks that were waiting for a person, or had not started,
+    carry on.
+  - A turn, or a sandbox being prepared, that was cut off ends as ERROR, and its
+    stage and task fail as they would for any failed run. Nothing that ended is
+    started again: there are no automatic retries.
+  - A resumed run's sandbox keeps its container, started again if the host stopped
+    it; its session continues with `claude --resume`, with a new control-server
+    token, and its secrets are read again, never stored.
+  - Each task runs from a copy of its factory taken when the factory was added
+    (`factory.yaml`, `stages/`, `workers/`, `skills/` and the other §2
+    directories), so an edit reaches only tasks started after `ofr factory add`
+    runs again. Copies no factory or task uses are removed.
+  - Stopping `ofrd` interrupts turns in progress and leaves waiting tasks and
+    their containers for the next `ofrd`.
 
 These follow from the spec and are not choices: a run gets every non-deferred
 repository plus its `requiredRepos` (§5.1), and `networkPolicy` is a nullable
@@ -337,7 +363,7 @@ all non-platform egress.
 | --- | --- |
 | `crates/ofr-ofs` | The library: load (§2, §3), validate (schemas, §5), resolve (§4), and the starter factory as data |
 | `crates/ofr-types` | The `/v1` API contract: ids, run states, activity, request and response bodies |
-| `crates/ofr-core` | The runtime: tasks, runs, the blueprint walk with gates, the built-in orchestrator, the per-run MCP control server, automations with their event catalogs, schedules and webhook authentication, and the adapter traits |
+| `crates/ofr-core` | The runtime: tasks, runs, the blueprint walk with gates, the built-in orchestrator, the per-run MCP control server, automations with their event catalogs, schedules and webhook authentication, restart recovery with each task's journal, and the adapter traits |
 | `crates/ofr-store-sqlite`, `ofr-secrets-env`, `ofr-runner-docker`, `ofr-harness-claude-cli`, `ofr-forge-github` | The first adapters |
 | `crates/ofrd` | The daemon, its `/v1` server and its ingress listener |
 | `crates/ofr-client` | The `/v1` client the CLI uses |

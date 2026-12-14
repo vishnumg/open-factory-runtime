@@ -747,6 +747,7 @@ impl Printer {
                 }
                 s
             }
+            ActivityKind::TaskRecovered => self.dim("ofrd restarted; the task carries on from where it was waiting"),
             ActivityKind::SandboxReady { runner, image } => format!("sandbox ready: runner {runner} ({image})"),
             ActivityKind::RepoCheckedOut { repo, path, commit } => {
                 format!("checked out {repo} at {commit} {}", self.dim(&format!("({path})")))

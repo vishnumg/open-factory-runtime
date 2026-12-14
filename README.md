@@ -107,7 +107,8 @@ answers, such as `--by "claude for vishnu"`.
 When no edge's condition holds, the worker asks you instead of guessing, and
 `ofr answer` replies the same way.
 
-Other commands: `ofr attach TASK` follows a task from its start, `ofr cancel TASK`
+Other commands: `ofr ps` lists unfinished tasks, newest first (`-a` for all,
+`--factory NAME` for one factory), `ofr attach TASK` follows a task from its start, `ofr cancel TASK`
 cancels it (a unique prefix of the id is enough), and `ofr factory add DIR` and
 `ofr factory ls` manage the factories `ofrd` hosts. `ofr factory add` also reloads
 a factory after you edit it.

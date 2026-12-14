@@ -8,7 +8,7 @@ use std::sync::Mutex;
 
 use anyhow::Context;
 use jiff::Timestamp;
-use ofr_core::{ActivityFilter, Store};
+use ofr_core::{ActivityFilter, Store, TaskFilter};
 use ofr_types::{
     Activity, DeliveryView, FactoryView, QuestionView, RunId, RunState, RunView, Target, TaskId, TaskView,
 };
@@ -308,13 +308,30 @@ impl Store for SqliteStore {
         Ok(ids)
     }
 
-    fn tasks(&self, factory: Option<&str>, limit: usize) -> anyhow::Result<Vec<TaskView>> {
+    /// Newest first by insertion order: tasks are inserted when submitted and
+    /// never deleted, and their times have a varying number of digits.
+    fn tasks(&self, filter: &TaskFilter) -> anyhow::Result<Vec<TaskView>> {
         let conn = self.conn.lock().unwrap();
+        let states = (!filter.states.is_empty())
+            .then(|| serde_json::to_string(&filter.states))
+            .transpose()?;
         let mut stmt = conn.prepare(
-            "SELECT * FROM tasks WHERE (?1 IS NULL OR factory = ?1) ORDER BY created_at DESC, id DESC LIMIT ?2",
+            "SELECT * FROM tasks
+             WHERE (?1 IS NULL OR factory = ?1)
+               AND (?2 IS NULL OR state IN (SELECT value FROM json_each(?2)))
+               AND (?3 IS NULL OR rowid < (SELECT rowid FROM tasks WHERE id = ?3))
+             ORDER BY rowid DESC LIMIT ?4",
         )?;
         let mut tasks = stmt
-            .query_map(params![factory, limit as i64], task_from_row)?
+            .query_map(
+                params![
+                    filter.factory,
+                    states,
+                    filter.before.map(|t| t.to_string()),
+                    filter.limit as i64
+                ],
+                task_from_row,
+            )?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         for t in &mut tasks {
             t.runs = Self::runs_of(&conn, t.id)?;
@@ -625,7 +642,71 @@ mod tests {
         // Reopening keeps everything and does not migrate twice.
         drop(store);
         let store = SqliteStore::open(&dir.path().join("ofr.db"), &dir.path().join("blobs")).unwrap();
-        assert_eq!(store.tasks(Some("f"), 10).unwrap().len(), 1);
+        let in_f = TaskFilter {
+            factory: Some("f".into()),
+            ..Default::default()
+        };
+        assert_eq!(store.tasks(&in_f).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn tasks_filter_by_factory_and_state_and_page_newest_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteStore::open(&dir.path().join("ofr.db"), &dir.path().join("blobs")).unwrap();
+        let mut made = vec![];
+        for (factory, state) in [
+            ("f", RunState::Succeeded),
+            ("g", RunState::Blocked),
+            ("f", RunState::Blocked),
+            ("f", RunState::Queued),
+        ] {
+            let mut t = task(factory);
+            store.put_task(&t).unwrap();
+            // An update keeps the task's place in the list.
+            t.state = state;
+            store.put_task(&t).unwrap();
+            made.push(t.id);
+        }
+        let ids = |filter: TaskFilter| -> Vec<TaskId> { store.tasks(&filter).unwrap().iter().map(|t| t.id).collect() };
+
+        assert_eq!(ids(TaskFilter::default()), vec![made[3], made[2], made[1], made[0]]);
+        assert_eq!(
+            ids(TaskFilter {
+                factory: Some("f".into()),
+                ..Default::default()
+            }),
+            vec![made[3], made[2], made[0]]
+        );
+        assert_eq!(
+            ids(TaskFilter {
+                states: vec![RunState::Blocked, RunState::Queued],
+                ..Default::default()
+            }),
+            vec![made[3], made[2], made[1]]
+        );
+        assert_eq!(
+            ids(TaskFilter {
+                factory: Some("f".into()),
+                states: vec![RunState::Blocked],
+                ..Default::default()
+            }),
+            vec![made[2]]
+        );
+        // Paging: two at a time, then the rest before the last one seen.
+        assert_eq!(
+            ids(TaskFilter {
+                limit: 2,
+                ..Default::default()
+            }),
+            vec![made[3], made[2]]
+        );
+        assert_eq!(
+            ids(TaskFilter {
+                before: Some(made[2]),
+                ..Default::default()
+            }),
+            vec![made[1], made[0]]
+        );
     }
 
     fn delivery(key: &str, outcome: ofr_types::DeliveryOutcome) -> DeliveryView {

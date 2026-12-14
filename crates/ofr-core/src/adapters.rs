@@ -14,7 +14,9 @@ use bytes::Bytes;
 use futures::Stream;
 use ofr_ofs::RunSpec;
 use ofr_ofs::model::{InstanceShape, RunnerFile};
-use ofr_types::{Activity, ActivityKind, DeliveryView, FactoryView, QuestionView, RunId, RunView, TaskId, TaskView};
+use ofr_types::{
+    Activity, ActivityKind, DeliveryView, FactoryView, QuestionView, RunId, RunState, RunView, TaskId, TaskView,
+};
 use serde_json::{Map, Value};
 use tokio::io::AsyncWrite;
 
@@ -35,8 +37,8 @@ pub trait Store: Send + Sync {
     fn put_question(&self, question: &QuestionView) -> anyhow::Result<()>;
     /// Task ids whose hex form (no hyphens) starts with `prefix`.
     fn task_ids_with_prefix(&self, prefix: &str) -> anyhow::Result<Vec<TaskId>>;
-    /// Tasks, newest first.
-    fn tasks(&self, factory: Option<&str>, limit: usize) -> anyhow::Result<Vec<TaskView>>;
+    /// Tasks that match `filter`, newest first.
+    fn tasks(&self, filter: &TaskFilter) -> anyhow::Result<Vec<TaskView>>;
     /// Record an activity item, giving it the next sequence number.
     fn append_activity(&self, activity: &mut Activity) -> anyhow::Result<()>;
     /// Recorded activity after `after`, oldest first.
@@ -60,6 +62,27 @@ pub trait Store: Send + Sync {
     fn steps(&self, task: TaskId) -> anyhow::Result<Vec<(RunId, Value)>>;
     /// Where run blobs, such as raw harness output, are kept.
     fn blob_dir(&self) -> PathBuf;
+}
+
+/// Which tasks to list. Empty `states` means every state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskFilter {
+    pub factory: Option<String>,
+    pub states: Vec<RunState>,
+    /// Only tasks created before this one, for paging.
+    pub before: Option<TaskId>,
+    pub limit: usize,
+}
+
+impl Default for TaskFilter {
+    fn default() -> Self {
+        Self {
+            factory: None,
+            states: vec![],
+            before: None,
+            limit: 50,
+        }
+    }
 }
 
 /// Which activity to read or stream.

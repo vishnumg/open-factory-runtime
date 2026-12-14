@@ -14,7 +14,7 @@ use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use ofr_types::{
     Activity, AddFactory, Answer, AutomationView, DeliveryView, ErrorBody, FactoryView, FireAutomation, QuestionView,
-    SubmitTask, TaskView, VersionView,
+    RunState, SubmitTask, TaskView, VersionView,
 };
 use serde::de::DeserializeOwned;
 use tokio::net::UnixStream;
@@ -56,6 +56,41 @@ pub struct ActivityQuery {
     pub factory: Option<String>,
     pub task: Option<String>,
     pub after: Option<u64>,
+}
+
+/// Which tasks to list. Empty `states` means every state.
+#[derive(Debug, Clone, Default)]
+pub struct TaskQuery {
+    pub factory: Option<String>,
+    pub states: Vec<RunState>,
+    /// Only tasks created before this one, for paging.
+    pub before: Option<String>,
+    /// Default 50, at most 500.
+    pub limit: Option<usize>,
+}
+
+impl TaskQuery {
+    fn query_string(&self) -> String {
+        let mut parts = vec![];
+        if let Some(f) = &self.factory {
+            parts.push(format!("factory={}", encode(f)));
+        }
+        if !self.states.is_empty() {
+            let states: Vec<&str> = self.states.iter().map(|s| s.as_str()).collect();
+            parts.push(format!("state={}", states.join(",")));
+        }
+        if let Some(b) = &self.before {
+            parts.push(format!("before={}", encode(b)));
+        }
+        if let Some(n) = self.limit {
+            parts.push(format!("limit={n}"));
+        }
+        if parts.is_empty() {
+            String::new()
+        } else {
+            format!("?{}", parts.join("&"))
+        }
+    }
 }
 
 fn encode(s: &str) -> String {
@@ -153,6 +188,12 @@ impl Client {
     /// `GET /v1/factories/{f}`
     pub async fn factory(&self, name: &str) -> Result<FactoryView> {
         self.call(Method::GET, &format!("/v1/factories/{}", encode(name)), None)
+            .await
+    }
+
+    /// `GET /v1/tasks`: tasks, newest first.
+    pub async fn tasks(&self, query: &TaskQuery) -> Result<Vec<TaskView>> {
+        self.call(Method::GET, &format!("/v1/tasks{}", query.query_string()), None)
             .await
     }
 

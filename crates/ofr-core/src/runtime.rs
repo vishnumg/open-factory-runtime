@@ -671,8 +671,12 @@ impl Runtime {
             .ok_or_else(|| RuntimeError::NotFound(format!("no task {id}")))
     }
 
-    pub fn tasks(&self, factory: Option<&str>, limit: usize) -> Result<Vec<TaskView>, RuntimeError> {
-        Ok(self.inner.adapters.store.tasks(factory, limit)?)
+    /// Tasks that match `filter`, newest first, with their runs and questions.
+    pub fn tasks(&self, filter: &TaskFilter) -> Result<Vec<TaskView>, RuntimeError> {
+        if let Some(f) = &filter.factory {
+            self.factory(f)?;
+        }
+        Ok(self.inner.adapters.store.tasks(filter)?)
     }
 
     /// The full id of a task given its id or a unique prefix of its hex form.

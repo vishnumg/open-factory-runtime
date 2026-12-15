@@ -37,4 +37,5 @@ pub mod triggers;
 pub use adapters::*;
 pub use automations::{IngressRequest, IngressResponse, Source, ingress_path};
 pub use control::CONTROL_SERVER_NAME;
+pub use ofr_types::SecretSource;
 pub use runtime::{Adapters, EVENT_PAYLOAD, Runtime, RuntimeConfig, RuntimeError};

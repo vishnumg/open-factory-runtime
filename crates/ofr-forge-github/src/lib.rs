@@ -16,16 +16,22 @@ pub const FORGE_NAME: &str = "github";
 pub const DEFAULT_TOKEN_SECRET: &str = "GITHUB_TOKEN";
 
 /// Clones from github.com, with an optional token for private repositories.
-#[derive(Default)]
 pub struct GitHub {
-    token: Option<String>,
+    token_secret: String,
+}
+
+impl Default for GitHub {
+    fn default() -> Self {
+        Self::new(DEFAULT_TOKEN_SECRET)
+    }
 }
 
 impl GitHub {
-    /// `token` is the value of the configured token secret, when it has one.
-    pub fn new(token: Option<String>) -> Self {
+    /// `token_secret` names the secret that holds the clone token. Core reads
+    /// it from the run's factory.
+    pub fn new(token_secret: &str) -> Self {
         Self {
-            token: token.filter(|t| !t.is_empty()),
+            token_secret: token_secret.to_string(),
         }
     }
 }
@@ -35,9 +41,13 @@ impl Forge for GitHub {
         format!("https://github.com/{owner}/{name}.git")
     }
 
-    fn clone_env(&self) -> Vec<(String, String)> {
+    fn token_secret(&self) -> Option<&str> {
+        Some(&self.token_secret)
+    }
+
+    fn clone_env(&self, token: Option<&str>) -> Vec<(String, String)> {
         let mut env = vec![("GIT_TERMINAL_PROMPT".to_string(), "0".to_string())];
-        if let Some(token) = &self.token {
+        if let Some(token) = token.filter(|t| !t.is_empty()) {
             let basic = base64::engine::general_purpose::STANDARD.encode(format!("x-access-token:{token}"));
             env.extend([
                 ("GIT_CONFIG_COUNT".to_string(), "1".to_string()),
@@ -54,11 +64,11 @@ impl Forge for GitHub {
         env
     }
 
-    fn secret_values(&self) -> Vec<String> {
-        match &self.token {
+    fn secret_values(&self, token: Option<&str>) -> Vec<String> {
+        match token.filter(|t| !t.is_empty()) {
             Some(token) => {
                 let basic = base64::engine::general_purpose::STANDARD.encode(format!("x-access-token:{token}"));
-                vec![token.clone(), basic]
+                vec![token.to_string(), basic]
             }
             None => vec![],
         }
@@ -71,23 +81,25 @@ mod tests {
 
     #[test]
     fn clones_public_repositories_without_credentials() {
-        let f = GitHub::new(None);
+        let f = GitHub::default();
+        assert_eq!(f.token_secret(), Some(DEFAULT_TOKEN_SECRET));
         assert_eq!(f.clone_url("acme", "app"), "https://github.com/acme/app.git");
-        assert_eq!(f.clone_env(), vec![("GIT_TERMINAL_PROMPT".into(), "0".into())]);
-        assert!(f.secret_values().is_empty());
-        assert!(GitHub::new(Some(String::new())).secret_values().is_empty());
+        assert_eq!(f.clone_env(None), vec![("GIT_TERMINAL_PROMPT".into(), "0".into())]);
+        assert!(f.secret_values(None).is_empty());
+        assert!(f.secret_values(Some("")).is_empty());
     }
 
     #[test]
     fn passes_a_token_as_a_header_for_github_only() {
-        let f = GitHub::new(Some("ghp_secret".into()));
-        let env = f.clone_env();
+        let f = GitHub::new("OFR_CLONE_TOKEN");
+        assert_eq!(f.token_secret(), Some("OFR_CLONE_TOKEN"));
+        let env = f.clone_env(Some("ghp_secret"));
         let value = &env.iter().find(|(k, _)| k == "GIT_CONFIG_VALUE_0").unwrap().1;
         // base64("x-access-token:ghp_secret")
         assert_eq!(value, "AUTHORIZATION: basic eC1hY2Nlc3MtdG9rZW46Z2hwX3NlY3JldA==");
         assert!(env.contains(&("GIT_CONFIG_KEY_0".into(), "http.https://github.com/.extraheader".into())));
         assert_eq!(
-            f.secret_values(),
+            f.secret_values(Some("ghp_secret")),
             vec![
                 "ghp_secret".to_string(),
                 "eC1hY2Nlc3MtdG9rZW46Z2hwX3NlY3JldA==".to_string()

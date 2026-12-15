@@ -307,7 +307,7 @@ impl Runtime {
             return refuse(d, 413, format!("the body is larger than {} KB", MAX_BODY / 1024));
         }
         // Authentication comes before anything reads the body (Warp's order).
-        let Some(secret) = self.inner.adapters.secrets.get(&secret_name) else {
+        let Some(secret) = self.inner.adapters.secrets.get(&req.factory, &secret_name) else {
             tracing::warn!(factory = %req.factory, secret = %secret_name, "a delivery arrived, but its secret has no value");
             return refuse(d, 401, format!("ofrd has no value for the secret `{secret_name}`"));
         };
@@ -444,7 +444,7 @@ impl Runtime {
             return ev;
         };
         let integration = self.inner.adapters.integrations.get(&thread.integration).cloned();
-        let token = self.inner.adapters.secrets.get(SLACK_BOT_TOKEN);
+        let token = self.inner.adapters.secrets.get(&loaded.view.name, SLACK_BOT_TOKEN);
         let (Some(integration), Some(token)) = (integration, token) else {
             return ev;
         };
@@ -506,7 +506,8 @@ impl Runtime {
                     ));
                 }
                 if let (Some(integration), false) = (integration, names.is_empty()) {
-                    let token = triggers::token_secret(&t.provider).and_then(|s| self.inner.adapters.secrets.get(s));
+                    let token = triggers::token_secret(&t.provider)
+                        .and_then(|s| self.inner.adapters.secrets.get(&f.manifest().name, s));
                     for (key, lookup, n) in &names {
                         if found.contains_key(&(*lookup, n.clone())) {
                             continue;

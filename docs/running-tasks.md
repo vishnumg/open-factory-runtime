@@ -32,11 +32,12 @@ waits for a person, together with its blueprint position.
 - **The `claude` binary.** It is mounted read-only into the sandbox, so the image
   needs no installation. Set `claude_path` in [ofrd.toml](ofrd.md) if it is not
   on `PATH`.
-- **Claude credentials** in `ofrd`'s environment: `CLAUDE_CODE_OAUTH_TOKEN`
-  (created with `claude setup-token`) or `ANTHROPIC_API_KEY`, unless the
-  harness's `auth` names a secret. Your own `~/.claude` login is never copied into
-  a sandbox.
-- **Secrets** the factory declares, read from `ofrd`'s environment by name.
+- **Claude credentials**: `CLAUDE_CODE_OAUTH_TOKEN` (created with
+  `claude setup-token`) or `ANTHROPIC_API_KEY`, in `ofrd`'s environment or set for
+  the factory with `ofr secret set`, unless the harness's `auth` names a secret.
+  Your own `~/.claude` login is never copied into a sandbox.
+- **Secrets** the factory declares, from `ofrd`'s environment or set with
+  `ofr secret set` ([Secrets](ofrd.md#secrets)).
 - **git** in the runner image, when the run spec lists repositories.
 
 ## The sandbox

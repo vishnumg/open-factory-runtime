@@ -252,13 +252,69 @@ pub struct FileDelete {
     pub base: String,
 }
 
-/// `GET /v1/factories/{f}/secrets`: a secret factory.yaml declares, and
-/// whether ofrd's secret store has a value for it. Never the value.
+/// `GET /v1/factories/{f}/secrets`: a secret the factory's runs read, and
+/// whether it has a value and where from. Never the value.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SecretStatus {
     pub name: String,
     pub set: bool,
+    /// Where the value comes from; absent when it has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<SecretSource>,
+    /// Why the factory needs it.
+    #[serde(default)]
+    pub role: SecretRole,
+}
+
+/// Where a secret's value comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SecretSource {
+    /// ofrd's environment. It wins over a stored value.
+    Environment,
+    /// Set through the API (`PUT /v1/factories/{f}/secrets/{name}`) and kept
+    /// in ofrd's data directory.
+    Stored,
+}
+
+/// Why a factory needs a secret.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SecretRole {
+    /// Listed in factory.yaml's `secrets` (§5.1).
+    #[default]
+    Declared,
+    /// A harness logs in with it under `auth.source: environment`, such as
+    /// `CLAUDE_CODE_OAUTH_TOKEN`; any one of a harness's logins is enough.
+    HarnessLogin,
+    /// A code forge clones private repositories with it, such as `GITHUB_TOKEN`.
+    CloneToken,
+}
+
+/// `PUT /v1/factories/{f}/secrets/{name}`: the value to store. ofrd never
+/// returns it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetSecret {
+    pub value: String,
+}
+
+/// `GET /v1/system`: how this ofrd is reached from outside, for setup screens.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemView {
+    /// The ingress listener's address (`ingress_listen`), when it is on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ingress_listen: Option<String>,
+    /// The base URL senders use for webhooks (`ingress_url`, or
+    /// `http://` + `ingress_listen`), when the ingress is on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ingress_url: Option<String>,
+    /// Whether `ingress_url` is reachable only from this machine
+    /// (loopback), so services such as Slack and GitHub cannot reach it.
+    #[serde(default)]
+    pub ingress_local_only: bool,
 }
 
 /// `GET /v1/factories/{f}/config`: factory.yaml as parsed, and the resolved

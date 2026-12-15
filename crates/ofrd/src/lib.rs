@@ -17,12 +17,13 @@ use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{Context, anyhow};
-use ofr_core::{Adapters, Forge, Harness, Integration, Runtime, RuntimeConfig, Secrets};
+use ofr_core::{Adapters, Forge, Harness, Integration, Runtime, RuntimeConfig};
 use ofr_ofs::model::InstanceShape;
 
 pub use config::Config;
 
-/// Build the runtime from a config: SQLite store, env secrets, Docker runner,
+/// Build the runtime from a config: SQLite store, secrets from ofrd's
+/// environment with values set through the API beneath them, Docker runner,
 /// the claude-code harness, the GitHub forge and the Slack integration.
 pub async fn runtime(config: &Config) -> anyhow::Result<Runtime> {
     let data = config.data_dir();
@@ -35,8 +36,8 @@ pub async fn runtime(config: &Config) -> anyhow::Result<Runtime> {
         ofr_harness_claude_cli::HARNESS_TYPE.to_string(),
         Arc::new(claude) as Arc<dyn Harness>,
     )]);
-    let secrets = ofr_secrets_env::EnvSecrets::new();
-    let github = ofr_forge_github::GitHub::new(secrets.get(config.github_token_secret()));
+    let secrets = ofr_secrets_local::LocalSecrets::open(&data.join("secrets"), ofr_secrets_env::EnvSecrets::new())?;
+    let github = ofr_forge_github::GitHub::new(config.github_token_secret());
     let forges: HashMap<String, Arc<dyn Forge>> = HashMap::from([(
         ofr_forge_github::FORGE_NAME.to_string(),
         Arc::new(github) as Arc<dyn Forge>,
@@ -139,6 +140,25 @@ pub fn lock_data_dir(data: &Path) -> anyhow::Result<std::fs::File> {
     Ok(file)
 }
 
+/// Whether a base URL names this machine only, so outside services such as
+/// Slack and GitHub cannot deliver to it.
+fn local_only(url: &str) -> bool {
+    let host = url
+        .split_once("://")
+        .map_or(url, |(_, rest)| rest)
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default();
+    let host = match host.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or_default(),
+        None => host.rsplit_once(':').map_or(host, |(h, _)| h),
+    };
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback() || ip.is_unspecified())
+}
+
 /// How long ofrd waits for the runtime, then for open connections, once told to stop.
 const STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
 
@@ -216,7 +236,15 @@ pub async fn serve(
     ingress: Option<Ingress>,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> anyhow::Result<()> {
-    let app = api::router(rt.clone(), ingress.as_ref().map(|i| i.url.clone()));
+    let system = ofr_types::SystemView {
+        ingress_listen: ingress
+            .as_ref()
+            .and_then(|i| i.listener.local_addr().ok())
+            .map(|a| a.to_string()),
+        ingress_local_only: ingress.as_ref().is_some_and(|i| local_only(&i.url)),
+        ingress_url: ingress.as_ref().map(|i| i.url.clone()),
+    };
+    let app = api::router(rt.clone(), system);
     if let Some(t) = tcp {
         let app = api::tcp_router(app.clone(), t.token, &t.cors_origins)?;
         let addr = t.listener.local_addr()?;
@@ -286,4 +314,28 @@ pub async fn serve(
         _ = deadline => tracing::warn!("connections still open after {}s; stopping anyway", STOP_GRACE.as_secs()),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::local_only;
+
+    #[test]
+    fn tells_loopback_ingress_urls_from_public_ones() {
+        for u in [
+            "http://127.0.0.1:8088",
+            "http://localhost:8088/",
+            "http://[::1]:9",
+            "http://0.0.0.0:8088",
+        ] {
+            assert!(local_only(u), "{u}");
+        }
+        for u in [
+            "https://ofr.example.com",
+            "https://abc.trycloudflare.com/x",
+            "http://10.0.0.5:8088",
+        ] {
+            assert!(!local_only(u), "{u}");
+        }
+    }
 }

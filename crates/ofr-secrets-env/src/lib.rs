@@ -1,6 +1,7 @@
 //! ofr-secrets-env: secret values from ofrd's own environment.
 //!
-//! A secret named `GITHUB_TOKEN` resolves to ofrd's `GITHUB_TOKEN` variable.
+//! A secret named `GITHUB_TOKEN` resolves to ofrd's `GITHUB_TOKEN` variable,
+//! for every factory alike.
 //! Tools that inject secrets into a process's environment work on top, for
 //! example `varlock run -- ofrd`.
 
@@ -27,7 +28,7 @@ impl EnvSecrets {
 }
 
 impl Secrets for EnvSecrets {
-    fn get(&self, name: &str) -> Option<String> {
+    fn get(&self, _factory: &str, name: &str) -> Option<String> {
         match &self.fixed {
             Some(m) => m.get(name).cloned(),
             None => std::env::var(name).ok(),
@@ -43,8 +44,9 @@ mod tests {
     #[test]
     fn empty_values_count_as_missing() {
         let s = EnvSecrets::from_map(HashMap::from([("A".into(), "x".into()), ("B".into(), String::new())]));
-        assert_eq!(s.get("A").as_deref(), Some("x"));
-        assert_eq!(s.get("B"), None);
-        assert_eq!(s.get("C"), None);
+        assert_eq!(s.get("f", "A").as_deref(), Some("x"));
+        assert_eq!(s.get("f", "B"), None);
+        assert_eq!(s.get("f", "C"), None);
+        assert!(s.put("f", "A", Some("y")).is_err());
     }
 }

@@ -210,6 +210,77 @@ async fn client_and_factory(ctx: &Ctx, name: Option<&str>, dir: Option<&Path>) -
     Ok((client, name))
 }
 
+pub async fn secret_ls(ctx: &Ctx, factory: Option<&str>, dir: Option<&Path>) -> u8 {
+    let (client, name) = match client_and_factory(ctx, factory, dir).await {
+        Ok(x) => x,
+        Err(code) => return code,
+    };
+    match client.factory_secrets(&name).await {
+        Ok(list) if ctx.json => println!("{}", serde_json::to_string(&list).unwrap()),
+        Ok(list) if list.is_empty() => println!("factory `{name}` needs no secrets"),
+        Ok(list) => {
+            let width = list.iter().map(|s| s.name.len()).max().unwrap_or(0);
+            for s in &list {
+                println!("{:width$}  {:12}  {}", s.name, secret_source(s), secret_role(s.role));
+            }
+        }
+        Err(e) => return ctx.api_fail(&e),
+    }
+    OK
+}
+
+fn secret_source(s: &ofr_types::SecretStatus) -> &'static str {
+    match s.source {
+        Some(ofr_types::SecretSource::Environment) => "environment",
+        Some(ofr_types::SecretSource::Stored) => "stored",
+        None => "missing",
+    }
+}
+
+fn secret_role(r: ofr_types::SecretRole) -> &'static str {
+    match r {
+        ofr_types::SecretRole::Declared => "declared in factory.yaml",
+        ofr_types::SecretRole::HarnessLogin => "harness login (any one is enough)",
+        ofr_types::SecretRole::CloneToken => "clone token for private repositories",
+    }
+}
+
+/// Store a value read from standard input (`set`), or remove the stored one.
+pub async fn secret_set(ctx: &Ctx, factory: Option<&str>, dir: Option<&Path>, secret: &str, set: bool) -> u8 {
+    let (client, name) = match client_and_factory(ctx, factory, dir).await {
+        Ok(x) => x,
+        Err(code) => return code,
+    };
+    let done = if set {
+        use std::io::{IsTerminal, Read};
+        if std::io::stdin().is_terminal() {
+            eprintln!("type the value for {secret}, then press Ctrl-D:");
+        }
+        let mut value = String::new();
+        if let Err(e) = std::io::stdin().read_to_string(&mut value) {
+            return ctx.fail(&format!("reading the value: {e}"));
+        }
+        client
+            .set_secret(&name, secret, value.trim_end_matches(['\n', '\r']))
+            .await
+    } else {
+        client.remove_secret(&name, secret).await
+    };
+    match done {
+        Ok(s) if ctx.json => println!("{}", serde_json::to_string(&s).unwrap()),
+        Ok(s) => match (set, s.source) {
+            (true, Some(ofr_types::SecretSource::Environment)) => {
+                println!("stored `{secret}` for `{name}`, but ofrd's environment also sets it and wins")
+            }
+            (true, _) => println!("stored `{secret}` for `{name}`"),
+            (false, Some(_)) => println!("removed the stored `{secret}`; ofrd's environment still sets it"),
+            (false, None) => println!("removed `{secret}` for `{name}`"),
+        },
+        Err(e) => return ctx.api_fail(&e),
+    }
+    OK
+}
+
 pub async fn automation_ls(ctx: &Ctx, factory: Option<&str>, dir: Option<&Path>) -> u8 {
     let (client, name) = match client_and_factory(ctx, factory, dir).await {
         Ok(x) => x,

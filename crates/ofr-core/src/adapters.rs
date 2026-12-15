@@ -15,7 +15,8 @@ use futures::Stream;
 use ofr_ofs::RunSpec;
 use ofr_ofs::model::{InstanceShape, RunnerFile};
 use ofr_types::{
-    Activity, ActivityKind, DeliveryView, FactoryView, QuestionView, RunId, RunState, RunView, TaskId, TaskView,
+    Activity, ActivityKind, DeliveryView, FactoryView, QuestionView, RunId, RunState, RunView, SecretSource, TaskId,
+    TaskView,
 };
 use serde_json::{Map, Value};
 use tokio::io::AsyncWrite;
@@ -100,9 +101,26 @@ impl ActivityFilter {
     }
 }
 
-/// Secret values by name. Factory files hold names only (§5.1).
+/// Secret values by name, per factory. Factory files hold names only (§5.1);
+/// each factory sees its own values (ofr's choice: factories are isolated).
 pub trait Secrets: Send + Sync {
-    fn get(&self, name: &str) -> Option<String>;
+    /// The value of `name` for runs of `factory`.
+    fn get(&self, factory: &str, name: &str) -> Option<String>;
+    /// Where that value comes from, when there is one.
+    fn source(&self, factory: &str, name: &str) -> Option<SecretSource> {
+        self.get(factory, name).map(|_| SecretSource::Environment)
+    }
+    /// Store `value` for `factory`, or remove the stored value (`None`).
+    /// Stores that only read, such as the environment, refuse.
+    fn put(&self, factory: &str, name: &str, value: Option<&str>) -> anyhow::Result<()> {
+        let _ = (factory, name, value);
+        anyhow::bail!("this secret store is read-only: set `{name}` where ofrd starts")
+    }
+    /// Drop every value stored for `factory`: it was removed.
+    fn forget(&self, factory: &str) -> anyhow::Result<()> {
+        let _ = factory;
+        Ok(())
+    }
 }
 
 /// A code forge (`codeForges`, §5.1): where a run's repositories are cloned from.
@@ -113,13 +131,21 @@ pub trait Secrets: Send + Sync {
 pub trait Forge: Send + Sync {
     /// The URL `git clone` uses for `owner/name`.
     fn clone_url(&self, owner: &str, name: &str) -> String;
-    /// Environment for that one `git clone`, such as credentials as
-    /// `GIT_CONFIG_*` variables. It is not left in the checkout or given to the agent.
-    fn clone_env(&self) -> Vec<(String, String)> {
+    /// The secret that holds this forge's clone token, if it uses one. Core
+    /// reads it from the run's factory, like any other secret.
+    fn token_secret(&self) -> Option<&str> {
+        None
+    }
+    /// Environment for that one `git clone`, with the token when there is
+    /// one, such as credentials as `GIT_CONFIG_*` variables. It is not left in
+    /// the checkout or given to the agent.
+    fn clone_env(&self, token: Option<&str>) -> Vec<(String, String)> {
+        let _ = token;
         vec![]
     }
     /// Values in `clone_env` that must never be shown, for redaction.
-    fn secret_values(&self) -> Vec<String> {
+    fn secret_values(&self, token: Option<&str>) -> Vec<String> {
+        let _ = token;
         vec![]
     }
     /// Host paths the sandbox needs to clone from this forge.
@@ -255,8 +281,9 @@ pub trait Sandbox: Send + Sync {
 pub enum HarnessAuthValue {
     /// `source: secret`: the value of the named secret.
     Secret(String),
-    /// `source: environment`, or no auth: the harness's own variables from ofrd's environment.
-    Environment,
+    /// `source: environment`, or no auth: the harness's own login variables
+    /// ([`Harness::login_secrets`]) that have a value for the run's factory.
+    Environment(Vec<(String, String)>),
 }
 
 /// Everything a harness needs to start a session.
@@ -293,6 +320,18 @@ pub struct HarnessOutcome {
 /// An agent harness (`harness.type`).
 #[async_trait]
 pub trait Harness: Send + Sync {
+    /// The variables the harness logs in with under `auth.source: environment`,
+    /// such as `CLAUDE_CODE_OAUTH_TOKEN`. Core looks each one up in the run's
+    /// factory's secrets, so a login comes from ofrd's environment or is set
+    /// through the API.
+    fn login_secrets(&self) -> &'static [&'static str] {
+        &[]
+    }
+    /// Variables passed along with a login when they have a value, such as
+    /// `ANTHROPIC_BASE_URL`. They are not a login themselves.
+    fn login_settings(&self) -> &'static [&'static str] {
+        &[]
+    }
     /// Host paths the sandbox needs, such as the harness binary.
     fn mounts(&self) -> Vec<Mount>;
     /// Start a session. One run is one session; inline stages and gate answers

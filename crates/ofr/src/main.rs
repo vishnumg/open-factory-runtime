@@ -158,6 +158,10 @@ enum Command {
     /// Manage the factories ofrd hosts.
     #[command(subcommand)]
     Factory(FactoryCommand),
+    /// A factory's secrets: which its runs need and where each value comes
+    /// from, and values to keep in ofrd. Values are never shown.
+    #[command(subcommand)]
+    Secret(SecretCommand),
     /// A factory's automations (§5.4): list them, or fire one now.
     #[command(subcommand)]
     Automation(AutomationCommand),
@@ -206,6 +210,29 @@ enum AutomationCommand {
         /// Print the task id and return at once.
         #[arg(short, long)]
         detach: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum SecretCommand {
+    /// List the secrets the factory's runs need: those factory.yaml declares,
+    /// the harness login and the clone token, and whether each is set.
+    Ls {
+        #[command(flatten)]
+        which: Which,
+    },
+    /// Store a value in ofrd, read from standard input. A value in ofrd's
+    /// environment still wins.
+    Set {
+        name: String,
+        #[command(flatten)]
+        which: Which,
+    },
+    /// Remove a value stored in ofrd.
+    Rm {
+        name: String,
+        #[command(flatten)]
+        which: Which,
     },
 }
 
@@ -299,6 +326,15 @@ fn main() -> ExitCode {
                         daemon::factory_new(&ctx, dir, name.as_deref()).await
                     }
                     Command::Factory(FactoryCommand::Rm { name }) => daemon::factory_rm(&ctx, name).await,
+                    Command::Secret(SecretCommand::Ls { which }) => {
+                        daemon::secret_ls(&ctx, which.factory.as_deref(), which.dir.as_deref()).await
+                    }
+                    Command::Secret(SecretCommand::Set { name, which }) => {
+                        daemon::secret_set(&ctx, which.factory.as_deref(), which.dir.as_deref(), name, true).await
+                    }
+                    Command::Secret(SecretCommand::Rm { name, which }) => {
+                        daemon::secret_set(&ctx, which.factory.as_deref(), which.dir.as_deref(), name, false).await
+                    }
                     Command::Automation(AutomationCommand::Ls { which }) => {
                         daemon::automation_ls(&ctx, which.factory.as_deref(), which.dir.as_deref()).await
                     }

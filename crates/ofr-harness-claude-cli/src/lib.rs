@@ -30,20 +30,19 @@ pub const CLAUDE_IN_SANDBOX: &str = "/opt/ofr/bin/claude";
 /// Where ofr puts the session's files in the sandbox.
 const OFR_DIR: &str = "/ofr";
 
-/// Variables passed through from ofrd's environment for `auth.source: environment`.
-const AMBIENT_AUTH: &[&str] = &[
-    "ANTHROPIC_API_KEY",
-    "CLAUDE_CODE_OAUTH_TOKEN",
-    "ANTHROPIC_AUTH_TOKEN",
-    "ANTHROPIC_BASE_URL",
-];
+/// The variables claude logs in with under `auth.source: environment`; any
+/// one is enough. Core reads each from the run's factory's secrets (ofrd's
+/// environment, or a value set through the API) and passes those that have a
+/// value.
+pub const LOGIN_SECRETS: &[&str] = &["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"];
+
+/// Passed along with a login when set, such as a proxy in front of the API.
+pub const LOGIN_SETTINGS: &[&str] = &["ANTHROPIC_BASE_URL"];
 
 /// Runs `claude -p`.
 #[derive(Debug, Clone)]
 pub struct ClaudeCli {
     binary: PathBuf,
-    /// The `AMBIENT_AUTH` variables set in ofrd's environment, read once.
-    ambient: Vec<(String, String)>,
 }
 
 impl ClaudeCli {
@@ -74,25 +73,7 @@ impl ClaudeCli {
                 binary.display()
             ));
         }
-        let ambient = AMBIENT_AUTH
-            .iter()
-            .filter_map(|name| {
-                let v = std::env::var(name).ok().filter(|v| !v.is_empty())?;
-                Some((name.to_string(), v))
-            })
-            .collect();
-        Ok(Self { binary, ambient })
-    }
-
-    /// Replace the credentials read from ofrd's environment, for
-    /// `auth.source: environment`. Names outside `AMBIENT_AUTH` are ignored.
-    pub fn with_ambient_auth(mut self, vars: &[(&str, &str)]) -> Self {
-        self.ambient = vars
-            .iter()
-            .filter(|(k, v)| AMBIENT_AUTH.contains(k) && !v.is_empty())
-            .map(|(k, v)| (k.to_string(), v.to_string()))
-            .collect();
-        self
+        Ok(Self { binary })
     }
 
     /// The host binary that is mounted.
@@ -305,6 +286,14 @@ pub fn map_line(v: &Value) -> Line {
 
 #[async_trait]
 impl Harness for ClaudeCli {
+    fn login_secrets(&self) -> &'static [&'static str] {
+        LOGIN_SECRETS
+    }
+
+    fn login_settings(&self) -> &'static [&'static str] {
+        LOGIN_SETTINGS
+    }
+
     fn mounts(&self) -> Vec<Mount> {
         vec![Mount {
             host: self.binary.clone(),
@@ -363,15 +352,15 @@ impl Harness for ClaudeCli {
         ];
         match &s.auth {
             HarnessAuthValue::Secret(v) => env.push(("ANTHROPIC_API_KEY".into(), v.clone())),
-            HarnessAuthValue::Environment => {
-                env.extend(self.ambient.iter().cloned());
+            HarnessAuthValue::Environment(login) => {
+                env.extend(login.iter().cloned());
                 // claude's own login (~/.claude) is never copied into a sandbox,
                 // so without one of these claude reports "Not logged in".
-                if !env.iter().any(|(k, _)| AMBIENT_AUTH[..3].contains(&k.as_str())) {
+                if !env.iter().any(|(k, _)| LOGIN_SECRETS.contains(&k.as_str())) {
                     (s.emit)(ActivityKind::Notice {
-                        message: "no Claude credentials in ofrd's environment: set CLAUDE_CODE_OAUTH_TOKEN \
-                                  (from `claude setup-token`) or ANTHROPIC_API_KEY where ofrd starts, \
-                                  or give the harness `auth` a secret"
+                        message: "no Claude login for this factory: set CLAUDE_CODE_OAUTH_TOKEN \
+                                  (from `claude setup-token`) or ANTHROPIC_API_KEY on the factory's secrets \
+                                  (`ofr secret set`) or where ofrd starts, or give the harness `auth` a secret"
                             .into(),
                     });
                 }

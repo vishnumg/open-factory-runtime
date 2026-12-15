@@ -144,7 +144,7 @@ ofr (CLI) ──► ofr-client ──► ofrd (/v1 API, webhook ingress)
 | `ofr-ofs` | Spec library: load, validate, resolve, and the starter factory |
 | `ofr-types` | The `/v1` API contract: ids, run states, activity, request and response bodies |
 | `ofr-core` | Tasks, runs, the blueprint walk, the per-run MCP control server, automations, restart recovery, adapter traits |
-| `ofr-store-sqlite`, `ofr-secrets-env`, `ofr-runner-docker`, `ofr-harness-claude-cli`, `ofr-forge-github`, `ofr-integration-slack` | The first adapters |
+| `ofr-store-sqlite`, `ofr-secrets-env`, `ofr-secrets-local`, `ofr-runner-docker`, `ofr-harness-claude-cli`, `ofr-forge-github`, `ofr-integration-slack` | The first adapters |
 | `ofrd` | The daemon |
 | `ofr-client` | The `/v1` client |
 | `ofr` | The command line |

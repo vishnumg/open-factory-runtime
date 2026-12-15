@@ -8,23 +8,25 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header}
 use axum::middleware::Next;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use futures::{Stream, StreamExt};
 use ofr_core::{ActivityFilter, Runtime, RuntimeError, TaskFilter};
 use ofr_types::{
-    API_VERSION, AddFactory, Answer, ErrorBody, FactoryChanges, FireAutomation, QuestionView, SubmitTask, VersionView,
+    API_VERSION, AddFactory, Answer, ErrorBody, FactoryChanges, FireAutomation, QuestionView, SecretStatus, SetSecret,
+    SubmitTask, SystemView, VersionView,
 };
 use serde::Deserialize;
 use subtle::ConstantTimeEq;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 
-/// The router for the control socket. `ingress_url` is the ingress
-/// listener's public base URL, when it is on, for automations' URLs.
-pub fn router(rt: Runtime, ingress_url: Option<String>) -> Router {
-    let automations_url = ingress_url.clone();
+/// The router for the control socket. `system` says how ofrd is reached
+/// from outside; its ingress URL completes automations' URLs.
+pub fn router(rt: Runtime, system: SystemView) -> Router {
+    let automations_url = system.ingress_url.clone();
     Router::new()
         .route("/v1/version", get(version))
+        .route("/v1/system", get(move || std::future::ready(Json(system.clone()))))
         .route("/v1/factories", get(factories).post(add_factory))
         .route("/v1/factories/{f}", get(factory).delete(remove_factory))
         .route("/v1/factories/{f}/files", get(factory_files))
@@ -34,6 +36,10 @@ pub fn router(rt: Runtime, ingress_url: Option<String>) -> Router {
             post(change_factory).layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
         )
         .route("/v1/factories/{f}/secrets", get(factory_secrets))
+        .route(
+            "/v1/factories/{f}/secrets/{name}",
+            put(set_secret).delete(remove_secret),
+        )
         .route("/v1/factories/{f}/config", get(factory_config))
         .route("/v1/factories/{f}/tasks", post(submit))
         .route(
@@ -92,7 +98,7 @@ pub fn tcp_router(api: Router, token: String, cors_origins: &[String]) -> anyhow
         .collect::<Result<Vec<_>, _>>()?;
     let cors = CorsLayer::new()
         .allow_origin(AllowOrigin::list(origins))
-        .allow_methods([Method::GET, Method::POST, Method::DELETE])
+        .allow_methods([Method::GET, Method::POST, Method::PUT, Method::DELETE])
         .allow_headers([
             header::AUTHORIZATION,
             header::CONTENT_TYPE,
@@ -181,8 +187,22 @@ async fn change_factory(
     Ok(Json(rt.change_factory(&f, body).await?))
 }
 
-async fn factory_secrets(State(rt): State<Runtime>, Path(f): Path<String>) -> ApiResult<Vec<ofr_types::SecretStatus>> {
+async fn factory_secrets(State(rt): State<Runtime>, Path(f): Path<String>) -> ApiResult<Vec<SecretStatus>> {
     Ok(Json(rt.factory_secrets(&f)?))
+}
+
+/// Store a value. The response says where the value now comes from, never
+/// the value: ofrd's environment wins over a stored one.
+async fn set_secret(
+    State(rt): State<Runtime>,
+    Path((f, name)): Path<(String, String)>,
+    Json(body): Json<SetSecret>,
+) -> ApiResult<SecretStatus> {
+    Ok(Json(rt.set_secret(&f, &name, Some(&body.value))?))
+}
+
+async fn remove_secret(State(rt): State<Runtime>, Path((f, name)): Path<(String, String)>) -> ApiResult<SecretStatus> {
+    Ok(Json(rt.set_secret(&f, &name, None)?))
 }
 
 async fn factory_config(State(rt): State<Runtime>, Path(f): Path<String>) -> ApiResult<ofr_types::FactoryConfig> {

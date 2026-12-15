@@ -51,6 +51,7 @@ impl Outbox {
         integrations: &HashMap<String, Arc<dyn Integration>>,
         secrets: Arc<dyn Secrets>,
         store: Arc<dyn Store>,
+        factory: String,
         task: TaskId,
         thread: ThreadRef,
     ) -> Option<Self> {
@@ -60,7 +61,7 @@ impl Outbox {
         let at = thread.clone();
         tokio::spawn(async move {
             while let Some(out) = rx.recv().await {
-                let Some(token) = secrets.get(secret) else {
+                let Some(token) = secrets.get(&factory, secret) else {
                     tracing::warn!(task = %task, secret, "cannot post to the task's thread: the secret has no value");
                     continue;
                 };

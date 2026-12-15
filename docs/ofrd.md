@@ -104,10 +104,46 @@ ofr ps
 
 | Variable | Purpose |
 | --- | --- |
-| `CLAUDE_CODE_OAUTH_TOKEN` or `ANTHROPIC_API_KEY` | Claude credentials for runs, unless the harness's `auth` names a secret |
-| Each secret a factory declares | Read by name when a run needs it; never stored |
+| `CLAUDE_CODE_OAUTH_TOKEN` or `ANTHROPIC_API_KEY` | Claude credentials for runs, unless the harness's `auth` names a secret. Can also be set per factory; see [Secrets](#secrets) |
+| Each secret a factory declares | Read by name when a run needs it. Wins over a value set through the API |
 | The variable named by `api_token_secret` | The TCP listener's bearer token |
 | `RUST_LOG` | Log level |
+
+## Secrets
+
+A run reads each secret it needs for its factory: those `factory.yaml` declares,
+the harness login (`CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY`) and the clone
+token named by `forges.github.token_secret`. A value comes from one of two places,
+checked in order:
+
+1. `ofrd`'s environment, shared by every factory.
+2. A value set for that factory through the API, kept in
+   `<data_dir>/secrets/<factory>.json` (mode 0600, in a 0700 directory). Other
+   factories never see it, and it is deleted when the factory is removed.
+
+```sh
+ofr secret ls --factory ofr-dev
+printf %s "$TOKEN" | ofr secret set SLACK_BOT_TOKEN --factory ofr-dev
+ofr secret rm SLACK_BOT_TOKEN --factory ofr-dev
+```
+
+- `GET /v1/factories/{f}/secrets` lists every secret the factory's runs need, with
+  its role (`declared`, `harnessLogin`, `cloneToken`) and source (`environment`,
+  `stored`, or none). Values are never returned.
+- `PUT /v1/factories/{f}/secrets/{name}` with `{"value": "..."}` stores a value;
+  `DELETE` removes it. Names the factory does not use are refused, so declare a
+  secret in `factory.yaml` first.
+
+The local store is the first writable secrets adapter. A deployment across several
+hosts would put a shared store, such as a vault, in the same slot.
+
+## Reaching ofrd from outside
+
+`GET /v1/system` reports the ingress listener's address and the base URL senders
+use (`ingressUrl`), and `ingressLocalOnly` when that URL names this machine only.
+Services such as Slack and GitHub cannot deliver to a loopback URL: set
+`ingress_url` to a public HTTPS URL that forwards to `ingress_listen`, such as a
+reverse proxy or a tunnel.
 
 ## Changing factories through the API
 
@@ -121,8 +157,8 @@ the file system:
   written in place and the factory reloaded; if the reload fails, they are
   restored. A factory cannot be renamed this way.
 - `GET /v1/factories/{f}/files` and `/files/{path}` read the factory's files.
-- `GET /v1/factories/{f}/secrets` lists the declared secrets as set or missing,
-  never their values.
+- `GET /v1/factories/{f}/secrets` lists the secrets as set or missing, never
+  their values; see [Secrets](#secrets).
 - `GET /v1/factories/{f}/config` returns `factory.yaml` and the resolved factory.
 
 The directory remains the source of truth. ofr does no git work.

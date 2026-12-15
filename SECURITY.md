@@ -52,7 +52,7 @@ API.
 - Every delivery is authenticated before its body is read: a bearer token or URL
   token compared in constant time, or an HMAC-SHA256 signature (`github`;
   `standard-webhooks` and `slack`, whose timestamps must be within five minutes).
-- Secrets come from `ofrd`'s environment and never appear in delivery records.
+- Secrets come from the secrets adapter and never appear in delivery records.
 - Unknown and disabled webhooks answer 404, so the listener does not reveal which
   webhooks exist. Bodies over 256 KB are refused.
 - A URL token is a credential: rotate it if the URL leaks.
@@ -102,8 +102,12 @@ run itself.
 
 ## Secrets
 
-- Secret values come from `ofrd`'s environment by name. They are never stored in
-  the factory, the configuration file or the database.
+- Secret values come from `ofrd`'s environment by name, or from values set for one
+  factory through the API. Those are kept in `<data_dir>/secrets/<factory>.json`,
+  readable by `ofrd`'s user only, written atomically, and deleted with the
+  factory; each factory sees only its own. The environment wins. Values are never
+  stored in the factory, the configuration file or the database, and the API
+  never returns them.
 - A run receives only the secrets its resolved run spec declares (§5.1), as
   environment variables. `${NAME}` in MCP server settings expands declared secrets
   only.

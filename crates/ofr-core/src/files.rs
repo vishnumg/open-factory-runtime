@@ -10,11 +10,17 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use ofr_types::{FactoryChanges, FactoryConfig, FactoryFileContent, FactoryFileView, FactoryView, SecretStatus};
+use ofr_ofs::model::AuthSource;
+use ofr_types::{
+    FactoryChanges, FactoryConfig, FactoryFileContent, FactoryFileView, FactoryView, SecretRole, SecretStatus,
+};
 use sha2::{Digest, Sha256};
 
 use crate::journal::FACTORY_ENTRIES;
-use crate::runtime::{Runtime, RuntimeError};
+use crate::runtime::{DEFAULT_FORGE, Runtime, RuntimeError};
+
+/// The largest secret value ofrd stores.
+pub const MAX_SECRET_BYTES: usize = 64 * 1024;
 
 /// The largest file a change may write.
 pub const MAX_FILE_BYTES: usize = 1024 * 1024;
@@ -188,6 +194,7 @@ impl Runtime {
                 )));
             }
             self.inner.adapters.store.delete_factory(name)?;
+            self.inner.adapters.secrets.forget(name)?;
             factories.remove(name).expect("checked above")
         };
         self.inner.prune_copies();
@@ -196,20 +203,83 @@ impl Runtime {
         Ok(removed.view.clone())
     }
 
-    /// The secrets factory.yaml declares, and whether the secret store has
-    /// each. Never the values.
+    /// Every secret the factory's runs read: those factory.yaml declares, the
+    /// logins of the harnesses its workers use, and the clone tokens of the
+    /// forges its repositories are on. Whether each has a value and where
+    /// from; never the values.
     pub fn factory_secrets(&self, name: &str) -> Result<Vec<SecretStatus>, RuntimeError> {
         let loaded = self.loaded(name)?;
-        Ok(loaded
-            .factory
-            .manifest()
-            .secrets
-            .iter()
-            .map(|s| SecretStatus {
-                name: s.clone(),
-                set: self.inner.adapters.secrets.get(s).is_some(),
+        let a = &self.inner.adapters;
+        let m = loaded.factory.manifest();
+        let mut wanted: Vec<(String, SecretRole)> =
+            m.secrets.iter().map(|s| (s.clone(), SecretRole::Declared)).collect();
+        let resolved = loaded.factory.resolve();
+        let mut harnesses: Vec<&str> = resolved
+            .workers
+            .values()
+            .chain(resolved.stages.values())
+            .filter(|s| s.harness.auth.as_ref().is_none_or(|a| a.source != AuthSource::Secret))
+            .map(|s| s.harness.kind.as_str())
+            .collect();
+        harnesses.sort();
+        harnesses.dedup();
+        for h in harnesses.iter().filter_map(|k| a.harnesses.get(*k)) {
+            wanted.extend(
+                h.login_secrets()
+                    .iter()
+                    .map(|n| (n.to_string(), SecretRole::HarnessLogin)),
+            );
+        }
+        for r in &m.repositories {
+            let forge = r.code_forge.as_deref().unwrap_or(DEFAULT_FORGE).to_ascii_lowercase();
+            if let Some(t) = a.forges.get(&forge).and_then(|f| f.token_secret()) {
+                wanted.push((t.to_string(), SecretRole::CloneToken));
+            }
+        }
+        let mut seen = HashSet::new();
+        Ok(wanted
+            .into_iter()
+            .filter(|(n, _)| seen.insert(n.clone()))
+            .map(|(n, role)| {
+                let source = a.secrets.source(name, &n);
+                SecretStatus {
+                    set: source.is_some(),
+                    source,
+                    role,
+                    name: n,
+                }
             })
             .collect())
+    }
+
+    /// Store a value for one of the factory's secrets, or remove the stored
+    /// value (`None`). Only names [`Runtime::factory_secrets`] lists are taken.
+    pub fn set_secret(&self, factory: &str, name: &str, value: Option<&str>) -> Result<SecretStatus, RuntimeError> {
+        let known = self.factory_secrets(factory)?;
+        let Some(status) = known.into_iter().find(|s| s.name == name) else {
+            return Err(RuntimeError::Invalid(format!(
+                "factory `{factory}` does not use a secret named `{name}`; declare it in factory.yaml's `secrets` first"
+            )));
+        };
+        if let Some(v) = value {
+            if v.is_empty() {
+                return Err(RuntimeError::Invalid("a secret's value cannot be empty".into()));
+            }
+            if v.len() > MAX_SECRET_BYTES {
+                return Err(RuntimeError::Invalid(format!(
+                    "a secret's value can be at most {} KB",
+                    MAX_SECRET_BYTES / 1024
+                )));
+            }
+        }
+        self.inner.adapters.secrets.put(factory, name, value)?;
+        let source = self.inner.adapters.secrets.source(factory, name);
+        tracing::info!(factory, secret = name, stored = value.is_some(), "secret changed");
+        Ok(SecretStatus {
+            set: source.is_some(),
+            source,
+            ..status
+        })
     }
 
     /// factory.yaml as parsed, and the resolved factory (`ofr config`).

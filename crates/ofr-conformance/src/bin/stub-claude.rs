@@ -8,6 +8,8 @@
 //!
 //! - `say: TEXT`: the agent writes TEXT.
 //! - `env: NAME`: the agent writes `NAME=<value>` or `NAME is unset`.
+//! - `env-shape: NAME`: the agent writes `NAME has N chars, ends XYZ`, which
+//!   tells values apart without showing them, so redaction leaves it alone.
 //! - `file: PATH`: the agent writes the file's contents.
 //! - `whoami`: the agent writes its user name.
 //! - `spawn: WORKER: PROMPT`: the agent calls `spawn_worker` on the `ofr` MCP server.
@@ -135,6 +137,16 @@ async fn turn(session: &str, mcp: &Value, prompt: &str, n: &mut u32) -> (String,
         match verb {
             "say" => {
                 last = unescape(rest);
+                say(session, &last);
+            }
+            "env-shape" => {
+                last = match std::env::var(rest) {
+                    Ok(v) => {
+                        let tail: String = v.chars().rev().take(3).collect::<Vec<_>>().into_iter().rev().collect();
+                        format!("{rest} has {} chars, ends {tail}", v.chars().count())
+                    }
+                    Err(_) => format!("{rest} is unset"),
+                };
                 say(session, &last);
             }
             "env" => {

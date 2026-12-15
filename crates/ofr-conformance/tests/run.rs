@@ -20,7 +20,8 @@ use futures::StreamExt;
 use ofr_client::{ActivityQuery, Client, TaskQuery};
 use ofr_core::{Adapters, Forge, Harness, Integration, Mount, Runtime, RuntimeConfig};
 use ofr_types::{
-    Activity, ActivityKind, Answer, EndTask, QuestionKind, RunState, SendMessage, SubmitTask, Target, TaskView,
+    Activity, ActivityKind, Answer, EndTask, QuestionKind, RunState, SecretRole, SecretSource, SecretStatus,
+    SendMessage, SubmitTask, Target, TaskView,
 };
 
 /// The image cases run in. The stub is built on the host, so the image's glibc
@@ -158,14 +159,20 @@ async fn runtime(
     let store = ofr_store_sqlite::SqliteStore::open(&data.join("ofr.db"), &data.join("blobs")).unwrap();
     let runner = ofr_runner_docker::DockerRunner::connect(&data.to_string_lossy()).unwrap();
     let stub = PathBuf::from(env!("CARGO_BIN_EXE_stub-claude"));
-    let claude = ofr_harness_claude_cli::ClaudeCli::find(Some(&stub))
-        .unwrap()
-        .with_ambient_auth(login);
-    let secrets: HashMap<String, String> = secrets.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+    let claude = ofr_harness_claude_cli::ClaudeCli::find(Some(&stub)).unwrap();
+    // ofrd's environment, beneath which values set through the API are kept.
+    let env: HashMap<String, String> = secrets
+        .iter()
+        .chain(login)
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+    let secrets =
+        ofr_secrets_local::LocalSecrets::open(&data.join("secrets"), ofr_secrets_env::EnvSecrets::from_map(env))
+            .unwrap();
     Runtime::start(
         Adapters {
             store: Arc::new(store),
-            secrets: Arc::new(ofr_secrets_env::EnvSecrets::from_map(secrets)),
+            secrets: Arc::new(secrets),
             runner: Arc::new(runner),
             harnesses: HashMap::from([(
                 ofr_harness_claude_cli::HARNESS_TYPE.to_string(),
@@ -328,7 +335,7 @@ impl Forge for StubForge {
     fn clone_url(&self, owner: &str, name: &str) -> String {
         format!("file:///forge/{owner}/{name}.git")
     }
-    fn clone_env(&self) -> Vec<(String, String)> {
+    fn clone_env(&self, _token: Option<&str>) -> Vec<(String, String)> {
         // The mounted repositories belong to another user. A local clone's
         // upload-pack drops GIT_CONFIG_COUNT, so this goes in a global config.
         vec![("GIT_CONFIG_GLOBAL".into(), "/forge/gitconfig".into())]
@@ -1140,16 +1147,17 @@ async fn stopping_ofrd_interrupts_running_turns() {
 }
 
 /// With `auth.source: environment` (the default), ofrd's Claude credentials
-/// reach the agent; with none, the run says so before claude starts.
+/// reach the agent, redacted like any secret; with none, the run says so
+/// before claude starts.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_run_without_a_claude_login_says_so() {
     if !docker_available().await {
         return;
     }
     let notice = |activity: &[Activity]| {
-        activity.iter().any(
-            |a| matches!(&a.kind, ActivityKind::Notice { message } if message.starts_with("no Claude credentials")),
-        )
+        activity
+            .iter()
+            .any(|a| matches!(&a.kind, ActivityKind::Notice { message } if message.starts_with("no Claude login")))
     };
     let ofrd = Ofrd::start(&[]).await;
     let f = basic("", "description: helps");
@@ -1157,7 +1165,7 @@ async fn a_run_without_a_claude_login_says_so() {
     let (_, activity) = finish(&ofrd.client, &task).await;
     assert_eq!(
         messages(&activity),
-        ["CLAUDE_CODE_OAUTH_TOKEN=stub-login"],
+        ["CLAUDE_CODE_OAUTH_TOKEN=[redacted]"],
         "{activity:#?}"
     );
     assert!(!notice(&activity));
@@ -1167,6 +1175,107 @@ async fn a_run_without_a_claude_login_says_so() {
     let task = submit(&ofrd.client, f.path(), Some("helper"), "say: hi").await;
     let (_, activity) = finish(&ofrd.client, &task).await;
     assert!(notice(&activity), "{activity:#?}");
+    ofrd.stop().await;
+}
+
+/// Secrets set through the API (ofr's choice): a value stored for a factory
+/// reaches its runs, the Claude login included; ofrd's environment wins over a
+/// stored value; other factories never see it; values are never returned; and
+/// names the factory does not use are refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn secrets_set_through_the_api_reach_only_that_factorys_runs() {
+    if !docker_available().await {
+        return;
+    }
+    let ofrd = Ofrd::start_with_login(&[("SHARED", "from-env-123456")], &[]).await;
+    let f = basic("secrets: [DEPLOY_TOKEN, SHARED]\n", "secrets: [DEPLOY_TOKEN, SHARED]");
+    let name = ofrd.client.add_factory(&f.path().to_string_lossy()).await.unwrap().name;
+
+    let before = ofrd.client.factory_secrets(&name).await.unwrap();
+    let row = |list: &[SecretStatus], n: &str| list.iter().find(|s| s.name == n).cloned().unwrap();
+    assert_eq!(row(&before, "DEPLOY_TOKEN").source, None);
+    assert_eq!(row(&before, "SHARED").source, Some(SecretSource::Environment));
+    let login = row(&before, "CLAUDE_CODE_OAUTH_TOKEN");
+    assert_eq!((login.role, login.source), (SecretRole::HarnessLogin, None));
+
+    let set = ofrd
+        .client
+        .set_secret(&name, "DEPLOY_TOKEN", "stored-abcdef123")
+        .await
+        .unwrap();
+    assert_eq!(set.source, Some(SecretSource::Stored));
+    assert!(!serde_json::to_string(&set).unwrap().contains("stored-abcdef123"));
+    ofrd.client
+        .set_secret(&name, "SHARED", "stored-shadowed-1")
+        .await
+        .unwrap();
+    ofrd.client
+        .set_secret(&name, "CLAUDE_CODE_OAUTH_TOKEN", "stored-login-99")
+        .await
+        .unwrap();
+    let refused = ofrd.client.set_secret(&name, "NOT_DECLARED", "x").await.unwrap_err();
+    assert!(
+        refused
+            .to_string()
+            .contains("does not use a secret named `NOT_DECLARED`"),
+        "{refused}"
+    );
+
+    let task = submit(
+        &ofrd.client,
+        f.path(),
+        Some("helper"),
+        "env-shape: DEPLOY_TOKEN\nenv-shape: SHARED\nenv-shape: CLAUDE_CODE_OAUTH_TOKEN",
+    )
+    .await;
+    let (task, activity) = finish(&ofrd.client, &task).await;
+    assert_eq!(task.state, RunState::Succeeded, "{activity:#?}");
+    assert_eq!(
+        messages(&activity),
+        [
+            "DEPLOY_TOKEN has 16 chars, ends 123",
+            "SHARED has 15 chars, ends 456",
+            "CLAUDE_CODE_OAUTH_TOKEN has 15 chars, ends -99"
+        ]
+    );
+
+    // Another factory with the same secret names sees none of the stored values.
+    let other = tempfile::tempdir().unwrap();
+    for entry in [
+        "factory.yaml",
+        "runners/box.yaml",
+        "workers/foreman/worker.md",
+        "workers/helper/worker.md",
+    ] {
+        let to = other.path().join(entry);
+        std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+        let text = std::fs::read_to_string(f.path().join(entry)).unwrap();
+        std::fs::write(to, text.replace("name: case", "name: other")).unwrap();
+    }
+    let other_name = ofrd
+        .client
+        .add_factory(&other.path().to_string_lossy())
+        .await
+        .unwrap()
+        .name;
+    assert_eq!(
+        row(&ofrd.client.factory_secrets(&other_name).await.unwrap(), "DEPLOY_TOKEN").source,
+        None
+    );
+
+    // Removing the stored value, or the factory, forgets it.
+    let removed = ofrd.client.remove_secret(&name, "DEPLOY_TOKEN").await.unwrap();
+    assert_eq!(removed.source, None);
+    // The finished task lets go of the factory once its sandbox is released.
+    let mut tries = 0;
+    while let Err(e) = ofrd.client.remove_factory(&name).await {
+        tries += 1;
+        assert!(tries < 100, "{e}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    ofrd.client.add_factory(&f.path().to_string_lossy()).await.unwrap();
+    let after = ofrd.client.factory_secrets(&name).await.unwrap();
+    assert_eq!(row(&after, "CLAUDE_CODE_OAUTH_TOKEN").source, None);
     ofrd.stop().await;
 }
 
@@ -3063,7 +3172,16 @@ async fn factory_files_change_in_place_only_when_valid() {
 
     let secrets = c.factory_secrets("case").await.unwrap();
     let secrets: Vec<(&str, bool)> = secrets.iter().map(|s| (s.name.as_str(), s.set)).collect();
-    assert_eq!(secrets, [("SET_ONE", true), ("MISSING_ONE", false)]);
+    assert_eq!(
+        secrets,
+        [
+            ("SET_ONE", true),
+            ("MISSING_ONE", false),
+            ("CLAUDE_CODE_OAUTH_TOKEN", true),
+            ("ANTHROPIC_API_KEY", false),
+            ("ANTHROPIC_AUTH_TOKEN", false)
+        ]
+    );
 
     // A valid change: a new worker and an edited manifest, together.
     let edited = format!("{}description: edited\n", manifest_file.content);

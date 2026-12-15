@@ -18,7 +18,7 @@ use hyper_util::rt::TokioIo;
 use ofr_types::{
     Activity, AddFactory, Answer, AutomationView, DeliveryView, ErrorBody, FactoryChanges, FactoryConfig,
     FactoryFileContent, FactoryFileView, FactoryView, FireAutomation, InitFactory, QuestionView, RunState,
-    SecretStatus, SubmitTask, TaskView, VersionView,
+    SecretStatus, SetSecret, SubmitTask, SystemView, TaskView, VersionView,
 };
 use serde::de::DeserializeOwned;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -364,6 +364,25 @@ impl Client {
     pub async fn factory_secrets(&self, name: &str) -> Result<Vec<SecretStatus>> {
         self.call(Method::GET, &format!("/v1/factories/{}/secrets", encode(name)), None)
             .await
+    }
+
+    /// `PUT /v1/factories/{f}/secrets/{name}`: store a value. ofrd's
+    /// environment still wins; the answer says where the value comes from.
+    pub async fn set_secret(&self, factory: &str, name: &str, value: &str) -> Result<SecretStatus> {
+        let path = format!("/v1/factories/{}/secrets/{}", encode(factory), encode(name));
+        self.call(Method::PUT, &path, Self::json(&SetSecret { value: value.into() }))
+            .await
+    }
+
+    /// `DELETE /v1/factories/{f}/secrets/{name}`: remove the stored value.
+    pub async fn remove_secret(&self, factory: &str, name: &str) -> Result<SecretStatus> {
+        let path = format!("/v1/factories/{}/secrets/{}", encode(factory), encode(name));
+        self.call(Method::DELETE, &path, None).await
+    }
+
+    /// `GET /v1/system`
+    pub async fn system(&self) -> Result<SystemView> {
+        self.call(Method::GET, "/v1/system", None).await
     }
 
     /// `GET /v1/factories/{f}/config`

@@ -1059,6 +1059,7 @@ fn new_ctx(
             &inner.adapters.integrations,
             inner.adapters.secrets.clone(),
             inner.adapters.store.clone(),
+            factory.view.name.clone(),
             id,
             t,
         )
@@ -1961,6 +1962,7 @@ struct Creds {
 
 fn creds(inner: &Arc<Inner>, ctx: &Arc<TaskCtx>, run: &RunView, spec: &RunSpec) -> Result<Creds, Stop> {
     let a = &inner.adapters;
+    let factory = ctx.factory.view.name.as_str();
     let harness = a.harnesses.get(&spec.harness.kind).cloned().ok_or_else(|| {
         Stop::error(format!(
             "harness `{}` is not installed in ofrd; installed: {}",
@@ -1976,9 +1978,9 @@ fn creds(inner: &Arc<Inner>, ctx: &Arc<TaskCtx>, run: &RunView, spec: &RunSpec) 
     let mut env = vec![];
     let mut values: HashMap<String, String> = HashMap::new();
     for name in &spec.secrets {
-        let value = a.secrets.get(name).ok_or_else(|| {
+        let value = a.secrets.get(factory, name).ok_or_else(|| {
             Stop::error(format!(
-                "secret `{name}` has no value; set it in ofrd's environment and try again"
+                "secret `{name}` has no value; set it on the factory's secrets (`ofr secret set`) or in ofrd's environment, and try again"
             ))
         })?;
         values.insert(name.clone(), value.clone());
@@ -1987,15 +1989,27 @@ fn creds(inner: &Arc<Inner>, ctx: &Arc<TaskCtx>, run: &RunView, spec: &RunSpec) 
     let auth = match &spec.harness.auth {
         Some(auth) if auth.source == AuthSource::Secret => {
             let name = auth.secret_name.clone().unwrap_or_default();
-            let value = a.secrets.get(&name).ok_or_else(|| {
+            let value = a.secrets.get(factory, &name).ok_or_else(|| {
                 Stop::error(format!(
-                    "the harness's auth secret `{name}` has no value; set it in ofrd's environment and try again"
+                    "the harness's auth secret `{name}` has no value; set it on the factory's secrets (`ofr secret set`) or in ofrd's environment, and try again"
                 ))
             })?;
             ctx.secret_values.write().unwrap().insert(value.clone());
             HarnessAuthValue::Secret(value)
         }
-        _ => HarnessAuthValue::Environment,
+        _ => {
+            let login: Vec<(String, String)> = harness
+                .login_secrets()
+                .iter()
+                .chain(harness.login_settings())
+                .filter_map(|n| a.secrets.get(factory, n).map(|v| (n.to_string(), v)))
+                .collect();
+            ctx.secret_values
+                .write()
+                .unwrap()
+                .extend(login.iter().map(|(_, v)| v.clone()));
+            HarnessAuthValue::Environment(login)
+        }
     };
     ctx.secret_values.write().unwrap().extend(values.values().cloned());
     let mcp_servers = expand_mcp(&spec.mcp_servers, &values).map_err(Stop::error)?;
@@ -2157,7 +2171,15 @@ async fn prepare(
     }
 
     // Repositories, before setup commands, so setup can use them (Warp's order).
-    let paths = checkout(ctx, sandbox.as_ref(), &user, &checkouts, &say).await?;
+    let paths = checkout(
+        ctx,
+        inner.adapters.secrets.as_ref(),
+        sandbox.as_ref(),
+        &user,
+        &checkouts,
+        &say,
+    )
+    .await?;
     // Where setup commands and the agent start: inside the repository when the
     // run has exactly one, as Warp works from the repository root; otherwise
     // the workspace that holds them (ofr's choice; the spec is silent).
@@ -2272,13 +2294,14 @@ fn raw_log(dir: &std::path::Path, run: RunId) -> Option<Mutex<std::fs::File>> {
 }
 
 /// The forge a repository is on when the factory names none (ofr's choice).
-const DEFAULT_FORGE: &str = "github";
+pub(crate) const DEFAULT_FORGE: &str = "github";
 
 /// Clone each repository's default branch into the workspace, as the agent
 /// user (§5.1), and return where each went. Nothing else: branches, pushes and
 /// pull requests are the agents' business.
 async fn checkout(
     ctx: &TaskCtx,
+    secrets: &dyn Secrets,
     sandbox: &dyn Sandbox,
     user: &AgentUser,
     repos: &[(String, String, Arc<dyn Forge>)],
@@ -2315,13 +2338,19 @@ async fn checkout(
             name.clone()
         };
         let path = format!("{workspace}/{dir}");
-        ctx.secret_values.write().unwrap().extend(forge.secret_values());
+        let token = forge
+            .token_secret()
+            .and_then(|s| secrets.get(&ctx.factory.view.name, s));
+        ctx.secret_values
+            .write()
+            .unwrap()
+            .extend(forge.secret_values(token.as_deref()));
         let argv: Vec<String> = ["git", "clone", "--quiet", "--", &forge.clone_url(owner, name), &path]
             .iter()
             .map(|s| s.to_string())
             .collect();
         let out = sandbox
-            .exec(&argv, &as_agent(forge.clone_env()))
+            .exec(&argv, &as_agent(forge.clone_env(token.as_deref())))
             .await
             .map_err(|e| Stop::error(format!("could not check out {repo}: {e:#}")))?;
         if out.exit_code != 0 {

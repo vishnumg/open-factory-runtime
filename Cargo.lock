@@ -1581,6 +1581,7 @@ dependencies = [
  "ofr-integration-slack",
  "ofr-runner-docker",
  "ofr-secrets-env",
+ "ofr-secrets-local",
  "ofr-store-sqlite",
  "ofr-types",
  "ofrd",
@@ -1692,6 +1693,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "ofr-secrets-local"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "ofr-core",
+ "ofr-secrets-env",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "ofr-store-sqlite"
 version = "0.1.0"
 dependencies = [
@@ -1732,6 +1744,7 @@ dependencies = [
  "ofr-ofs",
  "ofr-runner-docker",
  "ofr-secrets-env",
+ "ofr-secrets-local",
  "ofr-store-sqlite",
  "ofr-types",
  "rcgen",

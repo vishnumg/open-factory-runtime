@@ -118,7 +118,7 @@ async fn walk(
                     Some(c) => c,
                     None => {
                         let run = child_run(inner, ctx, driver, &stage.worker, &current)?;
-                        let spec = factory.worker_run_spec(&stage.worker);
+                        let spec = ctx.run_spec(&stage.worker);
                         open_run(inner, ctx, run, &spec)
                             .await
                             .map_err(|run| stage_failed(&current, &run.worker, run.state, run.reason.clone()))?
@@ -181,7 +181,8 @@ async fn walk(
             _ => (driver.run.id, driver.diff_target()),
         };
         crate::scoring::stage_finished(inner, ctx, &current, did, target, seq).await;
-        if finish.to == END {
+        // A benchmark trial of a stage ends when the stage does (§5.8).
+        if finish.to == END || ctx.trial.as_ref().and_then(|t| t.stage.as_deref()) == Some(current.as_str()) {
             return Ok(finish.outputs.or(outputs).unwrap_or_default());
         }
         current = finish.to;

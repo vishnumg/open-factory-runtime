@@ -10,7 +10,8 @@ use anyhow::Context;
 use jiff::Timestamp;
 use ofr_core::{ActivityFilter, ScoreFilter, Store, TaskFilter};
 use ofr_types::{
-    Activity, DeliveryView, FactoryView, QuestionView, RunId, RunState, RunView, ScoreView, Target, TaskId, TaskView,
+    Activity, BenchmarkRunId, DeliveryView, FactoryView, QuestionView, RunId, RunState, RunView, ScoreView, Target,
+    TaskId, TaskView,
 };
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde_json::Value;
@@ -104,6 +105,17 @@ CREATE TABLE scores (
     PRIMARY KEY (task, scorer, unit)
 );
 CREATE INDEX scores_factory ON scores (factory, created_at);
+"#,
+    r#"
+ALTER TABLE tasks ADD COLUMN trial TEXT;
+CREATE TABLE benchmarks (
+    id TEXT PRIMARY KEY,
+    hex TEXT NOT NULL,
+    factory TEXT NOT NULL,
+    finished INTEGER NOT NULL,
+    body TEXT NOT NULL
+);
+CREATE INDEX benchmarks_factory ON benchmarks (factory);
 "#,
 ];
 
@@ -201,6 +213,10 @@ fn task_from_row(r: &Row<'_>) -> rusqlite::Result<TaskView> {
             .get::<_, Option<String>>("trigger")?
             .map(|t| serde_json::from_str(&t).map_err(|e| conv_err(e.to_string())))
             .transpose()?,
+        trial: r
+            .get::<_, Option<String>>("trial")?
+            .map(|t| serde_json::from_str(&t).map_err(|e| conv_err(e.to_string())))
+            .transpose()?,
     })
 }
 
@@ -259,8 +275,8 @@ impl Store for SqliteStore {
 
     fn put_task(&self, t: &TaskView) -> anyhow::Result<()> {
         self.conn.lock().unwrap().execute(
-            "INSERT INTO tasks (id, hex, factory, target, prompt, state, created_at, finished_at, stage, stage_display, trigger)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+            "INSERT INTO tasks (id, hex, factory, target, prompt, state, created_at, finished_at, stage, stage_display, trigger, trial)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
              ON CONFLICT (id) DO UPDATE SET state = excluded.state, finished_at = excluded.finished_at,
                 stage = excluded.stage, stage_display = excluded.stage_display",
             params![
@@ -275,6 +291,7 @@ impl Store for SqliteStore {
                 t.stage,
                 t.stage_display,
                 t.trigger.as_ref().map(serde_json::to_string).transpose()?,
+                t.trial.as_ref().map(serde_json::to_string).transpose()?,
             ],
         )?;
         Ok(())
@@ -572,6 +589,56 @@ impl Store for SqliteStore {
             .collect::<anyhow::Result<Vec<_>>>()?;
         Ok(rows)
     }
+
+    fn put_benchmark(&self, id: BenchmarkRunId, factory: &str, finished: bool, body: &Value) -> anyhow::Result<()> {
+        self.conn.lock().unwrap().execute(
+            "INSERT INTO benchmarks (id, hex, factory, finished, body) VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT (id) DO UPDATE SET finished = excluded.finished, body = excluded.body",
+            params![
+                id.to_string(),
+                id.0.simple().to_string(),
+                factory,
+                finished,
+                serde_json::to_string(body)?
+            ],
+        )?;
+        Ok(())
+    }
+
+    fn benchmark(&self, id: BenchmarkRunId) -> anyhow::Result<Option<Value>> {
+        let body: Option<String> = self
+            .conn
+            .lock()
+            .unwrap()
+            .query_row("SELECT body FROM benchmarks WHERE id = ?1", [id.to_string()], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        Ok(body.map(|b| serde_json::from_str(&b)).transpose()?)
+    }
+
+    fn benchmarks(&self, factory: Option<&str>, unfinished: bool, limit: usize) -> anyhow::Result<Vec<Value>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT body FROM benchmarks WHERE (?1 IS NULL OR factory = ?1) AND (?2 = 0 OR finished = 0)
+             ORDER BY rowid DESC LIMIT ?3",
+        )?;
+        let rows = stmt
+            .query_map(params![factory, unfinished, limit as i64], |r| r.get::<_, String>(0))?
+            .map(|b| Ok(serde_json::from_str(&b?)?))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    fn benchmark_ids_with_prefix(&self, prefix: &str) -> anyhow::Result<Vec<BenchmarkRunId>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT id FROM benchmarks WHERE hex LIKE ?1 || '%' LIMIT 10")?;
+        let ids = stmt
+            .query_map([prefix.to_ascii_lowercase()], |r| r.get::<_, String>(0))?
+            .map(|s| Ok(s?.parse::<BenchmarkRunId>()?))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        Ok(ids)
+    }
 }
 
 #[cfg(test)]
@@ -601,6 +668,7 @@ mod tests {
                 event: Some("cron_fired".into()),
                 ..Default::default()
             }),
+            trial: None,
         }
     }
 

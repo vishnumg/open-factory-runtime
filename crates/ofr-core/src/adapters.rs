@@ -15,8 +15,8 @@ use futures::Stream;
 use ofr_ofs::RunSpec;
 use ofr_ofs::model::{InstanceShape, RunnerFile};
 use ofr_types::{
-    Activity, ActivityKind, DeliveryView, FactoryView, QuestionView, RunId, RunState, RunView, ScoreView, SecretSource,
-    TaskId, TaskView,
+    Activity, ActivityKind, BenchmarkRunId, DeliveryView, FactoryView, QuestionView, RunId, RunState, RunView,
+    ScoreView, SecretSource, TaskId, TaskView,
 };
 use serde_json::{Map, Value};
 use tokio::io::AsyncWrite;
@@ -69,6 +69,13 @@ pub trait Store: Send + Sync {
     fn put_score(&self, score: &ScoreView) -> anyhow::Result<()>;
     /// Scores that match `filter`, newest first.
     fn scores(&self, filter: &ScoreFilter) -> anyhow::Result<Vec<ScoreView>>;
+    /// Insert or replace a benchmark run, kept as `body`.
+    fn put_benchmark(&self, id: BenchmarkRunId, factory: &str, finished: bool, body: &Value) -> anyhow::Result<()>;
+    fn benchmark(&self, id: BenchmarkRunId) -> anyhow::Result<Option<Value>>;
+    /// Benchmark runs, newest first; `unfinished` only those not finished.
+    fn benchmarks(&self, factory: Option<&str>, unfinished: bool, limit: usize) -> anyhow::Result<Vec<Value>>;
+    /// Benchmark run ids whose hex form starts with `prefix`.
+    fn benchmark_ids_with_prefix(&self, prefix: &str) -> anyhow::Result<Vec<BenchmarkRunId>>;
 }
 
 /// Which scores to list.

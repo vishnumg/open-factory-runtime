@@ -28,6 +28,7 @@
 
 pub mod adapters;
 mod automations;
+mod benchmarks;
 mod blueprint;
 mod chat;
 mod control;

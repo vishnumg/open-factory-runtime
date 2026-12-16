@@ -83,6 +83,9 @@ pub(crate) struct Recovery {
     pub launch_repos: Vec<ResolvedRepo>,
     #[serde(default)]
     pub payload: Option<Value>,
+    /// The benchmark trial the task is, when it is one.
+    #[serde(default)]
+    pub trial: Option<crate::benchmarks::Trial>,
 }
 
 /// A journal being replayed: each run's steps not yet taken.

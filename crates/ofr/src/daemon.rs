@@ -31,7 +31,7 @@ pub struct Ctx {
 }
 
 impl Ctx {
-    fn fail(&self, message: &str) -> u8 {
+    pub(crate) fn fail(&self, message: &str) -> u8 {
         if self.json {
             println!("{}", json!({"error": message}));
         } else {
@@ -40,7 +40,7 @@ impl Ctx {
         COULD_NOT
     }
 
-    fn api_fail(&self, e: &Error) -> u8 {
+    pub(crate) fn api_fail(&self, e: &Error) -> u8 {
         if let Error::Api { body, .. } = e
             && !body.diagnostics.is_empty()
         {
@@ -60,7 +60,7 @@ impl Ctx {
 
 /// A client whose ofrd is running, starting one on the Unix socket when none
 /// answers there. A remote ofrd is never started.
-async fn connect(ctx: &Ctx) -> Result<Client, String> {
+pub(crate) async fn connect(ctx: &Ctx) -> Result<Client, String> {
     let client = Client::connect(ctx.host.clone(), ctx.token.clone()).map_err(|e| e.to_string())?;
     let socket = match (client.version().await, &ctx.host) {
         (Ok(_), _) => return Ok(client),
@@ -204,7 +204,11 @@ async fn started(ctx: &Ctx, client: &Client, task: &TaskView, detach: bool) -> u
 }
 
 /// A connected client and the factory a command is about.
-async fn client_and_factory(ctx: &Ctx, name: Option<&str>, dir: Option<&Path>) -> Result<(Client, String), u8> {
+pub(crate) async fn client_and_factory(
+    ctx: &Ctx,
+    name: Option<&str>,
+    dir: Option<&Path>,
+) -> Result<(Client, String), u8> {
     let client = connect(ctx).await.map_err(|e| ctx.fail(&e))?;
     let name = factory_name(&client, name, dir).await.map_err(|e| ctx.api_fail(&e))?;
     Ok((client, name))
@@ -1250,7 +1254,7 @@ fn score_line(s: &ofr_types::ScoreView) -> String {
     format!("{}\t{when}\t{}\t{}\t{verdict}", s.task.short(), s.scorer, s.unit)
 }
 
-fn clip_line(s: &str, max: usize) -> String {
+pub(crate) fn clip_line(s: &str, max: usize) -> String {
     let first = s.lines().next().unwrap_or_default();
     let more = s.lines().nth(1).is_some();
     let mut out: String = first.chars().take(max).collect();
@@ -1304,6 +1308,7 @@ mod tests {
             stage_display: Some("Review".into()),
             questions: vec![],
             trigger: None,
+            trial: None,
         };
         let short = t.id.short();
         assert_eq!(

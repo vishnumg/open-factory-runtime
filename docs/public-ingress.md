@@ -37,7 +37,7 @@ and [Slack](slack.md).
 
 ```sh
 scripts/ofr-tunnel start --apply          # or: start cloudflared|ngrok|tailscale
-# restart ofrd, then register <ingress_url>/hooks/<factory>/... with the sender
+# ofrd-service restart, then register <ingress_url>/hooks/<factory>/... with the sender
 scripts/ofr-tunnel status
 scripts/ofr-tunnel stop
 ```

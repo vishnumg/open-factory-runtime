@@ -137,7 +137,9 @@ is enough) and the clone token named by `forges.github.token_secret`.
 `ofrd` looks in two places, in order:
 
 1. **Its own environment.** Set values where `ofrd` starts, or with a tool that
-   injects them, such as `varlock run -- ofrd`, then restart `ofrd`. A value
+   injects them, such as `varlock run -- ofrd`, then restart `ofrd`. With
+   [`ofrd-service`](#running-ofrd-as-a-service), that is
+   `ofrd-service secret set NAME` followed by `ofrd-service restart`. A value
    here wins, for every factory.
 2. **Infisical**, when `[secrets.infisical]` is set. `ofrd` logs in as a machine
    identity with Universal Auth and reads the factory's folder. Values set in
@@ -159,6 +161,8 @@ is enough) and the clone token named by `forges.github.token_secret`.
    ofrd
    ```
 
+   With `ofrd-service`, set both with `ofrd-service secret set` instead.
+
 4. Add `[secrets.infisical]` to `ofrd.toml` with the project's id and the
    environment's slug, and check with `ofr secret ls`.
 
@@ -171,6 +175,37 @@ secrets as `unreadable`.
 factory's runs need, with its role (`declared`, `harnessLogin`, `cloneToken`) and
 its source (`environment` or `infisical`) when it has a value, and `error` when
 the store could not be read. Values are never returned.
+
+## Running ofrd as a service
+
+`scripts/ofrd-service` runs `ofrd` as a systemd user service, with its secrets in
+an env file (`~/.config/ofr/ofrd.env`, mode 0600). `ofrd` then starts at login,
+comes back if it crashes, and restarts with one command. It is a deployment
+helper: `ofrd` still only reads its environment.
+
+```sh
+cargo build --release
+scripts/ofrd-service install        # writes the unit, links ofrd-service and ofr-tunnel into ~/.local/bin, starts ofrd
+ofrd-service secret set CLAUDE_CODE_OAUTH_TOKEN   # asks for the value; it stays out of shell history
+ofrd-service secret set GITHUB_TOKEN
+ofrd-service restart                # after any secret or ofrd.toml change; waits until ofrd answers
+```
+
+| Command | What it does |
+| --- | --- |
+| `install [--ofrd PATH] [--config PATH]` | Write `~/.config/systemd/user/ofrd.service` and start it. `--ofrd` defaults to `ofrd` on `PATH`, else `target/release/ofrd` in the checkout. Refuses while another `ofrd` runs outside the service. |
+| `start`, `stop`, `restart`, `status` | `systemctl --user` on the service; `start` and `restart` wait until `ofr ps` answers. |
+| `logs` | Follow `ofrd`'s log (`journalctl --user -u ofrd -f`). |
+| `secret set NAME [VALUE]` | Write `NAME` to the env file. Without `VALUE` it asks, or reads standard input. |
+| `secret rm NAME`, `secret ls` | Remove a name; list names, never values. |
+| `run` | Run `ofrd` in the foreground with the env file loaded, for hosts without systemd or under another supervisor. |
+| `uninstall` | Stop and remove the service. The env file stays. |
+
+The unit keeps the `PATH` of the shell that ran `install`, so `ofrd` finds
+`docker` and `claude` as that shell does. To keep `ofrd` running while you are
+logged out, run `loginctl enable-linger`. `OFRD_ENV_FILE` overrides the env file.
+Waiting tasks survive a restart; a turn cut off mid-way ends in `ERROR`. The
+control centre shows these commands wherever a change needs a restart.
 
 ## Reaching ofrd from outside
 

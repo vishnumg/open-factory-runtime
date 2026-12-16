@@ -158,8 +158,8 @@ enum Command {
     /// Manage the factories ofrd hosts.
     #[command(subcommand)]
     Factory(FactoryCommand),
-    /// A factory's secrets: which its runs need, and whether each has a
-    /// value in ofrd's secret store. Values are never shown.
+    /// A factory's secrets: which its runs need, and whether ofrd can read
+    /// each one (from its environment). Values are never shown.
     #[command(subcommand)]
     Secret(SecretCommand),
     /// A factory's automations (§5.4): list them, or fire one now.

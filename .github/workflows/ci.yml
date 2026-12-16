@@ -24,6 +24,17 @@ jobs:
       - run: cargo test --all-targets --locked
         env:
           OFR_REQUIRE_DOCKER: "1"
+      - name: The tests leave no ofrd containers or networks behind
+        if: ${{ !cancelled() }}
+        run: |
+          containers=$(docker ps -aq --filter label=ofr.daemon)
+          networks=$(docker network ls -q --filter label=ofr.daemon)
+          if [ -n "$containers$networks" ]; then
+            docker ps -a --filter label=ofr.daemon --format '{{.ID}} {{.Names}} {{.Image}} {{.Status}} {{.Label "ofr.daemon"}}'
+            docker network ls --filter label=ofr.daemon --format '{{.ID}} {{.Name}} {{.Label "ofr.daemon"}}'
+            echo "::error::the tests left ofrd containers or networks behind"
+            exit 1
+          fi
       - name: The starter factory validates
         run: |
           cargo run --quiet --locked --bin ofr -- init "$RUNNER_TEMP/starter"

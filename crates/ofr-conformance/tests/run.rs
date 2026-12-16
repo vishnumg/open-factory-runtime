@@ -128,14 +128,19 @@ struct Ofrd {
     slack: StubSlack,
 }
 
-/// An ofrd dropped without `stop` or `crash`, as when its case panics, halts
+/// An ofrd dropped without `stop` or `crash` handing its data dir back, as
+/// when its case panics, halts
 /// like a crash first, so nothing starts a container after its data dir is
 /// cleaned up.
 impl Drop for Ofrd {
     fn drop(&mut self) {
-        if let Some(server) = self.server.take() {
+        // Not handed back by `stop` or `crash`, even if one of them panicked
+        // after taking the server.
+        if self.dir.is_some() {
             self.rt.halt();
-            server.abort();
+            if let Some(server) = self.server.take() {
+                server.abort();
+            }
         }
         self.dir.take();
     }

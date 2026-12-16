@@ -193,7 +193,7 @@ ofrd-service restart                # after any secret or ofrd.toml change; wait
 
 | Command | What it does |
 | --- | --- |
-| `install [--ofrd PATH] [--config PATH]` | Write `~/.config/systemd/user/ofrd.service` and start it. `--ofrd` defaults to `ofrd` on `PATH`, else `target/release/ofrd` in the checkout. Refuses while another `ofrd` runs outside the service. |
+| `install [--ofrd PATH] [--config PATH]` | Write `~/.config/systemd/user/ofrd.service` and start it. `--ofrd` defaults to `target/release/ofrd` in the script's checkout, else `ofrd` on `PATH`. Refuses while another `ofrd` runs outside the service. |
 | `start`, `stop`, `restart`, `status` | `systemctl --user` on the service; `start` and `restart` wait until `ofr ps` answers. |
 | `logs` | Follow `ofrd`'s log (`journalctl --user -u ofrd -f`). |
 | `secret set NAME [VALUE]` | Write `NAME` to the env file. Without `VALUE` it asks, or reads standard input. |

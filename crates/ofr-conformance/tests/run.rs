@@ -737,20 +737,177 @@ async fn the_agent_sees_the_resolved_mcp_servers() {
     ofrd.stop().await;
 }
 
-/// §5.1 networkPolicy is enforced from phase 4, so until then a run that has
-/// one fails closed.
+/// Cloud identity (`cloudProviders`) is not provided yet, so a run that asks
+/// for it fails closed rather than run without it.
 #[tokio::test(flavor = "multi_thread")]
 async fn what_this_phase_lacks_fails_closed() {
     if !docker_available().await {
         return;
     }
     let ofrd = Ofrd::start(&[]).await;
-    let f = basic("networkPolicy: {}\n", "description: helps");
+    let f = basic(
+        "cloudProviders:\n  aws:\n    roleArn: arn:aws:iam::123456789012:role/r\n",
+        "description: helps",
+    );
     let task = submit(&ofrd.client, f.path(), Some("helper"), "say: hi").await;
     let (task, activity) = finish(&ofrd.client, &task).await;
     assert_eq!(task.state, RunState::Error);
-    assert!(task.runs[0].reason.as_deref().unwrap().contains("networkPolicy"));
+    assert!(task.runs[0].reason.as_deref().unwrap().contains("cloudProviders"));
     assert!(!kinds(&activity).contains(&"sandbox_ready".to_string()));
+    ofrd.stop().await;
+}
+
+/// An HTTP server on the host that answers every request with 200, standing
+/// in for a host a network policy allows. Returns its port.
+async fn upstream() -> u16 {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = l.accept().await {
+            tokio::spawn(async move {
+                let mut buf = vec![0; 4096];
+                let _ = s.read(&mut buf).await;
+                let _ = s
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                    .await;
+            });
+        }
+    });
+    port
+}
+
+fn blocked_hosts(activity: &[Activity], run: ofr_types::RunId) -> Vec<String> {
+    activity
+        .iter()
+        .filter(|a| a.run == Some(run))
+        .filter_map(|a| match &a.kind {
+            ActivityKind::EgressBlocked { host } => Some(host.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+async fn networks_gone(filter: &str) -> bool {
+    for _ in 0..100 {
+        let ls = tokio::process::Command::new("docker")
+            .args(["network", "ls", "-q", "--filter", filter])
+            .output()
+            .await
+            .unwrap();
+        if String::from_utf8_lossy(&ls.stdout).trim().is_empty() {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    false
+}
+
+/// §5.1, §4: `{}` denies all non-platform egress, and a worker's policy
+/// replaces the factory's. Refused hosts are reported once per run, direct
+/// connections have no route, and the control server stays reachable.
+#[tokio::test(flavor = "multi_thread")]
+async fn network_policy_limits_egress() {
+    if !docker_available().await {
+        return;
+    }
+    let port = upstream().await;
+    let ofrd = Ofrd::start(&[]).await;
+    let f = basic(
+        "networkPolicy: {}\n",
+        "description: helps\nnetworkPolicy:\n  allowedHosts: [127.0.0.1]",
+    );
+    let allowed = format!("http://127.0.0.1:{port}/");
+    let script = format!(
+        "fetch: {allowed}\nfetch: http://Blocked.example/\nfetch: http://blocked.example/again\n\
+         connect: 1.1.1.1:80\nspawn: helper: fetch: {allowed}\nsay: done"
+    );
+    let task = submit(&ofrd.client, f.path(), None, &script).await;
+    let (task, activity) = finish(&ofrd.client, &task).await;
+    assert_eq!(task.state, RunState::Succeeded, "{activity:#?}");
+    let said = messages(&activity);
+    let refused = |host: &str| format!("403 ofr: egress to {host} is blocked by networkPolicy");
+    assert!(
+        said.contains(&format!("fetch {allowed}: {}", refused("127.0.0.1"))),
+        "{said:#?}"
+    );
+    assert!(
+        said.contains(&format!(
+            "fetch http://Blocked.example/: {}",
+            refused("blocked.example")
+        )),
+        "{said:#?}"
+    );
+    assert!(said.contains(&"connect 1.1.1.1:80: failed".to_string()), "{said:#?}");
+    // The helper's own policy replaced the factory's.
+    assert!(said.contains(&format!("fetch {allowed}: 200")), "{said:#?}");
+    let foreman = task.runs[0].id;
+    let helper = task.runs.iter().find(|r| r.worker == "helper").unwrap().id;
+    assert_eq!(blocked_hosts(&activity, foreman), ["127.0.0.1", "blocked.example"]);
+    assert!(blocked_hosts(&activity, helper).is_empty());
+    assert!(
+        networks_gone(&format!("label=ofr.task={}", task.id)).await,
+        "the runs' networks were not removed"
+    );
+    ofrd.stop().await;
+}
+
+/// A policy with only `deniedHosts` allows every other host (Warp's reading).
+#[tokio::test(flavor = "multi_thread")]
+async fn denied_hosts_alone_allow_the_rest() {
+    if !docker_available().await {
+        return;
+    }
+    let port = upstream().await;
+    let ofrd = Ofrd::start(&[]).await;
+    let f = basic("networkPolicy:\n  deniedHosts: [127.0.0.1]\n", "description: helps");
+    let script = format!("fetch: http://127.0.0.1:{port}/\nfetch: http://localhost:{port}/");
+    let task = submit(&ofrd.client, f.path(), Some("helper"), &script).await;
+    let (task, activity) = finish(&ofrd.client, &task).await;
+    assert_eq!(task.state, RunState::Succeeded, "{activity:#?}");
+    let said = messages(&activity);
+    assert!(
+        said[0].starts_with(&format!("fetch http://127.0.0.1:{port}/: 403")),
+        "{said:#?}"
+    );
+    assert_eq!(said[1], format!("fetch http://localhost:{port}/: 200"));
+    ofrd.stop().await;
+}
+
+/// A policy run's proxy comes back with ofrd: a conversation that waited
+/// across a restart still reaches what its policy allows, and nothing else.
+#[tokio::test(flavor = "multi_thread")]
+async fn network_policy_survives_a_restart() {
+    if !docker_available().await {
+        return;
+    }
+    let port = upstream().await;
+    let ofrd = Ofrd::start(&[]).await;
+    let f = basic("networkPolicy:\n  allowedHosts: [127.0.0.1]\n", "description: helps");
+    let allowed = format!("http://127.0.0.1:{port}/");
+    let task = submit(&ofrd.client, f.path(), None, &format!("fetch: {allowed}")).await;
+    let id = task.id.to_string();
+    next_turn(&ofrd.client, &task, 0).await;
+    let dir = ofrd.stop().await;
+
+    let ofrd = Ofrd::start_in(dir, &[], STUB_LOGIN).await;
+    let c = &ofrd.client;
+    c.send_message(
+        &id,
+        &say(&format!(
+            "fetch: {allowed}\nfetch: http://other.example/\nend: wrapped up"
+        )),
+    )
+    .await
+    .unwrap();
+    let (done, activity) = finish(c, &task).await;
+    assert_eq!(done.state, RunState::Succeeded, "{activity:#?}");
+    let said = messages(&activity);
+    assert!(said.contains(&format!("fetch {allowed}: 200")), "{said:#?}");
+    assert!(
+        said.iter().any(|m| m.starts_with("fetch http://other.example/: 403")),
+        "{said:#?}"
+    );
     ofrd.stop().await;
 }
 

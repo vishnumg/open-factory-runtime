@@ -47,7 +47,7 @@ choice is documented in [Spec conformance](docs/spec-conformance.md).
 | Automations: schedules, webhooks, GitHub, Slack | §5.4, §5.6 | Implemented |
 | Repository checkout | §5.1 | Implemented (GitHub) |
 | Runners and resource limits | §5.5 | Implemented (local Docker) |
-| Network policy enforcement | §5.1 | Planned. Runs that declare a `networkPolicy` are refused rather than run unrestricted |
+| Network policy enforcement | §5.1 | Implemented (local Docker) |
 | Cloud identity (`cloudProviders`) | §5.1 | Planned. Runs that declare it are refused |
 | Harnesses other than `claude-code` | §4 | Planned. Factories using them validate and resolve |
 | Evaluation: scorers and benchmarks | §5.7, §5.8 | Planned. Factories using them validate and resolve |
@@ -123,6 +123,7 @@ pauses at each gate for your answer. See [Running tasks](docs/running-tasks.md).
 | [Running tasks](docs/running-tasks.md) | Tasks and runs, blueprints, gates, conversations with the foreman, restarts |
 | [Automations and webhooks](docs/automations.md) | Schedules, custom webhooks, GitHub events, ingress setup |
 | [Slack](docs/slack.md) | Starting and answering tasks from Slack, app manifest |
+| [Network policy](docs/network-policy.md) | Limiting a run's egress, platform hosts, finding blocked hosts, how it is enforced |
 | [Exposing the ingress](docs/public-ingress.md) | Giving Slack and GitHub a public address: a reverse proxy on a server, or a tunnel (cloudflared, ngrok, Tailscale Funnel) on a laptop |
 | [Daemon configuration](docs/ofrd.md) | `ofrd.toml`, running `ofrd` as a service, the TCP listener, logs, the factory change API |
 | [Spec conformance](docs/spec-conformance.md) | Spec version, vendored schemas, and every choice ofr makes where the spec is silent |

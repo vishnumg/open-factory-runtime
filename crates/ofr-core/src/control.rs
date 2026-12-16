@@ -249,6 +249,8 @@ struct Endpoint {
 
 /// The listener and the endpoints of the runs in progress.
 pub(crate) struct ControlServer {
+    /// Where it listens, for sandboxes on networks of their own to be relayed to.
+    pub(crate) addr: SocketAddr,
     base_url: String,
     hostname: String,
     endpoints: RwLock<HashMap<RunId, Endpoint>>,
@@ -264,8 +266,15 @@ impl ControlServer {
         let listener = tokio::net::TcpListener::bind(addr)
             .await
             .map_err(|e| anyhow::anyhow!("could not listen for the control server on {addr}: {e}"))?;
-        let port = listener.local_addr()?.port();
+        let local = listener.local_addr()?;
+        let port = local.port();
+        let addr = if local.ip().is_unspecified() {
+            SocketAddr::new(std::net::Ipv4Addr::LOCALHOST.into(), port)
+        } else {
+            local
+        };
         let server = Arc::new(Self {
+            addr,
             base_url: format!("http://{hostname}:{port}"),
             hostname,
             endpoints: RwLock::new(HashMap::new()),

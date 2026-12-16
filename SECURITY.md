@@ -119,10 +119,16 @@ run itself.
 
 ## Network egress
 
-Network policy (§5.1) is not enforced yet. ofr therefore refuses, with an `ERROR`,
-any run whose run spec has a `networkPolicy`, rather than run it with unrestricted
-network access. A run without one has the container's normal network access.
-Enforcement by the runner is planned for a later phase.
+A run whose run spec has a `networkPolicy` (§5.1) is on a Docker network of its
+own with no route off the host. Its only way out is `ofrd`'s per-run HTTP proxy,
+which allows the run's platform hosts and what its policy allows, and refuses
+everything else with `403`. Programs that bypass the proxy have no route, so
+the policy fails closed. Root inside the sandbox does not change this. The proxy
+never decrypts traffic, so it judges HTTPS by the host named in `CONNECT`.
+
+A run without a policy has the container's normal network access, as §5.1
+requires. Give workers that hold secrets a policy, since an agent can send what
+it was given to any host it can reach. See [Network policy](docs/network-policy.md).
 
 ## Gate answers
 

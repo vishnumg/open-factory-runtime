@@ -68,9 +68,26 @@ These follow directly from the spec and are not choices:
 - **`${NAME}` in MCP server settings expands only declared secrets.**
 - **Secret values are redacted** from activity and logs (values of 6 or more
   characters).
-- **Missing capabilities fail closed**: a run with a `networkPolicy` or
-  `cloudProviders` ends as `ERROR` until egress enforcement and cloud identity
-  exist.
+- **Missing capabilities fail closed**: a run with `cloudProviders` ends as
+  `ERROR` until cloud identity exists.
+
+## Network policy
+
+See [Network policy](network-policy.md). The spec defines `{}` and the replace
+rule; these choices fill its gaps, following Warp where it has an answer:
+
+- **Platform egress** (the spec does not list it) is what Warp always allows:
+  ofr's control server, the harness's model API, the forge hosts of the run's
+  repositories, and the hosts of its URL MCP servers. `deniedHosts` cannot
+  remove them.
+- **A policy with only `deniedHosts` allows every other host** (Warp's reading).
+  Under §4's replace rule this is the only case where `deniedHosts` changes
+  anything.
+- **Blocked hosts are reported** as an `egress_blocked` activity entry, once per
+  host per run, without changing the run's state (Warp's
+  `network/egress_blocked` diagnostic).
+- **Enforcement is HTTP proxying** on a network with no route out: anything
+  that does not use the proxy fails closed.
 
 ## Repositories
 

@@ -36,6 +36,9 @@ const OFR_DIR: &str = "/ofr";
 /// value.
 pub const LOGIN_SECRETS: &[&str] = &["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"];
 
+/// Where claude reaches Anthropic's API when no `ANTHROPIC_BASE_URL` is set.
+pub const ANTHROPIC_API_HOST: &str = "api.anthropic.com";
+
 /// Passed along with a login when set, such as a proxy in front of the API.
 pub const LOGIN_SETTINGS: &[&str] = &["ANTHROPIC_BASE_URL"];
 
@@ -302,6 +305,18 @@ impl Harness for ClaudeCli {
         }]
     }
 
+    /// Anthropic's API, or the `ANTHROPIC_BASE_URL` the login sets instead.
+    fn hosts(&self, auth: &HarnessAuthValue) -> Vec<String> {
+        let base = match auth {
+            HarnessAuthValue::Environment(login) => login
+                .iter()
+                .find(|(k, _)| k == "ANTHROPIC_BASE_URL")
+                .and_then(|(_, v)| ofr_core::egress::url_host(v)),
+            HarnessAuthValue::Secret(_) => None,
+        };
+        vec![base.unwrap_or_else(|| ANTHROPIC_API_HOST.to_string())]
+    }
+
     async fn start(&self, s: HarnessSession) -> anyhow::Result<Box<dyn Session>> {
         let user = s.user.name.as_str();
         let sandbox = s.sandbox.as_ref();
@@ -347,6 +362,9 @@ impl Harness for ClaudeCli {
         let mut env = vec![
             ("HOME".to_string(), s.user.home.clone()),
             ("DISABLE_AUTOUPDATER".to_string(), "1".to_string()),
+            // No telemetry or error reporting: a run reaches only its model
+            // provider, so a networkPolicy needs no Anthropic hosts but the API.
+            ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC".to_string(), "1".to_string()),
             // spawn_worker waits for a whole child run.
             ("MCP_TOOL_TIMEOUT".to_string(), "86400000".to_string()),
         ];

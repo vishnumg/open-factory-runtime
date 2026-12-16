@@ -29,6 +29,7 @@ mod control;
 mod conversation;
 pub mod egress;
 mod files;
+pub mod identity;
 pub mod ingress;
 mod journal;
 mod runtime;

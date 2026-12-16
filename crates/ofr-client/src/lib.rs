@@ -366,6 +366,12 @@ impl Client {
             .await
     }
 
+    /// `GET /v1/factories/{f}/identity`
+    pub async fn factory_identity(&self, name: &str) -> Result<ofr_types::IdentityView> {
+        self.call(Method::GET, &format!("/v1/factories/{}/identity", encode(name)), None)
+            .await
+    }
+
     /// `GET /v1/system`
     pub async fn system(&self) -> Result<SystemView> {
         self.call(Method::GET, "/v1/system", None).await

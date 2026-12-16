@@ -68,8 +68,8 @@ These follow directly from the spec and are not choices:
 - **`${NAME}` in MCP server settings expands only declared secrets.**
 - **Secret values are redacted** from activity and logs (values of 6 or more
   characters).
-- **Missing capabilities fail closed**: a run with `cloudProviders` ends as
-  `ERROR` until cloud identity exists.
+- **Cloud identity fails closed**: a run with `cloudProviders` ends as `ERROR`
+  when `ofrd` has no HTTPS issuer URL.
 
 ## Network policy
 
@@ -96,6 +96,21 @@ rule; these choices fill its gaps, following Warp where it has an answer:
   "secret name holding registry credentials".
 - **What the runner cannot provide fails closed**: macOS and Windows runners,
   another architecture than the host's, and `computerUse` end as `ERROR`.
+
+## Cloud identity
+
+See [Cloud identity](cloud-identity.md). The spec names the fields only ("cloud
+provider identity federation used by worker runs"); these choices follow Warp:
+
+- **ofrd is the OIDC issuer**, at `<ingress_url>/oidc`, one per `ofrd`. Tokens
+  are RS256, valid for one hour, refreshed every 30 minutes.
+- **The subject is `factory:<factory>:worker:<worker>`**, so a trust policy can
+  admit one worker of one factory.
+- **Runs get Warp's variables**: `AWS_ROLE_ARN`, `AWS_WEB_IDENTITY_TOKEN_FILE`
+  and `AWS_ROLE_SESSION_NAME` for AWS; `GOOGLE_APPLICATION_CREDENTIALS` and
+  `CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE` for GCP, pointing at an
+  `external_account` credential file that reads the token file.
+- **Token exchange hosts are platform egress** under a network policy.
 
 ## Repositories
 

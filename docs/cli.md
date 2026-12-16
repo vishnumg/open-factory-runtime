@@ -140,6 +140,16 @@ Stops a task and every run in it.
 It takes `-f DIR` or `--factory NAME` to choose the factory. See
 [Secrets](ofrd.md#secrets).
 
+## Cloud identity
+
+| Command | Description |
+| --- | --- |
+| `ofr identity` | Prints ofrd's OIDC issuer URL, each worker's token subject, an AWS trust policy and the `gcloud` command for GCP, for the providers the factory's `cloudProviders` declares. |
+| `ofr identity --jwks` | Prints only the issuer's public keys, to upload to GCP when it cannot reach the issuer. |
+
+It takes `-f DIR` or `--factory NAME` to choose the factory. See
+[Cloud identity](cloud-identity.md).
+
 ## Automations
 
 | Command | Description |

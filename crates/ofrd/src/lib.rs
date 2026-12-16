@@ -64,6 +64,8 @@ pub async fn runtime(config: &Config) -> anyhow::Result<Runtime> {
             .conversation_end_days
             .map(|d| std::time::Duration::from_secs(d * 24 * 3600))
             .unwrap_or(defaults.conversation_end),
+        identity_key: Some(data.join("oidc-signing-key.der")),
+        ingress_url: config.ingress_base_url(),
     };
     Runtime::start(
         Adapters {

@@ -37,6 +37,7 @@ pub fn router(rt: Runtime, system: SystemView) -> Router {
         )
         .route("/v1/factories/{f}/secrets", get(factory_secrets))
         .route("/v1/factories/{f}/config", get(factory_config))
+        .route("/v1/factories/{f}/identity", get(factory_identity))
         .route("/v1/factories/{f}/tasks", post(submit))
         .route(
             "/v1/factories/{f}/automations",
@@ -185,6 +186,10 @@ async fn change_factory(
 
 async fn factory_secrets(State(rt): State<Runtime>, Path(f): Path<String>) -> ApiResult<Vec<SecretStatus>> {
     Ok(Json(rt.factory_secrets(&f).await?))
+}
+
+async fn factory_identity(State(rt): State<Runtime>, Path(f): Path<String>) -> ApiResult<ofr_types::IdentityView> {
+    Ok(Json(rt.factory_identity(&f)?))
 }
 
 async fn factory_config(State(rt): State<Runtime>, Path(f): Path<String>) -> ApiResult<ofr_types::FactoryConfig> {

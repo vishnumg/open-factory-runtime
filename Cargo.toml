@@ -41,6 +41,7 @@ ofrd = { path = "crates/ofrd", version = "0.1.0" }
 anyhow = "1.0.105"
 async-trait = "0.1.92"
 axum = "0.8.9"
+aws-lc-rs = "1.20.0"
 axum-server = { version = "0.9.2", features = ["tls-rustls"] }
 base64 = "0.22.1"
 bollard = "0.22.0"

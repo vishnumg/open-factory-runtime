@@ -199,6 +199,29 @@ impl Runtime {
         Ok(removed.view.clone())
     }
 
+    /// What AWS and GCP need to trust the factory's runs.
+    pub fn factory_identity(&self, name: &str) -> Result<ofr_types::IdentityView, RuntimeError> {
+        let loaded = self.loaded(name)?;
+        let m = loaded.factory.manifest();
+        let issuer = self.inner.issuer.as_ref();
+        let mut subjects: Vec<String> = loaded
+            .factory
+            .resolve()
+            .workers
+            .keys()
+            .map(|w| crate::identity::subject(name, w))
+            .collect();
+        subjects.sort();
+        let p = m.cloud_providers.as_ref();
+        Ok(ofr_types::IdentityView {
+            issuer: issuer.and_then(|i| i.url()).map(String::from),
+            jwks: issuer.map(|i| i.jwks()).unwrap_or(serde_json::json!({"keys": []})),
+            subjects,
+            aws_role_arn: p.and_then(|p| p.aws.as_ref()).map(|a| a.role_arn.clone()),
+            gcp_audience: p.and_then(|p| p.gcp.as_ref()).map(crate::identity::gcp_audience),
+        })
+    }
+
     /// Every secret the factory's runs read: those factory.yaml declares, the
     /// logins of the harnesses its workers use, and the clone tokens of the
     /// forges its repositories are on. Whether each has a value and where

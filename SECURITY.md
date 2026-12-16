@@ -46,8 +46,8 @@ The `/v1` API is served on TCP only when `api_listen` is set, like dockerd's
 ## Webhook ingress
 
 The ingress listener is off unless `ingress_listen` is set. It is a separate TCP
-listener that serves only `POST /hooks/...`, so nothing on it reaches the `/v1`
-API.
+listener that serves only `POST /hooks/...` and the public OIDC documents under
+`/oidc`, so nothing on it reaches the `/v1` API.
 
 - Every delivery is authenticated before its body is read: a bearer token or URL
   token compared in constant time, or an HMAC-SHA256 signature (`github`;
@@ -132,6 +132,17 @@ never decrypts traffic, so it judges HTTPS by the host named in `CONNECT`.
 A run without a policy has the container's normal network access, as §5.1
 requires. Give workers that hold secrets a policy, since an agent can send what
 it was given to any host it can reach. See [Network policy](docs/network-policy.md).
+
+## Cloud identity
+
+- `ofrd` signs each run's cloud identity tokens with a key it keeps at
+  `<data_dir>/oidc-signing-key.der`, owner-only. Anyone with that key can mint
+  tokens your cloud trust policies accept: protect the data directory, and
+  delete the key to revoke every token (a new one is made at the next start).
+- Tokens last one hour and name their factory and worker in `sub`. Trust
+  policies must match on it, because one `ofrd` issues tokens for every factory
+  it hosts.
+- A run can read its own token, as with any credential it is given.
 
 ## Gate answers
 

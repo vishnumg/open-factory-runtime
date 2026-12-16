@@ -165,6 +165,16 @@ enum Command {
     /// A factory's automations (§5.4): list them, or fire one now.
     #[command(subcommand)]
     Automation(AutomationCommand),
+    /// What AWS and GCP need to trust a factory's runs (`cloudProviders`):
+    /// ofrd's issuer URL, each worker's token subject, a ready-to-paste AWS
+    /// trust policy and the gcloud command for GCP.
+    Identity {
+        #[command(flatten)]
+        which: Which,
+        /// Print only the issuer's public keys (a JWK set), to upload to GCP.
+        #[arg(long)]
+        jwks: bool,
+    },
     /// Recent webhook deliveries to a factory, newest first: what arrived,
     /// whether it was refused or a duplicate, and which tasks it started.
     Deliveries {
@@ -338,6 +348,9 @@ fn main() -> ExitCode {
                             },
                         )
                         .await
+                    }
+                    Command::Identity { which, jwks } => {
+                        daemon::identity(&ctx, which.factory.as_deref(), which.dir.as_deref(), *jwks).await
                     }
                     Command::Deliveries { which, limit } => {
                         daemon::deliveries(&ctx, which.factory.as_deref(), which.dir.as_deref(), *limit).await

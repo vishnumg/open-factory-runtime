@@ -90,7 +90,7 @@ See [Secrets](#secrets).
 
 | Key | Default | Description |
 | --- | --- | --- |
-| `ingress_listen` | Off | Where the ingress listener accepts webhook deliveries (§5.6). It serves only `POST /hooks/...`, never `/v1`. |
+| `ingress_listen` | Off | Where the ingress listener accepts webhook deliveries (§5.6). It serves only `POST /hooks/...` and the public OIDC documents under `/oidc` for [cloud identity](cloud-identity.md), never `/v1`. |
 | `ingress_url` | `http://` + `ingress_listen` | The public base URL senders use, such as a tunnel's URL |
 
 See [Automations and webhooks](automations.md#receiving-deliveries).
@@ -193,7 +193,7 @@ ofrd-service restart                # after any secret or ofrd.toml change; wait
 
 | Command | What it does |
 | --- | --- |
-| `install [--ofrd PATH] [--config PATH]` | Write `~/.config/systemd/user/ofrd.service` and start it. `--ofrd` defaults to `ofrd` on `PATH`, else `target/release/ofrd` in the checkout. Refuses while another `ofrd` runs outside the service. |
+| `install [--ofrd PATH] [--config PATH]` | Write `~/.config/systemd/user/ofrd.service` and start it. `--ofrd` defaults to `target/release/ofrd` in the script's checkout, else `ofrd` on `PATH`. Refuses while another `ofrd` runs outside the service. |
 | `start`, `stop`, `restart`, `status` | `systemctl --user` on the service; `start` and `restart` wait until `ofr ps` answers. |
 | `logs` | Follow `ofrd`'s log (`journalctl --user -u ofrd -f`). |
 | `secret set NAME [VALUE]` | Write `NAME` to the env file. Without `VALUE` it asks, or reads standard input. |

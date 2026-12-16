@@ -44,6 +44,11 @@ pub struct RuntimeConfig {
     pub conversation_sleep: std::time::Duration,
     /// How long a conversation waits for your message before it ends.
     pub conversation_end: std::time::Duration,
+    /// Where ofrd keeps its OIDC signing key for cloud identity, created on
+    /// first start. `None` turns cloud identity off.
+    pub identity_key: Option<PathBuf>,
+    /// The ingress's public URL. The OIDC issuer is `<ingress_url>/oidc`.
+    pub ingress_url: Option<String>,
 }
 
 impl Default for RuntimeConfig {
@@ -55,6 +60,8 @@ impl Default for RuntimeConfig {
             control_host: None,
             conversation_sleep: std::time::Duration::from_secs(30 * 60),
             conversation_end: std::time::Duration::from_secs(7 * 24 * 3600),
+            identity_key: None,
+            ingress_url: None,
         }
     }
 }
@@ -241,6 +248,10 @@ pub(crate) struct Inner {
     pub adapters: Adapters,
     pub(crate) config: RuntimeConfig,
     pub(crate) control: Arc<ControlServer>,
+    /// ofrd's OIDC issuer, for cloud identity.
+    pub(crate) issuer: Option<Arc<crate::identity::Issuer>>,
+    /// The tasks keeping each run's identity tokens fresh.
+    refreshers: Mutex<HashMap<RunId, tokio::task::JoinHandle<()>>>,
     pub factories: RwLock<HashMap<String, Arc<LoadedFactory>>>,
     /// Schedules by factory, automation and schedule name, with their next fire.
     pub schedules: Mutex<HashMap<crate::automations::ScheduleKey, crate::automations::ScheduleState>>,
@@ -311,11 +322,20 @@ impl Runtime {
             tracing::warn!(error = %format!("{e:#}"), "could not clean up old sandboxes");
         }
 
+        let issuer = match &config.identity_key {
+            Some(path) => Some(Arc::new(crate::identity::Issuer::load_or_create(
+                path,
+                config.ingress_url.clone(),
+            )?)),
+            None => None,
+        };
         let (bus, _) = broadcast::channel(4096);
         let inner = Arc::new_cyclic(|me| Inner {
             adapters,
             config,
             control,
+            issuer,
+            refreshers: Mutex::new(HashMap::new()),
             factories: RwLock::new(HashMap::new()),
             schedules: Mutex::new(HashMap::new()),
             schedule_wake: tokio::sync::Notify::new(),
@@ -374,6 +394,21 @@ impl Runtime {
 
     /// Stop at once, as if the process had died: nothing more is recorded, and
     /// every task is left for the next ofrd to recover.
+    /// The OIDC discovery document, when ofrd is an issuer with a URL.
+    pub fn oidc_discovery(&self) -> Option<Value> {
+        self.inner.issuer.as_ref()?.discovery()
+    }
+
+    /// The issuer's public keys.
+    pub fn oidc_jwks(&self) -> Option<Value> {
+        Some(self.inner.issuer.as_ref()?.jwks())
+    }
+
+    /// The issuer URL, when ofrd has one.
+    pub fn oidc_issuer(&self) -> Option<String> {
+        self.inner.issuer.as_ref()?.url().map(String::from)
+    }
+
     pub fn halt(&self) {
         let tasks: Vec<_> = self.inner.tasks.lock().unwrap().drain().map(|(_, t)| t).collect();
         for t in tasks {
@@ -1545,7 +1580,7 @@ impl Live {
         let home = self.home.clone()?;
         let session = self.session.take()?;
         session.close().await;
-        inner.control.close(self.run.id);
+        close_endpoints(inner, self.run.id);
         ctx.sandboxes.lock().unwrap().retain(|s| s.id() != home.sandbox);
         // Removed with the task's other sandboxes if the task ends asleep.
         ctx.journal_sandboxes.lock().unwrap().push(home.sandbox.clone());
@@ -1819,7 +1854,7 @@ pub(crate) async fn close_run(
     {
         return stored;
     }
-    inner.control.close(live.run.id);
+    close_endpoints(inner, live.run.id);
     let interrupted = matches!(&outcome, Err(stop) if stop.reason == INTERRUPTED);
     if let Some(session) = live.session.take() {
         // A cut-off turn is not waited for: removing its sandbox ends it.
@@ -2059,6 +2094,9 @@ fn sandbox_network(inner: &Arc<Inner>, ctx: &Arc<TaskCtx>, run: &RunView, spec: 
         };
     };
     let mut platform = c.harness.hosts(&c.auth);
+    if let Some(p) = &spec.cloud_providers {
+        platform.extend(crate::identity::run_identity(p, &run.id.short()).hosts);
+    }
     let mut repos = spec.repositories.clone();
     repos.extend(ctx.launch_repos.iter().cloned());
     for r in &repos {
@@ -2090,6 +2128,82 @@ fn sandbox_network(inner: &Arc<Inner>, ctx: &Arc<TaskCtx>, run: &RunView, spec: 
         egress: Some(egress),
         host_services,
     }
+}
+
+/// Close a run's control endpoint and stop refreshing its identity tokens.
+fn close_endpoints(inner: &Inner, run: RunId) {
+    inner.control.close(run);
+    if let Some(h) = inner.refreshers.lock().unwrap().remove(&run) {
+        h.abort();
+    }
+}
+
+/// Write a run's cloud identity files and keep its tokens fresh until the
+/// run's endpoints close (ofr's choice: refreshed at half their lifetime, as
+/// Kubernetes refreshes projected service-account tokens).
+async fn start_identity(
+    inner: &Arc<Inner>,
+    ctx: &Arc<TaskCtx>,
+    run: &RunView,
+    providers: &ofr_ofs::model::CloudProviders,
+    sandbox: Arc<dyn Sandbox>,
+    user: &AgentUser,
+) -> Result<(), Stop> {
+    let Some(issuer) = inner.issuer.clone() else {
+        return Err(Stop::error(
+            "this run asks for cloud identity, and ofrd has no OIDC issuer",
+        ));
+    };
+    let id = crate::identity::run_identity(providers, &run.id.short());
+    let claims = crate::identity::RunClaims {
+        factory: ctx.factory.view.name.clone(),
+        worker: run.worker.clone(),
+        task: ctx.id.to_string(),
+        run: run.id.to_string(),
+    };
+    let owner = user.name.clone();
+    for (path, contents) in &id.files {
+        sandbox
+            .write_file(path, contents.as_bytes(), 0o600, Some(&owner))
+            .await
+            .map_err(|e| Stop::error(format!("could not write {path}: {e:#}")))?;
+    }
+    let write_tokens = {
+        let sandbox = sandbox.clone();
+        let tokens = id.tokens.clone();
+        move || {
+            let sandbox = sandbox.clone();
+            let tokens = tokens.clone();
+            let issuer = issuer.clone();
+            let claims = claims.clone();
+            let owner = owner.clone();
+            async move {
+                for t in &tokens {
+                    let token = issuer.token(&claims, &t.audience)?;
+                    sandbox
+                        .write_file(&t.path, token.as_bytes(), 0o600, Some(&owner))
+                        .await?;
+                }
+                anyhow::Ok(())
+            }
+        }
+    };
+    write_tokens()
+        .await
+        .map_err(|e| Stop::error(format!("could not write the run's identity token: {e:#}")))?;
+    let run_id = run.id;
+    let refresh = tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(crate::identity::TOKEN_LIFETIME / 2).await;
+            if let Err(e) = write_tokens().await {
+                tracing::warn!(run = %run_id, error = %format!("{e:#}"), "could not refresh a run's identity token");
+            }
+        }
+    });
+    if let Some(old) = inner.refreshers.lock().unwrap().insert(run.id, refresh) {
+        old.abort();
+    }
+    Ok(())
 }
 
 /// Reattach a run's sandbox after a restart and resume its harness session.
@@ -2130,9 +2244,17 @@ async fn prepare(
     // What this phase cannot provide yet fails closed, or is said out loud.
     let c = creds(inner, ctx, run, spec).await?;
     if spec.cloud_providers.is_some() {
-        return Err(Stop::error(
-            "this run asks for cloud identity (cloudProviders), which ofr provides from phase 4",
-        ));
+        let ok = inner
+            .issuer
+            .as_ref()
+            .and_then(|i| i.url())
+            .is_some_and(|u| u.starts_with("https://"));
+        if !ok {
+            return Err(Stop::error(
+                "this run asks for cloud identity (cloudProviders), and ofrd has no HTTPS issuer URL: \
+                 set ingress_listen and an https:// ingress_url in ofrd.toml (see docs/cloud-identity.md)",
+            ));
+        }
     }
     // The forge for each repository the run spec lists (§5.1).
     let mut checkouts: Vec<(String, String, Arc<dyn Forge>)> = vec![];
@@ -2190,7 +2312,13 @@ async fn prepare(
             .clone()
             .unwrap_or_else(|| inner.config.default_shape.clone()),
         spec: runner_spec.clone(),
-        env: c.env.clone(),
+        env: {
+            let mut env = c.env.clone();
+            if let Some(p) = &spec.cloud_providers {
+                env.extend(crate::identity::run_identity(p, &run.id.short()).env);
+            }
+            env
+        },
         mounts: {
             let mut m = c.harness.mounts();
             for (_, _, forge) in &checkouts {
@@ -2305,6 +2433,9 @@ async fn start_session(
     resume: bool,
 ) -> Result<Box<dyn Session>, Stop> {
     let run_id = run.id;
+    if let Some(p) = &spec.cloud_providers {
+        start_identity(inner, ctx, run, p, sandbox.clone(), &user).await?;
+    }
     let mut mcp_servers = c.mcp_servers;
     // The control server, under its reserved name.
     let entry = inner.control.open(

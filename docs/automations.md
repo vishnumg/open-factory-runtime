@@ -80,9 +80,8 @@ $ ofr deliveries
 ## Receiving deliveries
 
 Webhook deliveries reach `ofrd` on its ingress listener, which is off until
-`ingress_listen` is set in [ofrd.toml](ofrd.md#webhook-ingress). On a laptop, put
-a tunnel such as `cloudflared`, smee.io or Tailscale Funnel in front of it, and
-set `ingress_url` to its public URL.
+`ingress_listen` is set in [ofrd.toml](ofrd.md#webhook-ingress). Senders need a
+public address for it: see [Exposing the ingress](public-ingress.md).
 
 | Source | URL |
 | --- | --- |

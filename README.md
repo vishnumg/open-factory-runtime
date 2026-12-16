@@ -119,6 +119,7 @@ pauses at each gate for your answer. See [Running tasks](docs/running-tasks.md).
 | [Running tasks](docs/running-tasks.md) | Tasks and runs, blueprints, gates, conversations with the foreman, restarts |
 | [Automations and webhooks](docs/automations.md) | Schedules, custom webhooks, GitHub events, ingress setup |
 | [Slack](docs/slack.md) | Starting and answering tasks from Slack, app manifest |
+| [Exposing the ingress](docs/public-ingress.md) | Giving Slack and GitHub a public address: a reverse proxy on a server, or a tunnel (cloudflared, ngrok, Tailscale Funnel) on a laptop |
 | [Daemon configuration](docs/ofrd.md) | `ofrd.toml`, the TCP listener, logs, the factory change API |
 | [Spec conformance](docs/spec-conformance.md) | Spec version, vendored schemas, and every choice ofr makes where the spec is silent |
 | [Security](SECURITY.md) | Threat model, sandboxing, secrets, and how to report a vulnerability |
@@ -144,7 +145,7 @@ ofr (CLI) ──► ofr-client ──► ofrd (/v1 API, webhook ingress)
 | `ofr-ofs` | Spec library: load, validate, resolve, and the starter factory |
 | `ofr-types` | The `/v1` API contract: ids, run states, activity, request and response bodies |
 | `ofr-core` | Tasks, runs, the blueprint walk, the per-run MCP control server, automations, restart recovery, adapter traits |
-| `ofr-store-sqlite`, `ofr-secrets-env`, `ofr-secrets-local`, `ofr-runner-docker`, `ofr-harness-claude-cli`, `ofr-forge-github`, `ofr-integration-slack` | The first adapters |
+| `ofr-store-sqlite`, `ofr-secrets-env`, `ofr-runner-docker`, `ofr-harness-claude-cli`, `ofr-forge-github`, `ofr-integration-slack` | The first adapters |
 | `ofrd` | The daemon |
 | `ofr-client` | The `/v1` client |
 | `ofr` | The command line |

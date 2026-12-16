@@ -19,9 +19,6 @@ use sha2::{Digest, Sha256};
 use crate::journal::FACTORY_ENTRIES;
 use crate::runtime::{DEFAULT_FORGE, Runtime, RuntimeError};
 
-/// The largest secret value ofrd stores.
-pub const MAX_SECRET_BYTES: usize = 64 * 1024;
-
 /// The largest file a change may write.
 pub const MAX_FILE_BYTES: usize = 1024 * 1024;
 
@@ -194,7 +191,6 @@ impl Runtime {
                 )));
             }
             self.inner.adapters.store.delete_factory(name)?;
-            self.inner.adapters.secrets.forget(name)?;
             factories.remove(name).expect("checked above")
         };
         self.inner.prune_copies();
@@ -250,36 +246,6 @@ impl Runtime {
                 }
             })
             .collect())
-    }
-
-    /// Store a value for one of the factory's secrets, or remove the stored
-    /// value (`None`). Only names [`Runtime::factory_secrets`] lists are taken.
-    pub fn set_secret(&self, factory: &str, name: &str, value: Option<&str>) -> Result<SecretStatus, RuntimeError> {
-        let known = self.factory_secrets(factory)?;
-        let Some(status) = known.into_iter().find(|s| s.name == name) else {
-            return Err(RuntimeError::Invalid(format!(
-                "factory `{factory}` does not use a secret named `{name}`; declare it in factory.yaml's `secrets` first"
-            )));
-        };
-        if let Some(v) = value {
-            if v.is_empty() {
-                return Err(RuntimeError::Invalid("a secret's value cannot be empty".into()));
-            }
-            if v.len() > MAX_SECRET_BYTES {
-                return Err(RuntimeError::Invalid(format!(
-                    "a secret's value can be at most {} KB",
-                    MAX_SECRET_BYTES / 1024
-                )));
-            }
-        }
-        self.inner.adapters.secrets.put(factory, name, value)?;
-        let source = self.inner.adapters.secrets.source(factory, name);
-        tracing::info!(factory, secret = name, stored = value.is_some(), "secret changed");
-        Ok(SecretStatus {
-            set: source.is_some(),
-            source,
-            ..status
-        })
     }
 
     /// factory.yaml as parsed, and the resolved factory (`ofr config`).

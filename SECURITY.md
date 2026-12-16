@@ -102,12 +102,9 @@ run itself.
 
 ## Secrets
 
-- Secret values come from `ofrd`'s environment by name, or from values set for one
-  factory through the API. Those are kept in `<data_dir>/secrets/<factory>.json`,
-  readable by `ofrd`'s user only, written atomically, and deleted with the
-  factory; each factory sees only its own. The environment wins. Values are never
-  stored in the factory, the configuration file or the database, and the API
-  never returns them.
+- Secret values come from `ofrd`'s environment by name. ofr only reads them: they
+  are never stored in the factory, the configuration file or the database, and
+  the API never returns them.
 - A run receives only the secrets its resolved run spec declares (§5.1), as
   environment variables. `${NAME}` in MCP server settings expands declared secrets
   only.

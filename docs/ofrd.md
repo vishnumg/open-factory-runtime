@@ -104,38 +104,23 @@ ofr ps
 
 | Variable | Purpose |
 | --- | --- |
-| `CLAUDE_CODE_OAUTH_TOKEN` or `ANTHROPIC_API_KEY` | Claude credentials for runs, unless the harness's `auth` names a secret. Can also be set per factory; see [Secrets](#secrets) |
-| Each secret a factory declares | Read by name when a run needs it. Wins over a value set through the API |
+| `CLAUDE_CODE_OAUTH_TOKEN` or `ANTHROPIC_API_KEY` | Claude credentials for runs, unless the harness's `auth` names a secret |
+| Each secret a factory declares | Read by name when a run needs it; never stored |
 | The variable named by `api_token_secret` | The TCP listener's bearer token |
 | `RUST_LOG` | Log level |
 
 ## Secrets
 
-A run reads each secret it needs for its factory: those `factory.yaml` declares,
-the harness login (`CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY`) and the clone
-token named by `forges.github.token_secret`. A value comes from one of two places,
-checked in order:
+ofr reads secrets; it does not keep them. A run reads each secret it needs for its
+factory from the secrets adapter: those `factory.yaml` declares, the harness login
+(`CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN`; any one
+is enough) and the clone token named by `forges.github.token_secret`. The first
+adapter reads `ofrd`'s environment. Set values where `ofrd` starts, or with a tool
+that injects them, such as `varlock run -- ofrd`, then restart `ofrd`.
 
-1. `ofrd`'s environment, shared by every factory.
-2. A value set for that factory through the API, kept in
-   `<data_dir>/secrets/<factory>.json` (mode 0600, in a 0700 directory). Other
-   factories never see it, and it is deleted when the factory is removed.
-
-```sh
-ofr secret ls --factory ofr-dev
-printf %s "$TOKEN" | ofr secret set SLACK_BOT_TOKEN --factory ofr-dev
-ofr secret rm SLACK_BOT_TOKEN --factory ofr-dev
-```
-
-- `GET /v1/factories/{f}/secrets` lists every secret the factory's runs need, with
-  its role (`declared`, `harnessLogin`, `cloneToken`) and source (`environment`,
-  `stored`, or none). Values are never returned.
-- `PUT /v1/factories/{f}/secrets/{name}` with `{"value": "..."}` stores a value;
-  `DELETE` removes it. Names the factory does not use are refused, so declare a
-  secret in `factory.yaml` first.
-
-The local store is the first writable secrets adapter. A deployment across several
-hosts would put a shared store, such as a vault, in the same slot.
+`ofr secret ls` and `GET /v1/factories/{f}/secrets` list every secret the
+factory's runs need, with its role (`declared`, `harnessLogin`, `cloneToken`) and
+its source when it has a value. Values are never returned.
 
 ## Reaching ofrd from outside
 
@@ -143,7 +128,7 @@ hosts would put a shared store, such as a vault, in the same slot.
 use (`ingressUrl`), and `ingressLocalOnly` when that URL names this machine only.
 Services such as Slack and GitHub cannot deliver to a loopback URL: set
 `ingress_url` to a public HTTPS URL that forwards to `ingress_listen`, such as a
-reverse proxy or a tunnel.
+reverse proxy or a tunnel; see [Exposing the ingress](public-ingress.md).
 
 ## Changing factories through the API
 

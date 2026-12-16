@@ -29,7 +29,6 @@ ofr-core.workspace = true
 ofr-harness-claude-cli.workspace = true
 ofr-runner-docker.workspace = true
 ofr-secrets-env.workspace = true
-ofr-secrets-local.workspace = true
 ofr-store-sqlite.workspace = true
 ofr-types.workspace = true
 ofrd.workspace = true

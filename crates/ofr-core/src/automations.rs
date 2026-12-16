@@ -307,9 +307,16 @@ impl Runtime {
             return refuse(d, 413, format!("the body is larger than {} KB", MAX_BODY / 1024));
         }
         // Authentication comes before anything reads the body (Warp's order).
-        let Some(secret) = self.inner.adapters.secrets.get(&req.factory, &secret_name) else {
-            tracing::warn!(factory = %req.factory, secret = %secret_name, "a delivery arrived, but its secret has no value");
-            return refuse(d, 401, format!("ofrd has no value for the secret `{secret_name}`"));
+        let secret = match self.inner.adapters.secrets.get(&req.factory, &secret_name).await {
+            Ok(Some(secret)) => secret,
+            Ok(None) => {
+                tracing::warn!(factory = %req.factory, secret = %secret_name, "a delivery arrived, but its secret has no value");
+                return refuse(d, 401, format!("ofrd has no value for the secret `{secret_name}`"));
+            }
+            Err(e) => {
+                tracing::warn!(factory = %req.factory, secret = %secret_name, error = %format!("{e:#}"), "a delivery arrived, but its secret could not be read");
+                return refuse(d, 503, format!("ofrd could not read the secret `{secret_name}`"));
+            }
         };
         let auth = match (&req.source, scheme.as_deref()) {
             (Source::Webhook(name), _) => ingress::authenticate(
@@ -444,7 +451,9 @@ impl Runtime {
             return ev;
         };
         let integration = self.inner.adapters.integrations.get(&thread.integration).cloned();
-        let token = self.inner.adapters.secrets.get(&loaded.view.name, SLACK_BOT_TOKEN);
+        let token =
+            crate::adapters::secret_or_none(self.inner.adapters.secrets.as_ref(), &loaded.view.name, SLACK_BOT_TOKEN)
+                .await;
         let (Some(integration), Some(token)) = (integration, token) else {
             return ev;
         };
@@ -506,8 +515,13 @@ impl Runtime {
                     ));
                 }
                 if let (Some(integration), false) = (integration, names.is_empty()) {
-                    let token = triggers::token_secret(&t.provider)
-                        .and_then(|s| self.inner.adapters.secrets.get(&f.manifest().name, s));
+                    let token = match triggers::token_secret(&t.provider) {
+                        Some(s) => {
+                            crate::adapters::secret_or_none(self.inner.adapters.secrets.as_ref(), &f.manifest().name, s)
+                                .await
+                        }
+                        None => None,
+                    };
                     for (key, lookup, n) in &names {
                         if found.contains_key(&(*lookup, n.clone())) {
                             continue;

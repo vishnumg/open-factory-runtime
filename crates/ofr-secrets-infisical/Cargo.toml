@@ -1,0 +1,22 @@
+[package]
+name = "ofr-secrets-infisical"
+description = "ofr's Infisical secret provider: reads a factory's secrets from an Infisical project with a machine identity"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+ofr-core.workspace = true
+ofr-types.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+axum.workspace = true

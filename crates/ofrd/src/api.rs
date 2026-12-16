@@ -184,7 +184,7 @@ async fn change_factory(
 }
 
 async fn factory_secrets(State(rt): State<Runtime>, Path(f): Path<String>) -> ApiResult<Vec<SecretStatus>> {
-    Ok(Json(rt.factory_secrets(&f)?))
+    Ok(Json(rt.factory_secrets(&f).await?))
 }
 
 async fn factory_config(State(rt): State<Runtime>, Path(f): Path<String>) -> ApiResult<ofr_types::FactoryConfig> {

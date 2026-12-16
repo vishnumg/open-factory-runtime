@@ -7,7 +7,9 @@
 
 use std::collections::HashMap;
 
+use async_trait::async_trait;
 use ofr_core::Secrets;
+use ofr_types::SecretSource;
 
 /// Reads secrets from the process environment, or from a fixed map in tests.
 #[derive(Debug, Default)]
@@ -27,13 +29,25 @@ impl EnvSecrets {
     }
 }
 
-impl Secrets for EnvSecrets {
-    fn get(&self, _factory: &str, name: &str) -> Option<String> {
+impl EnvSecrets {
+    /// The value of `name`; an empty value counts as missing.
+    pub fn value(&self, name: &str) -> Option<String> {
         match &self.fixed {
             Some(m) => m.get(name).cloned(),
             None => std::env::var(name).ok(),
         }
         .filter(|v| !v.is_empty())
+    }
+}
+
+#[async_trait]
+impl Secrets for EnvSecrets {
+    async fn get(&self, _factory: &str, name: &str) -> anyhow::Result<Option<String>> {
+        Ok(self.value(name))
+    }
+
+    async fn source(&self, _factory: &str, name: &str) -> anyhow::Result<Option<SecretSource>> {
+        Ok(self.value(name).map(|_| SecretSource::Environment))
     }
 }
 
@@ -44,8 +58,8 @@ mod tests {
     #[test]
     fn empty_values_count_as_missing() {
         let s = EnvSecrets::from_map(HashMap::from([("A".into(), "x".into()), ("B".into(), String::new())]));
-        assert_eq!(s.get("f", "A").as_deref(), Some("x"));
-        assert_eq!(s.get("f", "B"), None);
-        assert_eq!(s.get("f", "C"), None);
+        assert_eq!(s.value("A").as_deref(), Some("x"));
+        assert_eq!(s.value("B"), None);
+        assert_eq!(s.value("C"), None);
     }
 }

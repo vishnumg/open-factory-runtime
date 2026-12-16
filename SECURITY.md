@@ -102,9 +102,13 @@ run itself.
 
 ## Secrets
 
-- Secret values come from `ofrd`'s environment by name. ofr only reads them: they
-  are never stored in the factory, the configuration file or the database, and
-  the API never returns them.
+- Secret values come by name from `ofrd`'s environment, then from Infisical when
+  `[secrets.infisical]` is set. ofr only reads them: they are never stored in the
+  factory, the configuration file or the database, and the API never returns
+  them. `ofrd` keeps a factory's Infisical values in memory for up to 15 seconds.
+- The Infisical machine identity's credentials come from `ofrd`'s environment,
+  never from the configuration file. Give the identity read access only, to the
+  project and environment `ofrd` uses.
 - A run receives only the secrets its resolved run spec declares (§5.1), as
   environment variables. `${NAME}` in MCP server settings expands declared secrets
   only.

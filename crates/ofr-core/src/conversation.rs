@@ -61,7 +61,7 @@ impl Outbox {
         let at = thread.clone();
         tokio::spawn(async move {
             while let Some(out) = rx.recv().await {
-                let Some(token) = secrets.get(&factory, secret) else {
+                let Some(token) = crate::adapters::secret_or_none(secrets.as_ref(), &factory, secret).await else {
                     tracing::warn!(task = %task, secret, "cannot post to the task's thread: the secret has no value");
                     continue;
                 };

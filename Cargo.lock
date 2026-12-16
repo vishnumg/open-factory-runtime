@@ -1688,7 +1688,26 @@ dependencies = [
 name = "ofr-secrets-env"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
+ "async-trait",
  "ofr-core",
+ "ofr-types",
+]
+
+[[package]]
+name = "ofr-secrets-infisical"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum",
+ "ofr-core",
+ "ofr-types",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -1720,6 +1739,7 @@ name = "ofrd"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "axum",
  "axum-server",
  "clap",
@@ -1732,6 +1752,7 @@ dependencies = [
  "ofr-ofs",
  "ofr-runner-docker",
  "ofr-secrets-env",
+ "ofr-secrets-infisical",
  "ofr-store-sqlite",
  "ofr-types",
  "rcgen",

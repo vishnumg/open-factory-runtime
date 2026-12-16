@@ -176,7 +176,7 @@ async fn your_turn(inner: &Arc<Inner>, ctx: &Arc<TaskCtx>, live: &mut Live) -> R
                 }
                 if awake {
                     emit(inner, ctx, Some(live.run.id), ActivityKind::Notice {
-                        message: "nobody has written for a while, so the sandboxes sleep; your next message wakes the foreman's".into(),
+                        message: "nobody has written for a while, so the sandbox sleeps, with the finished runs' sandboxes; your next message wakes it".into(),
                     });
                 }
             }

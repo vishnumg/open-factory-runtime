@@ -33,7 +33,7 @@ pub struct Ctx {
 impl Ctx {
     pub(crate) fn fail(&self, message: &str) -> u8 {
         if self.json {
-            println!("{}", json!({"error": message}));
+            outln!("{}", json!({"error": message}));
         } else {
             eprintln!("error: {message}");
         }
@@ -45,7 +45,7 @@ impl Ctx {
             && !body.diagnostics.is_empty()
         {
             if self.json {
-                println!("{}", json!({"error": body.error, "diagnostics": body.diagnostics}));
+                outln!("{}", json!({"error": body.error, "diagnostics": body.diagnostics}));
                 return NOT_OK;
             }
             for d in &body.diagnostics {
@@ -190,9 +190,9 @@ pub async fn run(ctx: &Ctx, args: RunArgs) -> u8 {
 async fn started(ctx: &Ctx, client: &Client, task: &TaskView, detach: bool) -> u8 {
     if detach {
         if ctx.json {
-            println!("{}", serde_json::to_string(task).unwrap());
+            outln!("{}", serde_json::to_string(task).unwrap());
         } else {
-            println!("{}", task.id.short());
+            outln!("{}", task.id.short());
             // stdout stays the bare id for scripts, like `docker run -d`.
             if std::io::stderr().is_terminal() {
                 eprintln!("follow it with: ofr attach {}", task.id.short());
@@ -220,12 +220,12 @@ pub async fn secret_ls(ctx: &Ctx, factory: Option<&str>, dir: Option<&Path>) -> 
         Err(code) => return code,
     };
     match client.factory_secrets(&name).await {
-        Ok(list) if ctx.json => println!("{}", serde_json::to_string(&list).unwrap()),
-        Ok(list) if list.is_empty() => println!("factory `{name}` needs no secrets"),
+        Ok(list) if ctx.json => outln!("{}", serde_json::to_string(&list).unwrap()),
+        Ok(list) if list.is_empty() => outln!("factory `{name}` needs no secrets"),
         Ok(list) => {
             let width = list.iter().map(|s| s.name.len()).max().unwrap_or(0);
             for s in &list {
-                println!("{:width$}  {:12}  {}", s.name, secret_source(s), secret_role(s.role));
+                outln!("{:width$}  {:12}  {}", s.name, secret_source(s), secret_role(s.role));
             }
             if let Some(e) = list.iter().find_map(|s| s.error.as_deref()) {
                 eprintln!("ofr: the secret store could not be read: {e}");
@@ -264,14 +264,14 @@ pub async fn identity(ctx: &Ctx, factory: Option<&str>, dir: Option<&Path>, jwks
         Err(e) => return ctx.api_fail(&e),
     };
     if jwks {
-        println!("{}", serde_json::to_string_pretty(&id.jwks).unwrap());
+        outln!("{}", serde_json::to_string_pretty(&id.jwks).unwrap());
         return OK;
     }
     if ctx.json {
-        println!("{}", serde_json::to_string(&id).unwrap());
+        outln!("{}", serde_json::to_string(&id).unwrap());
         return OK;
     }
-    print!("{}", identity_text(&name, &id));
+    out!("{}", identity_text(&name, &id));
     OK
 }
 
@@ -347,15 +347,15 @@ pub async fn automation_ls(ctx: &Ctx, factory: Option<&str>, dir: Option<&Path>)
     };
     match client.automations(&name).await {
         Ok(list) if ctx.json => {
-            println!("{}", serde_json::to_string(&list).unwrap());
+            outln!("{}", serde_json::to_string(&list).unwrap());
             OK
         }
         Ok(list) => {
             if list.is_empty() {
-                println!("factory `{name}` has no automations");
+                outln!("factory `{name}` has no automations");
             }
             for line in list.iter().flat_map(automation_lines) {
-                println!("{line}");
+                outln!("{line}");
             }
             OK
         }
@@ -439,15 +439,15 @@ pub async fn deliveries(ctx: &Ctx, factory: Option<&str>, dir: Option<&Path>, li
     };
     match client.deliveries(&name, limit).await {
         Ok(list) if ctx.json => {
-            println!("{}", serde_json::to_string(&list).unwrap());
+            outln!("{}", serde_json::to_string(&list).unwrap());
             OK
         }
         Ok(list) => {
             if list.is_empty() {
-                println!("no deliveries to factory `{name}` yet");
+                outln!("no deliveries to factory `{name}` yet");
             }
             for d in &list {
-                println!("{}", delivery_line(d));
+                outln!("{}", delivery_line(d));
             }
             OK
         }
@@ -494,12 +494,12 @@ pub async fn ps(ctx: &Ctx, all: bool, factory: Option<&str>, limit: usize) -> u8
     };
     match client.tasks(&query).await {
         Ok(list) if ctx.json => {
-            println!("{}", serde_json::to_string(&list).unwrap());
+            outln!("{}", serde_json::to_string(&list).unwrap());
             OK
         }
         Ok(list) => {
             if list.is_empty() {
-                println!(
+                outln!(
                     "{}",
                     if all {
                         "no tasks"
@@ -509,7 +509,7 @@ pub async fn ps(ctx: &Ctx, all: bool, factory: Option<&str>, limit: usize) -> u8
                 );
             }
             for t in &list {
-                println!("{}", task_line(t));
+                outln!("{}", task_line(t));
             }
             OK
         }
@@ -639,11 +639,11 @@ pub async fn answer(
     };
     match post_answer(&client, &task.id.to_string(), q, answer, by).await {
         Ok(q) if ctx.json => {
-            println!("{}", serde_json::to_string(&q).unwrap());
+            outln!("{}", serde_json::to_string(&q).unwrap());
             OK
         }
         Ok(q) => {
-            println!("answered {} of task {}", describe(&q), task.id.short());
+            outln!("answered {} of task {}", describe(&q), task.id.short());
             OK
         }
         Err(e) => ctx.api_fail(&e),
@@ -660,8 +660,8 @@ pub async fn say(ctx: &Ctx, id: &str, text: &str, by: Option<&str>) -> u8 {
         by: answerer(by),
     };
     match client.send_message(id, &body).await {
-        Ok(task) if ctx.json => println!("{}", serde_json::to_string(&task).unwrap()),
-        Ok(task) => println!(
+        Ok(task) if ctx.json => outln!("{}", serde_json::to_string(&task).unwrap()),
+        Ok(task) => outln!(
             "sent to the foreman of task {} (if it is working, it gets the message when its turn ends); \
              follow it with `ofr attach {}`",
             task.id.short(),
@@ -679,8 +679,8 @@ pub async fn end(ctx: &Ctx, id: &str, by: Option<&str>) -> u8 {
     };
     let body = ofr_types::EndTask { by: answerer(by) };
     match client.end_task(id, &body).await {
-        Ok(task) if ctx.json => println!("{}", serde_json::to_string(&task).unwrap()),
-        Ok(task) => println!(
+        Ok(task) if ctx.json => outln!("{}", serde_json::to_string(&task).unwrap()),
+        Ok(task) => outln!(
             "ending task {} (if the foreman is working, when its turn ends)",
             task.id.short()
         ),
@@ -697,9 +697,9 @@ pub async fn cancel(ctx: &Ctx, id: &str) -> u8 {
     match client.cancel(id).await {
         Ok(task) => {
             if ctx.json {
-                println!("{}", serde_json::to_string(&task).unwrap());
+                outln!("{}", serde_json::to_string(&task).unwrap());
             } else {
-                println!("cancelling task {}", task.id.short());
+                outln!("cancelling task {}", task.id.short());
             }
             OK
         }
@@ -716,8 +716,8 @@ pub async fn factory_add(ctx: &Ctx, dir: &Path) -> u8 {
         Ok(name) => {
             let f = client.factory(&name).await;
             match f {
-                Ok(f) if ctx.json => println!("{}", serde_json::to_string(&f).unwrap()),
-                Ok(f) => println!("added factory `{}` from {}", f.name, f.path),
+                Ok(f) if ctx.json => outln!("{}", serde_json::to_string(&f).unwrap()),
+                Ok(f) => outln!("added factory `{}` from {}", f.name, f.path),
                 Err(e) => return ctx.api_fail(&e),
             }
             OK
@@ -743,8 +743,8 @@ pub async fn factory_new(ctx: &Ctx, dir: &Path, name: Option<&str>) -> u8 {
         Err(e) => return ctx.fail(&e),
     };
     match client.new_factory(&abs.to_string_lossy(), &name).await {
-        Ok(f) if ctx.json => println!("{}", serde_json::to_string(&f).unwrap()),
-        Ok(f) => println!("created and added factory `{}` in {}", f.name, f.path),
+        Ok(f) if ctx.json => outln!("{}", serde_json::to_string(&f).unwrap()),
+        Ok(f) => outln!("created and added factory `{}` in {}", f.name, f.path),
         Err(e) => return ctx.api_fail(&e),
     }
     OK
@@ -756,8 +756,8 @@ pub async fn factory_rm(ctx: &Ctx, name: &str) -> u8 {
         Err(e) => return ctx.fail(&e),
     };
     match client.remove_factory(name).await {
-        Ok(f) if ctx.json => println!("{}", serde_json::to_string(&f).unwrap()),
-        Ok(f) => println!("removed factory `{}`; its files stay in {}", f.name, f.path),
+        Ok(f) if ctx.json => outln!("{}", serde_json::to_string(&f).unwrap()),
+        Ok(f) => outln!("removed factory `{}`; its files stay in {}", f.name, f.path),
         Err(e) => return ctx.api_fail(&e),
     }
     OK
@@ -770,15 +770,15 @@ pub async fn factory_ls(ctx: &Ctx) -> u8 {
     };
     match client.factories().await {
         Ok(list) if ctx.json => {
-            println!("{}", serde_json::to_string(&list).unwrap());
+            outln!("{}", serde_json::to_string(&list).unwrap());
             OK
         }
         Ok(list) => {
             if list.is_empty() {
-                println!("no factories; add one with `ofr factory add DIR`");
+                outln!("no factories; add one with `ofr factory add DIR`");
             }
             for f in &list {
-                println!("{}", factory_line(f));
+                outln!("{}", factory_line(f));
             }
             OK
         }
@@ -943,7 +943,7 @@ impl Printer {
 
     fn print(&mut self, a: &Activity) {
         if self.json {
-            println!("{}", serde_json::to_string(a).unwrap());
+            outln!("{}", serde_json::to_string(a).unwrap());
             return;
         }
         if let ActivityKind::RunState { worker, .. } = &a.kind
@@ -1145,13 +1145,13 @@ impl Printer {
             }
         };
         if who.is_empty() {
-            println!("{line}");
+            outln!("{line}");
         } else {
             for (i, l) in line.lines().enumerate() {
                 if i == 0 {
-                    println!("{who} {l}");
+                    outln!("{who} {l}");
                 } else {
-                    println!(
+                    outln!(
                         "{} {l}",
                         " ".repeat(self.workers.get(&a.run.unwrap()).map_or(0, |w| w.len() + 2))
                     );
@@ -1173,15 +1173,15 @@ pub async fn score(ctx: &Ctx, id: &str, run: Option<&str>, scorer: Option<&str>)
     };
     match client.score(id, &body).await {
         Ok(list) if ctx.json => {
-            println!("{}", serde_json::to_string(&list).unwrap());
+            outln!("{}", serde_json::to_string(&list).unwrap());
             OK
         }
         Ok(list) => {
             for s in &list {
-                println!("judging {} with {}", s.unit, s.scorer);
+                outln!("judging {} with {}", s.unit, s.scorer);
             }
             if let Some(s) = list.first() {
-                println!("see the results with `ofr scores --task {}`", s.task.short());
+                outln!("see the results with `ofr scores --task {}`", s.task.short());
             }
             OK
         }
@@ -1217,15 +1217,15 @@ pub async fn scores(
     };
     match result {
         Ok(list) if ctx.json => {
-            println!("{}", serde_json::to_string(&list).unwrap());
+            outln!("{}", serde_json::to_string(&list).unwrap());
             OK
         }
         Ok(list) => {
             if list.is_empty() {
-                println!("no scores");
+                outln!("no scores");
             }
             for s in &list {
-                println!("{}", score_line(s));
+                outln!("{}", score_line(s));
             }
             OK
         }

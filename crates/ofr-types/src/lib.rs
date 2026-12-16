@@ -294,6 +294,9 @@ pub enum SecretRole {
     HarnessLogin,
     /// A code forge clones private repositories with it, such as `GITHUB_TOKEN`.
     CloneToken,
+    /// A runner's `registryCredentialSecretName` (§5.5): ofrd pulls the
+    /// runner's private image with it.
+    RegistryCredential,
 }
 
 /// `GET /v1/factories/{f}/identity`: what AWS and GCP need to trust a

@@ -75,6 +75,9 @@ eliminate it.
 - The Docker socket is never mounted into a container.
 - The `claude` binary is mounted read-only.
 - Each container receives the runner's CPU and memory limits (§5.5).
+- A runner's registry credential is used by `ofrd` to pull its image and never
+  enters the sandbox. An image already on the host is not pulled again, so every
+  factory on one `ofrd` can run a private image another factory pulled.
 - A task's journal, kept to recover it after a restart, holds only what its run
   records and activity already hold: the agent's final messages, the edges and
   gates it named, and the questions put to people. Secret values are never written

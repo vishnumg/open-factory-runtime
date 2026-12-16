@@ -255,6 +255,16 @@ impl Runtime {
                 wanted.push((t.to_string(), SecretRole::CloneToken));
             }
         }
+        for r in loaded.factory.runners.values() {
+            if let Some(n) = r
+                .platform
+                .as_ref()
+                .and_then(|p| p.linux.as_ref())
+                .and_then(|l| l.registry_credential_secret_name.as_ref())
+            {
+                wanted.push((n.clone(), SecretRole::RegistryCredential));
+            }
+        }
         let mut seen = HashSet::new();
         let mut out = vec![];
         for (n, role) in wanted.into_iter().filter(|(n, _)| seen.insert(n.clone())) {

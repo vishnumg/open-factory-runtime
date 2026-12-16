@@ -246,6 +246,7 @@ fn secret_role(r: ofr_types::SecretRole) -> &'static str {
         ofr_types::SecretRole::Declared => "declared in factory.yaml",
         ofr_types::SecretRole::HarnessLogin => "harness login (any one is enough)",
         ofr_types::SecretRole::CloneToken => "clone token for private repositories",
+        ofr_types::SecretRole::RegistryCredential => "registry credential for a runner's image",
     }
 }
 

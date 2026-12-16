@@ -46,7 +46,7 @@ choice is documented in [Spec conformance](docs/spec-conformance.md).
 | Blueprints and gates | §5.3 | Implemented |
 | Automations: schedules, webhooks, GitHub, Slack | §5.4, §5.6 | Implemented |
 | Repository checkout | §5.1 | Implemented (GitHub) |
-| Runners and resource limits | §5.5 | Implemented (local Docker) |
+| Runners, resource limits and private images | §5.5 | Implemented (local Docker; Linux on the host's architecture, no computer use) |
 | Network policy enforcement | §5.1 | Implemented (local Docker) |
 | Cloud identity (`cloudProviders`) | §5.1 | Implemented (AWS, GCP; needs an HTTPS `ingress_url`) |
 | Harnesses other than `claude-code` | §4 | Planned. Factories using them validate and resolve |

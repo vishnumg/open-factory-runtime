@@ -1006,6 +1006,184 @@ async fn network_policy_survives_a_restart() {
     ofrd.stop().await;
 }
 
+/// A factory whose one runner uses `image` and the registry credential `REG`.
+fn private_image_factory(image: &str) -> tempfile::TempDir {
+    factory(&[
+        ("factory.yaml", manifest("")),
+        (
+            "runners/box.yaml",
+            format!(
+                "platform:\n  os: linux\n  linux:\n    dockerImage: {image}\n    registryCredentialSecretName: REG\n"
+            ),
+        ),
+        (
+            "workers/foreman/worker.md",
+            worker("workerRole: foreman", "You are the foreman."),
+        ),
+        (
+            "workers/helper/worker.md",
+            worker("description: helps", "You are the helper."),
+        ),
+    ])
+}
+
+async fn docker(args: &[&str]) -> std::process::Output {
+    tokio::process::Command::new("docker")
+        .args(args)
+        .output()
+        .await
+        .unwrap()
+}
+
+/// A registry on the host that needs the user `ofr` and password `ofr-pass`,
+/// holding the test image as `<registry>/ofr-private:case`, which is not in
+/// the local image cache. Returns the registry address and its container.
+async fn private_registry() -> (String, String, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    // bcrypt of `ofr-pass`.
+    std::fs::write(
+        dir.path().join("htpasswd"),
+        "ofr:$2b$05$vaQiNZ6f8oRfFgBKp8UM2.rTizPAbTb0MONzsT5RGrICpWT46VtP.\n",
+    )
+    .unwrap();
+    let mount = format!("{}:/auth:ro", dir.path().display());
+    let out = docker(&[
+        "run",
+        "-d",
+        "-p",
+        "127.0.0.1::5000",
+        "-v",
+        &mount,
+        "-e",
+        "REGISTRY_AUTH=htpasswd",
+        "-e",
+        "REGISTRY_AUTH_HTPASSWD_REALM=ofr",
+        "-e",
+        "REGISTRY_AUTH_HTPASSWD_PATH=/auth/htpasswd",
+        "registry:2",
+    ])
+    .await;
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let container = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let port = docker(&["port", &container, "5000/tcp"]).await;
+    let addr = String::from_utf8_lossy(&port.stdout)
+        .lines()
+        .next()
+        .unwrap()
+        .trim()
+        .to_string();
+    let addr = addr.replace("0.0.0.0", "127.0.0.1");
+    let config = dir.path().join("docker-config");
+    let config = config.to_str().unwrap();
+    let tag = format!("{addr}/ofr-private:case");
+    let mut ready = false;
+    for _ in 0..50 {
+        let login = tokio::process::Command::new("docker")
+            .args(["--config", config, "login", &addr, "-u", "ofr", "--password-stdin"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut login = login;
+        use tokio::io::AsyncWriteExt;
+        login.stdin.take().unwrap().write_all(b"ofr-pass").await.unwrap();
+        if login.wait().await.unwrap().success() {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert!(ready, "could not log in to the test registry");
+    assert!(docker(&["tag", &image(), &tag]).await.status.success());
+    let push = docker(&["--config", config, "push", &tag]).await;
+    assert!(push.status.success(), "{}", String::from_utf8_lossy(&push.stderr));
+    assert!(docker(&["rmi", &tag]).await.status.success());
+    (addr, container, dir)
+}
+
+/// §5.5 `registryCredentialSecretName`: ofrd pulls a runner's private image
+/// with the named secret, a Docker config JSON (ofr's choice), and a wrong
+/// password or a credential for another registry ends the run as ERROR.
+#[tokio::test(flavor = "multi_thread")]
+async fn private_runner_images_are_pulled_with_their_credential() {
+    if !docker_available().await {
+        return;
+    }
+    let (addr, registry, _dir) = private_registry().await;
+    let image = format!("{addr}/ofr-private:case");
+    let creds = |password: &str| {
+        serde_json::json!({"auths": {addr.clone(): {"username": "ofr", "password": password}}}).to_string()
+    };
+
+    let good = creds("ofr-pass");
+    let ofrd = Ofrd::start(&[("REG", good.as_str())]).await;
+    let f = private_image_factory(&image);
+    let task = submit(&ofrd.client, f.path(), Some("helper"), "say: hi").await;
+    let (task, activity) = finish(&ofrd.client, &task).await;
+    assert_eq!(task.state, RunState::Succeeded, "{activity:#?}");
+    assert!(
+        activity.iter().any(
+            |a| matches!(&a.kind, ActivityKind::Notice { message } if message == &format!("pulling image {image}"))
+        )
+    );
+    let secrets = ofrd.client.factory_secrets("case").await.unwrap();
+    assert!(
+        secrets
+            .iter()
+            .any(|s| s.name == "REG" && s.role == SecretRole::RegistryCredential && s.set)
+    );
+    ofrd.stop().await;
+    assert!(docker(&["rmi", "-f", &image]).await.status.success());
+
+    let bad = creds("wrong");
+    let ofrd = Ofrd::start(&[("REG", bad.as_str())]).await;
+    let task = submit(&ofrd.client, f.path(), Some("helper"), "say: hi").await;
+    let (task, _) = finish(&ofrd.client, &task).await;
+    assert_eq!(task.state, RunState::Error);
+    assert!(
+        task.runs[0].reason.as_deref().unwrap().contains("could not pull image"),
+        "{:?}",
+        task.runs[0].reason
+    );
+    ofrd.stop().await;
+
+    let other = serde_json::json!({"auths": {"ghcr.io": {"username": "u", "password": "p"}}}).to_string();
+    let ofrd = Ofrd::start(&[("REG", other.as_str())]).await;
+    let task = submit(&ofrd.client, f.path(), Some("helper"), "say: hi").await;
+    let (task, _) = finish(&ofrd.client, &task).await;
+    assert_eq!(task.state, RunState::Error);
+    assert!(
+        task.runs[0]
+            .reason
+            .as_deref()
+            .unwrap()
+            .contains(&format!("it has no entry for {addr}")),
+        "{:?}",
+        task.runs[0].reason
+    );
+    ofrd.stop().await;
+    let _ = docker(&["rm", "-f", &registry]).await;
+}
+
+/// A missing registry credential is reported like any missing secret.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_missing_registry_credential_is_an_error() {
+    if !docker_available().await {
+        return;
+    }
+    let ofrd = Ofrd::start(&[]).await;
+    let f = private_image_factory("ghcr.io/acme/private:1");
+    let task = submit(&ofrd.client, f.path(), Some("helper"), "say: hi").await;
+    let (task, _) = finish(&ofrd.client, &task).await;
+    assert_eq!(task.state, RunState::Error);
+    let reason = task.runs[0].reason.as_deref().unwrap();
+    assert!(reason.contains("registry credential `REG` has no value"), "{reason}");
+    let secrets = ofrd.client.factory_secrets("case").await.unwrap();
+    assert!(secrets.iter().any(|s| s.name == "REG" && !s.set));
+    ofrd.stop().await;
+}
+
 /// A factory with the stub forge's repositories: `app` eager, `docs` deferred.
 fn repos_factory(name: &str, image: &str, extra_repo: &str, writer_front: &str) -> tempfile::TempDir {
     factory(&[

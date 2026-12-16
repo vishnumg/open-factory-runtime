@@ -21,6 +21,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::adapters::*;
 use crate::control::{CONTROL_SERVER_NAME, ControlServer, Point, RunControl};
+use crate::egress::{Egress, EgressPolicy};
 use crate::journal::{INTERRUPTED, Recovery, Replay, Step};
 use crate::scope::Entry;
 
@@ -2043,6 +2044,54 @@ async fn creds(inner: &Arc<Inner>, ctx: &Arc<TaskCtx>, run: &RunView, spec: &Run
     })
 }
 
+/// The run's network: its policy (§5.1), when it has one, and ofr's control server.
+///
+/// Platform egress (ofr's choice, after Warp's always-allowed list): the hosts
+/// the harness declares, the hosts of the forges the run's repositories are on,
+/// and the hosts of its URL MCP servers. ofr's control server is reached
+/// directly, never through the policy.
+fn sandbox_network(inner: &Arc<Inner>, ctx: &Arc<TaskCtx>, run: &RunView, spec: &RunSpec, c: &Creds) -> SandboxNetwork {
+    let host_services = vec![inner.control.addr];
+    let Some(policy) = &spec.network_policy else {
+        return SandboxNetwork {
+            egress: None,
+            host_services,
+        };
+    };
+    let mut platform = c.harness.hosts(&c.auth);
+    let mut repos = spec.repositories.clone();
+    repos.extend(ctx.launch_repos.iter().cloned());
+    for r in &repos {
+        let name = r.code_forge.as_deref().unwrap_or(DEFAULT_FORGE).to_ascii_lowercase();
+        if let Some(forge) = inner.adapters.forges.get(&name) {
+            platform.extend(forge.hosts());
+        }
+    }
+    platform.extend(
+        c.mcp_servers
+            .values()
+            .filter_map(|s| s.get("url").and_then(Value::as_str))
+            .filter_map(crate::egress::url_host),
+    );
+    let weak = inner.me.clone();
+    let task = ctx.clone();
+    let run_id = run.id;
+    let egress = Egress::new(EgressPolicy::new(policy, platform), move |host| {
+        if let Some(inner) = weak.upgrade() {
+            emit(
+                &inner,
+                &task,
+                Some(run_id),
+                ActivityKind::EgressBlocked { host: host.to_string() },
+            );
+        }
+    });
+    SandboxNetwork {
+        egress: Some(egress),
+        host_services,
+    }
+}
+
 /// Reattach a run's sandbox after a restart and resume its harness session.
 async fn resume(
     inner: &Arc<Inner>,
@@ -2052,10 +2101,11 @@ async fn resume(
     point: Arc<Mutex<Point>>,
 ) -> Result<Box<dyn Session>, Stop> {
     let c = creds(inner, ctx, run, &r.spec).await?;
+    let network = sandbox_network(inner, ctx, run, &r.spec, &c);
     let sandbox = inner
         .adapters
         .runner
-        .attach(&r.sandbox)
+        .attach(&r.sandbox, network)
         .await
         .map_err(|e| Stop::error(format!("could not resume the run's sandbox: {e}")))?;
     ctx.journal_sandboxes.lock().unwrap().retain(|id| id != sandbox.id());
@@ -2079,12 +2129,6 @@ async fn prepare(
 
     // What this phase cannot provide yet fails closed, or is said out loud.
     let c = creds(inner, ctx, run, spec).await?;
-    if spec.network_policy.is_some() {
-        return Err(Stop::error(
-            "this run has a networkPolicy, and ofr enforces network policies from phase 4; \
-             it will not run with more network access than it asks for",
-        ));
-    }
     if spec.cloud_providers.is_some() {
         return Err(Stop::error(
             "this run asks for cloud identity (cloudProviders), which ofr provides from phase 4",
@@ -2158,6 +2202,7 @@ async fn prepare(
             }
             m
         },
+        network: sandbox_network(inner, ctx, run, spec, &c),
     };
     let sandbox = a.runner.create(request, &notice).await.map_err(Stop::error)?;
     ctx.sandboxes.lock().unwrap().push(sandbox.clone());

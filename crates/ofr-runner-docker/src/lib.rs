@@ -5,25 +5,34 @@
 //! it with `docker exec`, and it is removed when the task finishes. There is no
 //! Docker socket inside, and `host.docker.internal` reaches the host, where
 //! ofr's control server listens.
+//!
+//! A run with a network policy (§5.1) gets a Docker network of its own, created
+//! `internal` so it has no route out. ofrd listens on that network's gateway
+//! with the run's egress proxy and a relay to the control server, and the
+//! container's proxy variables point at the proxy (see `proxy`).
 
-use std::collections::HashMap;
-use std::net::IpAddr;
+mod proxy;
+
+use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, anyhow};
 use async_trait::async_trait;
 use bollard::Docker;
 use bollard::container::LogOutput;
 use bollard::exec::{StartExecOptions, StartExecResults};
-use bollard::models::{ContainerCreateBody, ExecConfig, HostConfig};
+use bollard::models::{ContainerCreateBody, ExecConfig, HostConfig, NetworkCreateRequest};
 use bollard::query_parameters::{
-    CreateContainerOptions, CreateImageOptions, ListContainersOptions, RemoveContainerOptions, UploadToContainerOptions,
+    CreateContainerOptions, CreateImageOptions, ListContainersOptions, ListNetworksOptions, RemoveContainerOptions,
+    UploadToContainerOptions,
 };
 use bytes::Bytes;
 use futures::StreamExt;
 use ofr_core::{
-    AgentUser, ExecOptions, ExecOutput, HostGateway, Process, ProcessOutput, Runner, Sandbox, SandboxRequest,
+    AgentUser, Egress, ExecOptions, ExecOutput, HostGateway, Process, ProcessOutput, Runner, Sandbox, SandboxNetwork,
+    SandboxRequest,
 };
 use ofr_ofs::model::Os;
 use tokio::sync::OnceCell;
@@ -34,10 +43,20 @@ pub const DAEMON_LABEL: &str = "ofr.daemon";
 /// The name sandboxes use for the host.
 pub const HOST_NAME: &str = "host.docker.internal";
 
+/// The label naming a policy run's own network.
+const NETWORK_LABEL: &str = "ofr.network";
+/// The label holding the port of a policy run's egress proxy, so a restarted
+/// ofrd listens where the container's proxy variables already point.
+const PROXY_PORT_LABEL: &str = "ofr.proxy-port";
+
+/// The listeners serving each policy run's container, by container id.
+type Listeners = Arc<Mutex<HashMap<String, Vec<tokio::task::JoinHandle<()>>>>>;
+
 /// Runs sandboxes as local Docker containers.
 pub struct DockerRunner {
     docker: Docker,
     daemon: String,
+    listeners: Listeners,
 }
 
 impl DockerRunner {
@@ -48,7 +67,85 @@ impl DockerRunner {
         Ok(Self {
             docker,
             daemon: daemon.to_string(),
+            listeners: Listeners::default(),
         })
+    }
+
+    /// Create a policy run's network, with no route out, and return its gateway.
+    async fn create_network(&self, name: &str, labels: &HashMap<String, String>) -> Result<IpAddr, String> {
+        self.docker
+            .create_network(NetworkCreateRequest {
+                name: name.to_string(),
+                internal: Some(true),
+                labels: Some(labels.clone()),
+                ..Default::default()
+            })
+            .await
+            .map_err(|e| format!("could not create the run's network {name}: {e}"))?;
+        self.gateway(name).await
+    }
+
+    async fn gateway(&self, network: &str) -> Result<IpAddr, String> {
+        let n = self
+            .docker
+            .inspect_network(network, None)
+            .await
+            .map_err(|e| format!("could not inspect the run's network {network}: {e}"))?;
+        n.ipam
+            .and_then(|i| i.config)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|c| c.gateway)
+            .filter_map(|g| g.parse::<IpAddr>().ok())
+            .find(|ip| ip.is_ipv4())
+            .ok_or_else(|| format!("the run's network {network} has no IPv4 gateway"))
+    }
+
+    async fn remove_network(&self, name: &str) {
+        match self.docker.remove_network(name).await {
+            Ok(()) | Err(bollard::errors::Error::DockerResponseServerError { status_code: 404, .. }) => {}
+            Err(e) => tracing::warn!(network = name, error = %e, "could not remove a run's network"),
+        }
+    }
+
+    /// Listen on a policy run's gateway: relays to the host services at their
+    /// own ports, then the egress proxy at `port` (any port when `None`).
+    /// Returns the proxy's port and the listeners.
+    async fn listen(
+        gateway: IpAddr,
+        port: Option<u16>,
+        egress: Egress,
+        host_services: &[SocketAddr],
+    ) -> Result<(u16, Vec<tokio::task::JoinHandle<()>>), String> {
+        let mut handles = vec![];
+        let abort = |handles: &[tokio::task::JoinHandle<()>]| handles.iter().for_each(|h| h.abort());
+        for service in host_services {
+            let at = SocketAddr::new(gateway, service.port());
+            match tokio::net::TcpListener::bind(at).await {
+                Ok(l) => handles.push(proxy::relay(l, *service)),
+                Err(e) => {
+                    abort(&handles);
+                    return Err(format!("could not listen on {at} for the run's control server: {e}"));
+                }
+            }
+        }
+        let at = SocketAddr::new(gateway, port.unwrap_or(0));
+        let listener = match tokio::net::TcpListener::bind(at).await {
+            Ok(l) => l,
+            Err(e) => {
+                abort(&handles);
+                return Err(format!("could not listen on {at} for the run's egress proxy: {e}"));
+            }
+        };
+        let port = listener.local_addr().map(|a| a.port()).unwrap_or_default();
+        handles.push(proxy::serve(listener, egress));
+        Ok((port, handles))
+    }
+
+    fn close_listeners(listeners: &Listeners, id: &str) {
+        if let Some(handles) = listeners.lock().unwrap().remove(id) {
+            handles.iter().for_each(|h| h.abort());
+        }
     }
 
     async fn ensure_image(&self, image: &str, notice: &(dyn Fn(String) + Send + Sync)) -> Result<(), String> {
@@ -70,6 +167,16 @@ impl DockerRunner {
             step.map_err(|e| format!("could not pull image {image}: {e}"))?;
         }
         Ok(())
+    }
+}
+
+impl Drop for DockerRunner {
+    /// Stop serving policy runs' proxies; a later runner listens again when it
+    /// attaches to their containers.
+    fn drop(&mut self) {
+        for (_, handles) in self.listeners.lock().unwrap().drain() {
+            handles.iter().for_each(|h| h.abort());
+        }
     }
 }
 
@@ -146,11 +253,38 @@ impl Runner for DockerRunner {
         let image = linux.docker_image;
         self.ensure_image(&image, notice).await?;
 
-        let labels = HashMap::from([
+        let mut labels = HashMap::from([
             (DAEMON_LABEL.to_string(), self.daemon.clone()),
             ("ofr.task".to_string(), request.task.to_string()),
             ("ofr.run".to_string(), request.run.to_string()),
         ]);
+        let mut env = request.env.clone();
+        let mut host = format!("{HOST_NAME}:host-gateway");
+        let mut network = None;
+        let mut handles = vec![];
+        if let Some(egress) = &request.network.egress {
+            let name = format!("ofr-{}", request.run.short());
+            let gateway = self.create_network(&name, &labels).await?;
+            let (port, h) = match Self::listen(gateway, None, egress.clone(), &request.network.host_services).await {
+                Ok(l) => l,
+                Err(e) => {
+                    self.remove_network(&name).await;
+                    return Err(e);
+                }
+            };
+            handles = h;
+            env.extend(proxy_env(port));
+            host = format!("{HOST_NAME}:{gateway}");
+            labels.insert(NETWORK_LABEL.into(), name.clone());
+            labels.insert(PROXY_PORT_LABEL.into(), port.to_string());
+            network = Some(name);
+        }
+        let undo = |network: Option<String>, handles: Vec<tokio::task::JoinHandle<()>>| async move {
+            handles.iter().for_each(|h| h.abort());
+            if let Some(n) = network {
+                self.remove_network(&n).await;
+            }
+        };
         let binds = request
             .mounts
             .iter()
@@ -167,12 +301,13 @@ impl Runner for DockerRunner {
             image: Some(image.clone()),
             entrypoint: Some(vec![]),
             cmd: Some(vec!["sleep".into(), "infinity".into()]),
-            env: Some(request.env.iter().map(|(k, v)| format!("{k}={v}")).collect()),
+            env: Some(env.iter().map(|(k, v)| format!("{k}={v}")).collect()),
             working_dir: Some(WORKSPACE.into()),
             labels: Some(labels),
             host_config: Some(HostConfig {
                 binds: Some(binds),
-                extra_hosts: Some(vec![format!("{HOST_NAME}:host-gateway")]),
+                extra_hosts: Some(vec![host]),
+                network_mode: network.clone(),
                 init: Some(true),
                 nano_cpus: Some(i64::from(request.shape.vcpus) * 1_000_000_000),
                 memory: Some(i64::from(request.shape.memory_gb) * 1024 * 1024 * 1024),
@@ -181,7 +316,7 @@ impl Runner for DockerRunner {
             ..Default::default()
         };
         let container_name = format!("ofr-{}", request.run.short());
-        let created = self
+        let created = match self
             .docker
             .create_container(
                 Some(CreateContainerOptions {
@@ -191,12 +326,23 @@ impl Runner for DockerRunner {
                 body,
             )
             .await
-            .map_err(|e| format!("could not create a container from {image}: {e}"))?;
+        {
+            Ok(c) => c,
+            Err(e) => {
+                undo(network, handles).await;
+                return Err(format!("could not create a container from {image}: {e}"));
+            }
+        };
+        if !handles.is_empty() {
+            self.listeners.lock().unwrap().insert(created.id.clone(), handles);
+        }
         let sandbox = DockerSandbox {
             docker: self.docker.clone(),
             id: created.id,
             image: image.clone(),
             agent: OnceCell::new(),
+            network,
+            listeners: self.listeners.clone(),
         };
         if let Err(e) = self.docker.start_container(&sandbox.id, None).await {
             let _ = sandbox.release().await;
@@ -205,7 +351,7 @@ impl Runner for DockerRunner {
         Ok(Arc::new(sandbox))
     }
 
-    async fn attach(&self, id: &str) -> Result<Arc<dyn Sandbox>, String> {
+    async fn attach(&self, id: &str, network: SandboxNetwork) -> Result<Arc<dyn Sandbox>, String> {
         let c = self
             .docker
             .inspect_container(id, None::<bollard::query_parameters::InspectContainerOptions>)
@@ -220,25 +366,55 @@ impl Runner for DockerRunner {
         if !mine {
             return Err(format!("container {id} does not belong to this ofrd"));
         }
+        let labels = c.config.as_ref().and_then(|c| c.labels.clone()).unwrap_or_default();
+        let own_network = labels.get(NETWORK_LABEL).cloned();
+        let id = c.id.clone().unwrap_or_else(|| id.to_string());
+        // A policy run's proxy and relay listen again where the container expects them.
+        if let Some(egress) = network.egress {
+            let (Some(name), Some(port)) = (
+                own_network.as_ref(),
+                labels.get(PROXY_PORT_LABEL).and_then(|p| p.parse::<u16>().ok()),
+            ) else {
+                return Err(format!(
+                    "container {id} was created without a network of its own, and its run has a networkPolicy"
+                ));
+            };
+            if !self.listeners.lock().unwrap().contains_key(&id) {
+                let gateway = self.gateway(name).await?;
+                let (_, handles) = Self::listen(gateway, Some(port), egress, &network.host_services).await?;
+                self.listeners.lock().unwrap().insert(id.clone(), handles);
+            }
+        }
         let image = c.config.and_then(|c| c.image).unwrap_or_default();
         // A host restart stops every container; start it again.
         let running = c.state.and_then(|s| s.running).unwrap_or(false);
         if !running {
             self.docker
-                .start_container(id, None)
+                .start_container(&id, None)
                 .await
                 .map_err(|e| format!("could not start its container {id} again: {e}"))?;
         }
         Ok(Arc::new(DockerSandbox {
             docker: self.docker.clone(),
-            id: c.id.unwrap_or_else(|| id.to_string()),
+            id,
             image,
             agent: OnceCell::new(),
+            network: own_network,
+            listeners: self.listeners.clone(),
         }))
     }
 
     async fn remove(&self, id: &str) -> anyhow::Result<()> {
-        match self
+        Self::close_listeners(&self.listeners, id);
+        let network = self
+            .docker
+            .inspect_container(id, None::<bollard::query_parameters::InspectContainerOptions>)
+            .await
+            .ok()
+            .and_then(|c| c.config)
+            .and_then(|c| c.labels)
+            .and_then(|l| l.get(NETWORK_LABEL).cloned());
+        let removed = match self
             .docker
             .remove_container(
                 id,
@@ -252,7 +428,11 @@ impl Runner for DockerRunner {
             Ok(()) => Ok(()),
             Err(bollard::errors::Error::DockerResponseServerError { status_code: 404, .. }) => Ok(()),
             Err(e) => Err(e).context("removing the container"),
+        };
+        if let Some(n) = network {
+            self.remove_network(&n).await;
         }
+        removed
     }
 
     async fn stop(&self, id: &str) -> anyhow::Result<()> {
@@ -278,7 +458,14 @@ impl Runner for DockerRunner {
             )])),
             ..Default::default()
         };
+        let mut kept_networks = HashSet::new();
         for c in self.docker.list_containers(Some(options)).await? {
+            if let Some(id) = &c.id
+                && keep.contains(id)
+                && let Some(n) = c.labels.as_ref().and_then(|l| l.get(NETWORK_LABEL))
+            {
+                kept_networks.insert(n.clone());
+            }
             if let Some(id) = c.id
                 && !keep.contains(&id)
             {
@@ -295,8 +482,42 @@ impl Runner for DockerRunner {
                     .await;
             }
         }
+        let networks = self
+            .docker
+            .list_networks(Some(ListNetworksOptions {
+                filters: Some(HashMap::from([(
+                    "label".to_string(),
+                    vec![format!("{DAEMON_LABEL}={}", self.daemon)],
+                )])),
+            }))
+            .await?;
+        for n in networks {
+            if let Some(name) = n.name
+                && !kept_networks.contains(&name)
+            {
+                tracing::info!(network = %name, "removing a network an earlier ofrd left behind");
+                self.remove_network(&name).await;
+            }
+        }
         Ok(())
     }
+}
+
+/// The variables that send a policy run's HTTP(S) traffic to its proxy. Most
+/// tools read them: Claude Code, git, curl, apt, npm, cargo, pip and Go, and
+/// Node's own fetch with `NODE_USE_ENV_PROXY`.
+fn proxy_env(port: u16) -> Vec<(String, String)> {
+    let url = format!("http://{HOST_NAME}:{port}");
+    let direct = format!("{HOST_NAME},localhost,127.0.0.1");
+    let mut env = vec![];
+    for k in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"] {
+        env.push((k.to_string(), url.clone()));
+    }
+    for k in ["NO_PROXY", "no_proxy"] {
+        env.push((k.to_string(), direct.clone()));
+    }
+    env.push(("NODE_USE_ENV_PROXY".to_string(), "1".to_string()));
+    env
 }
 
 /// Where runs start.
@@ -310,6 +531,9 @@ struct DockerSandbox {
     id: String,
     image: String,
     agent: OnceCell<AgentUser>,
+    /// A policy run's own network, removed with the container.
+    network: Option<String>,
+    listeners: Listeners,
 }
 
 fn sh(script: impl Into<String>) -> Vec<String> {
@@ -537,7 +761,9 @@ impl Sandbox for DockerSandbox {
     }
 
     async fn release(&self) -> anyhow::Result<()> {
-        self.docker
+        DockerRunner::close_listeners(&self.listeners, &self.id);
+        let removed = self
+            .docker
             .remove_container(
                 &self.id,
                 Some(RemoveContainerOptions {
@@ -546,6 +772,12 @@ impl Sandbox for DockerSandbox {
                 }),
             )
             .await
-            .context("removing the container")
+            .context("removing the container");
+        if let Some(n) = &self.network
+            && let Err(e) = self.docker.remove_network(n).await
+        {
+            tracing::warn!(network = %n, error = %e, "could not remove a run's network");
+        }
+        removed
     }
 }

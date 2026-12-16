@@ -64,6 +64,18 @@ impl Forge for GitHub {
         env
     }
 
+    /// git's HTTPS remote, and the API and object hosts agents use with it.
+    fn hosts(&self) -> Vec<String> {
+        [
+            "github.com",
+            "api.github.com",
+            "codeload.github.com",
+            "objects.githubusercontent.com",
+        ]
+        .map(String::from)
+        .to_vec()
+    }
+
     fn secret_values(&self, token: Option<&str>) -> Vec<String> {
         match token.filter(|t| !t.is_empty()) {
             Some(token) => {

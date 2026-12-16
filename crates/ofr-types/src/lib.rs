@@ -756,6 +756,10 @@ pub enum ActivityKind {
     },
     /// Something a person should know that changes nothing about the run's state.
     Notice { message: String },
+    /// The run's `networkPolicy` (§5.1) refused a connection to `host`. It is
+    /// recorded once per host per run, as a warning that does not change the
+    /// run's state (Warp's `network/egress_blocked`).
+    EgressBlocked { host: String },
     /// The harness session started.
     HarnessStarted {
         harness: String,

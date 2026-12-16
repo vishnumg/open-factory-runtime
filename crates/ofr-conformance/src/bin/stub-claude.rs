@@ -12,6 +12,11 @@
 //!   tells values apart without showing them, so redaction leaves it alone.
 //! - `file: PATH`: the agent writes the file's contents.
 //! - `whoami`: the agent writes its user name.
+//! - `fetch: URL`: the agent GETs an `http://` URL, through `HTTP_PROXY` when
+//!   it is set, and writes `fetch URL: STATUS` (or `: error ...`) and, on 403,
+//!   the response body's first line.
+//! - `connect: HOST:PORT`: the agent opens a TCP connection directly, ignoring
+//!   any proxy, and writes `connect HOST:PORT: ok` or `: failed`.
 //! - `spawn: WORKER: PROMPT`: the agent calls `spawn_worker` on the `ofr` MCP server.
 //! - `sleep: SECONDS`: the agent waits.
 //! - `fail`: the turn ends with an error result.
@@ -171,6 +176,20 @@ async fn turn(session: &str, mcp: &Value, prompt: &str, n: &mut u32) -> (String,
                 last = out
                     .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
                     .unwrap_or_default();
+                say(session, &last);
+            }
+            "fetch" => {
+                last = fetch(rest);
+                say(session, &last);
+            }
+            "connect" => {
+                let ok = std::net::ToSocketAddrs::to_socket_addrs(rest)
+                    .ok()
+                    .and_then(|mut a| a.next())
+                    .is_some_and(|a| {
+                        std::net::TcpStream::connect_timeout(&a, std::time::Duration::from_secs(3)).is_ok()
+                    });
+                last = format!("connect {rest}: {}", if ok { "ok" } else { "failed" });
                 say(session, &last);
             }
             "sleep" => tokio::time::sleep(std::time::Duration::from_secs(rest.parse().unwrap_or(1))).await,
@@ -382,4 +401,43 @@ fn find_response(buf: &str, id: Option<&Value>) -> Option<Value> {
         .filter_map(|l| l.strip_prefix("data:"))
         .filter_map(|d| serde_json::from_str::<Value>(d.trim()).ok())
         .find(|v| v.get("id") == Some(id))
+}
+
+/// GET an `http://` URL, through `HTTP_PROXY` when set, like most HTTP clients.
+fn fetch(url: &str) -> String {
+    use std::io::Read;
+    let result = (|| -> std::io::Result<String> {
+        let rest = url
+            .strip_prefix("http://")
+            .ok_or_else(|| std::io::Error::other("only http:// URLs"))?;
+        let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+        let path = if path.is_empty() { "/" } else { path };
+        let (target, line) = match std::env::var("HTTP_PROXY") {
+            Ok(proxy) => {
+                let p = proxy.trim_start_matches("http://").trim_end_matches('/').to_string();
+                (p, format!("GET {url} HTTP/1.1"))
+            }
+            Err(_) => {
+                let a = if authority.contains(':') {
+                    authority.to_string()
+                } else {
+                    format!("{authority}:80")
+                };
+                (a, format!("GET {path} HTTP/1.1"))
+            }
+        };
+        let mut s = std::net::TcpStream::connect(&target)?;
+        s.set_read_timeout(Some(std::time::Duration::from_secs(10)))?;
+        write!(s, "{line}\r\nHost: {authority}\r\nConnection: close\r\n\r\n")?;
+        let mut response = String::new();
+        let _ = s.read_to_string(&mut response);
+        let status = response.split(' ').nth(1).unwrap_or("none").to_string();
+        let mut out = format!("fetch {url}: {status}");
+        if status == "403" {
+            let body = response.split("\r\n\r\n").nth(1).unwrap_or_default();
+            out.push_str(&format!(" {}", body.lines().next().unwrap_or_default()));
+        }
+        Ok(out)
+    })();
+    result.unwrap_or_else(|e| format!("fetch {url}: error {e}"))
 }

@@ -903,6 +903,12 @@ impl Printer {
                 s
             }
             ActivityKind::Notice { message } => format!("note: {message}"),
+            ActivityKind::EgressBlocked { host } => {
+                format!(
+                    "egress blocked: {host} {}",
+                    self.dim("(not in the run's networkPolicy)")
+                )
+            }
             ActivityKind::StageStarted {
                 stage,
                 worker,

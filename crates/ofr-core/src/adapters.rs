@@ -156,6 +156,11 @@ pub trait Forge: Send + Sync {
     fn mounts(&self) -> Vec<Mount> {
         vec![]
     }
+    /// The hosts a clone from this forge connects to. A run with a network
+    /// policy may always reach them for its repositories (platform egress).
+    fn hosts(&self) -> Vec<String> {
+        vec![]
+    }
 }
 
 /// A host path mounted into a sandbox.
@@ -179,6 +184,21 @@ pub struct SandboxRequest {
     /// Environment for every process in the sandbox: the run's secrets.
     pub env: Vec<(String, String)>,
     pub mounts: Vec<Mount>,
+    pub network: SandboxNetwork,
+}
+
+/// A sandbox's network.
+#[derive(Debug, Clone, Default)]
+pub struct SandboxNetwork {
+    /// The run's network policy (§5.1). With one, the runner must let the
+    /// sandbox reach only what it allows, and report what it refuses through
+    /// [`Egress::check`](crate::Egress::check). Without one, the sandbox has
+    /// its normal network.
+    pub egress: Option<crate::Egress>,
+    /// Services on the host the sandbox must reach through the gateway's host
+    /// name (such as `host.docker.internal`), at the same port, whatever the
+    /// policy: ofr's control server.
+    pub host_services: Vec<std::net::SocketAddr>,
 }
 
 /// Where sandboxes reach the host, for the control server.
@@ -190,8 +210,8 @@ pub struct HostGateway {
     pub bind: std::net::IpAddr,
 }
 
-/// Provides sandboxes (§5.5). It enforces the runner's platform and, from
-/// phase 4, its network policy.
+/// Provides sandboxes (§5.5). It enforces the runner's platform and the run's
+/// network policy (§5.1).
 #[async_trait]
 pub trait Runner: Send + Sync {
     /// The adapter's name, such as `docker`.
@@ -205,8 +225,9 @@ pub trait Runner: Send + Sync {
         notice: &(dyn Fn(String) + Send + Sync),
     ) -> Result<Arc<dyn Sandbox>, String>;
     /// A sandbox this runner created earlier, by its id, started again if it
-    /// stopped, as after the host restarted. Used to resume a task after ofrd restarts.
-    async fn attach(&self, id: &str) -> Result<Arc<dyn Sandbox>, String>;
+    /// stopped, as after the host restarted. Used to resume a task after ofrd
+    /// restarts. `network` is the one the sandbox was created with.
+    async fn attach(&self, id: &str, network: SandboxNetwork) -> Result<Arc<dyn Sandbox>, String>;
     /// Remove a sandbox by its id, if it still exists.
     async fn remove(&self, id: &str) -> anyhow::Result<()>;
     /// Stop a sandbox but keep it, to [`Runner::attach`] later: an idle
@@ -338,6 +359,13 @@ pub trait Harness: Send + Sync {
     }
     /// Host paths the sandbox needs, such as the harness binary.
     fn mounts(&self) -> Vec<Mount>;
+    /// The hosts the harness itself connects to, such as its model provider's
+    /// API, given the run's login. A run with a network policy may always
+    /// reach them (platform egress).
+    fn hosts(&self, auth: &HarnessAuthValue) -> Vec<String> {
+        let _ = auth;
+        vec![]
+    }
     /// Start a session. One run is one session; inline stages and gate answers
     /// are further messages in it (§5.3).
     async fn start(&self, session: HarnessSession) -> anyhow::Result<Box<dyn Session>>;

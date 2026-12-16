@@ -11,6 +11,7 @@ pub mod api;
 pub mod config;
 pub mod ingress;
 pub mod secrets;
+pub mod telemetry;
 
 use std::collections::HashMap;
 use std::os::unix::fs::PermissionsExt;
@@ -66,6 +67,7 @@ pub async fn runtime(config: &Config) -> anyhow::Result<Runtime> {
             .unwrap_or(defaults.conversation_end),
         identity_key: Some(data.join("oidc-signing-key.der")),
         ingress_url: config.ingress_base_url(),
+        telemetry: telemetry::config(config, &data, |name| std::env::var(name).ok())?,
     };
     Runtime::start(
         Adapters {
@@ -248,6 +250,7 @@ pub async fn serve(
         ingress_local_only: ingress.as_ref().is_some_and(|i| local_only(&i.url)),
         ingress_url: ingress.as_ref().map(|i| i.url.clone()),
         secret_store,
+        telemetry: rt.telemetry(),
     };
     let app = api::router(rt.clone(), system);
     if let Some(t) = tcp {

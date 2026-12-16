@@ -3936,3 +3936,209 @@ async fn a_conversation_survives_a_restart() {
     );
     ofrd.stop().await;
 }
+
+/// A stand-in OTLP/HTTP collector: it keeps every span it receives, with the
+/// request's `Authorization` header.
+/// A received span, with the `Authorization` header it came with.
+type Received = (Option<String>, serde_json::Value);
+
+#[derive(Clone, Default)]
+struct StubCollector {
+    spans: Arc<std::sync::Mutex<Vec<Received>>>,
+}
+
+impl StubCollector {
+    async fn start() -> (Self, String) {
+        use axum::extract::State;
+        use axum::http::HeaderMap;
+        let me = Self::default();
+        async fn traces(
+            State(me): State<StubCollector>,
+            headers: HeaderMap,
+            axum::Json(body): axum::Json<serde_json::Value>,
+        ) -> axum::Json<serde_json::Value> {
+            let auth = headers
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .map(String::from);
+            for rs in body["resourceSpans"].as_array().unwrap() {
+                for ss in rs["scopeSpans"].as_array().unwrap() {
+                    for s in ss["spans"].as_array().unwrap() {
+                        me.spans.lock().unwrap().push((auth.clone(), s.clone()));
+                    }
+                }
+            }
+            axum::Json(serde_json::json!({}))
+        }
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1/traces", l.local_addr().unwrap());
+        let app = axum::Router::new()
+            .route("/v1/traces", axum::routing::post(traces))
+            .with_state(me.clone());
+        tokio::spawn(axum::serve(l, app).into_future());
+        (me, url)
+    }
+
+    /// The spans of one trace, once `want` of them have arrived.
+    async fn wait_for(&self, trace: &str, want: usize) -> Vec<serde_json::Value> {
+        for _ in 0..200 {
+            let got: Vec<_> = self
+                .spans
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, s)| s["traceId"] == trace)
+                .map(|(_, s)| s.clone())
+                .collect();
+            if got.len() >= want {
+                return got;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("expected {want} spans; got {:#?}", self.spans.lock().unwrap());
+    }
+}
+
+fn telemetry(data: &Path, endpoint: &str) -> ofr_core::TelemetryConfig {
+    ofr_core::TelemetryConfig {
+        endpoint: endpoint.into(),
+        headers: vec![("Authorization".into(), "Bearer sk-test".into())],
+        cursor: data.join("telemetry-cursor"),
+        view: ofr_types::TelemetryView::Otlp {
+            endpoint: endpoint.into(),
+        },
+    }
+}
+
+fn span_attr<'a>(span: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+    span["attributes"]
+        .as_array()?
+        .iter()
+        .find(|a| a["key"] == key)
+        .map(|a| &a["value"])
+}
+
+/// ofr's choice (the spec says nothing about telemetry): every task is one
+/// OTLP trace whose id is the task id, with a span per run nested as the runs
+/// are, a span per agent turn and a span per tool call.
+#[tokio::test(flavor = "multi_thread")]
+async fn tasks_are_exported_as_traces() {
+    if !docker_available().await {
+        return;
+    }
+    let (collector, endpoint) = StubCollector::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let ofrd = Ofrd::start_tuned(dir, &[], STUB_LOGIN, |c| {
+        c.telemetry = Some(telemetry(&data, &endpoint));
+    })
+    .await;
+    let f = basic("", "description: helps");
+    let task = submit(
+        &ofrd.client,
+        f.path(),
+        None,
+        "say: thinking\nspawn: helper: say: from the child",
+    )
+    .await;
+    let (task, activity) = finish(&ofrd.client, &task).await;
+    assert_eq!(task.state, RunState::Succeeded, "{activity:#?}");
+    let (foreman, helper) = (task.runs[0].id, task.runs[1].id);
+
+    // Two runs, two turns, one tool call (spawn_worker).
+    let trace = task.id.0.simple().to_string();
+    let spans = collector.wait_for(&trace, 5).await;
+    let by_type = |t: &str| -> Vec<&serde_json::Value> {
+        spans
+            .iter()
+            .filter(|s| span_attr(s, "langfuse.observation.type").unwrap()["stringValue"] == t)
+            .collect()
+    };
+    let runs = by_type("agent");
+    assert_eq!(runs.len(), 2, "{spans:#?}");
+    let id_of = |run: ofr_types::RunId| -> String {
+        runs.iter()
+            .find(|s| span_attr(s, "ofr.run.id").unwrap()["stringValue"] == run.to_string())
+            .unwrap()["spanId"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let root = runs.iter().find(|s| s.get("parentSpanId").is_none()).unwrap();
+    assert_eq!(root["name"], "foreman");
+    assert_eq!(root["spanId"], id_of(foreman));
+    let child = runs.iter().find(|s| s["name"] == "helper").unwrap();
+    assert_eq!(child["parentSpanId"], id_of(foreman));
+
+    let turns = by_type("generation");
+    assert_eq!(turns.len(), 2);
+    let child_turn = turns.iter().find(|s| s["parentSpanId"] == id_of(helper)).unwrap();
+    assert_eq!(
+        span_attr(child_turn, "gen_ai.request.model").unwrap()["stringValue"],
+        "stub-model"
+    );
+    assert_eq!(span_attr(child_turn, "gen_ai.usage.cost").unwrap()["doubleValue"], 0.0);
+    let root_turn = turns.iter().find(|s| s["parentSpanId"] == id_of(foreman)).unwrap();
+    assert_eq!(
+        span_attr(root_turn, "langfuse.observation.input").unwrap()["stringValue"],
+        "say: thinking\nspawn: helper: say: from the child"
+    );
+
+    let tools = by_type("tool");
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0]["parentSpanId"], root_turn["spanId"]);
+    assert!(
+        tools[0]["name"].as_str().unwrap().contains("spawn_worker"),
+        "{}",
+        tools[0]["name"]
+    );
+
+    for s in &spans {
+        assert_eq!(
+            span_attr(s, "langfuse.session.id").unwrap()["stringValue"],
+            task.id.to_string()
+        );
+        assert_eq!(span_attr(s, "ofr.factory").unwrap()["stringValue"], "case");
+    }
+    assert!(
+        collector
+            .spans
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(auth, _)| auth.as_deref() == Some("Bearer sk-test"))
+    );
+    // The export position is kept for the next ofrd.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let cursor: u64 = std::fs::read_to_string(ofrd.data.join("telemetry-cursor"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(cursor >= activity.last().unwrap().seq);
+    ofrd.stop().await;
+}
+
+/// A collector that cannot be reached never changes a run's outcome.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unreachable_collector_does_not_affect_runs() {
+    if !docker_available().await {
+        return;
+    }
+    let closed = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        format!("http://{}/v1/traces", l.local_addr().unwrap())
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let ofrd = Ofrd::start_tuned(dir, &[], STUB_LOGIN, |c| {
+        c.telemetry = Some(telemetry(&data, &closed));
+    })
+    .await;
+    let f = basic("", "description: helps");
+    let task = submit(&ofrd.client, f.path(), Some("helper"), "say: hello").await;
+    let (task, activity) = finish(&ofrd.client, &task).await;
+    assert_eq!(task.state, RunState::Succeeded, "{activity:#?}");
+    assert_eq!(messages(&activity), ["hello"]);
+    ofrd.stop().await;
+}

@@ -49,6 +49,8 @@ pub struct RuntimeConfig {
     pub identity_key: Option<PathBuf>,
     /// The ingress's public URL. The OIDC issuer is `<ingress_url>/oidc`.
     pub ingress_url: Option<String>,
+    /// Where traces are exported. `None` exports none.
+    pub telemetry: Option<crate::telemetry::TelemetryConfig>,
 }
 
 impl Default for RuntimeConfig {
@@ -62,6 +64,7 @@ impl Default for RuntimeConfig {
             conversation_end: std::time::Duration::from_secs(7 * 24 * 3600),
             identity_key: None,
             ingress_url: None,
+            telemetry: None,
         }
     }
 }
@@ -363,6 +366,9 @@ impl Runtime {
         rt.inner.recovered.store(true, Ordering::SeqCst);
         rt.inner.prune_copies();
         tokio::spawn(crate::automations::schedule_loop(rt.inner.clone()));
+        if let Some(t) = rt.inner.config.telemetry.clone() {
+            tokio::spawn(crate::telemetry::run(rt.inner.clone(), t));
+        }
         Ok(rt)
     }
 
@@ -394,6 +400,11 @@ impl Runtime {
 
     /// Stop at once, as if the process had died: nothing more is recorded, and
     /// every task is left for the next ofrd to recover.
+    /// Where traces are exported, when they are.
+    pub fn telemetry(&self) -> Option<ofr_types::TelemetryView> {
+        self.inner.config.telemetry.as_ref().map(|t| t.view.clone())
+    }
+
     /// The OIDC discovery document, when ofrd is an issuer with a URL.
     pub fn oidc_discovery(&self) -> Option<Value> {
         self.inner.issuer.as_ref()?.discovery()

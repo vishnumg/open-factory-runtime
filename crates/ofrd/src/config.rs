@@ -56,6 +56,20 @@ pub struct InfisicalStore {
     pub path: Option<String>,
 }
 
+/// `[langfuse]`: export traces to a Langfuse instance. The keys come from
+/// ofrd's environment under Langfuse's own names: `LANGFUSE_SECRET_KEY`, and
+/// `LANGFUSE_PUBLIC_KEY` for an instance that predates Langfuse v4.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Langfuse {
+    /// The instance, such as `http://localhost:3000` or `https://cloud.langfuse.com`.
+    pub url: String,
+    /// The project's id. With it, ofrd authenticates as Langfuse v4 asks: the
+    /// secret key as a bearer token and the id in a header. Without it, with
+    /// the public and secret keys as Basic credentials, as earlier versions ask.
+    pub project_id: Option<String>,
+}
+
 /// The contents of ofrd.toml. Every key is optional.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -104,6 +118,9 @@ pub struct Config {
     pub conversation_sleep_minutes: Option<u64>,
     /// Days a conversation waits for your message before it ends SUCCEEDED. Default: 7.
     pub conversation_end_days: Option<u64>,
+    /// Where traces go. Off when absent, unless the standard
+    /// `OTEL_EXPORTER_OTLP_*` variables are set.
+    pub langfuse: Option<Langfuse>,
 }
 
 fn home() -> PathBuf {
@@ -166,6 +183,14 @@ impl Config {
         }
         config.check_api()?;
         config.check_secrets()?;
+        if let Some(l) = &config.langfuse {
+            if !(l.url.starts_with("https://") || l.url.starts_with("http://")) {
+                return Err(anyhow!("langfuse.url must start with https:// or http://"));
+            }
+            if l.project_id.as_deref().is_some_and(|p| p.trim().is_empty()) {
+                return Err(anyhow!("langfuse.project_id is empty"));
+            }
+        }
         if let Some(s) = &config.default_shape
             && (s.vcpus == 0 || s.memory_gb == 0)
         {

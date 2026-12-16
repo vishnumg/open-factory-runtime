@@ -120,6 +120,15 @@ run itself.
 - An agent can read the secrets it was given, and could exfiltrate them; see
   [Network egress](#network-egress).
 
+## Traces
+
+When traces are on, `ofrd` sends each task's activity to the configured backend:
+prompts, the agent's messages, tool input and output (each cut to 8 KB), gate
+answers and costs. Secret values are redacted before activity is recorded, so
+they are not in traces either. Treat the backend as holding the same data as
+`ofrd`'s database. The backend's keys come from `ofrd`'s environment and never
+appear in `GET /v1/system`. See [Traces](docs/telemetry.md).
+
 ## Network egress
 
 A run whose run spec has a `networkPolicy` (§5.1) is on a Docker network of its

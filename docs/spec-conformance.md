@@ -243,3 +243,14 @@ infrastructure-killed task as `ERROR`, not retryable.
   runs again. Copies no factory or task uses are removed.
 - Stopping `ofrd` interrupts turns in progress and leaves waiting tasks and their
   containers for the next `ofrd`.
+
+## Traces
+
+The spec says nothing about telemetry. See [Traces](telemetry.md).
+
+- **Each task is one OpenTelemetry trace** whose id is the task id: a span per
+  run, nested as the runs are, a span per agent turn and a span per tool call.
+- **Traces go to Langfuse** when `[langfuse]` is set, otherwise to the endpoint
+  in OpenTelemetry's standard `OTEL_EXPORTER_OTLP_*` variables, over OTLP/HTTP
+  with JSON bodies.
+- **Tool input and output on spans is cut to 8 KB per call.**

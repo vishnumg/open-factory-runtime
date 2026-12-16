@@ -46,6 +46,10 @@ url = "https://app.infisical.com"
 project_id = "6f1c..."
 environment = "prod"
 path = "/{factory}"
+
+[langfuse]
+url = "http://localhost:3000"
+project_id = "cm..."
 ```
 
 ### Core
@@ -86,6 +90,16 @@ Both must be at least 1.
 
 See [Secrets](#secrets).
 
+### Traces
+
+| Key | Default | Description |
+| --- | --- | --- |
+| `langfuse.url` | Off | Export every task as a trace to this Langfuse instance |
+| `langfuse.project_id` | None | The Langfuse project. With it, `ofrd` authenticates as Langfuse v4 asks; without it, with Basic credentials as earlier versions ask. |
+
+Without `[langfuse]`, the standard `OTEL_EXPORTER_OTLP_*` variables send traces
+to any OTLP backend. See [Traces](telemetry.md).
+
 ### Webhook ingress
 
 | Key | Default | Description |
@@ -125,6 +139,8 @@ ofr ps
 | Each secret a factory declares | Read by name when a run needs it; never stored |
 | The variable named by `api_token_secret` | The TCP listener's bearer token |
 | `INFISICAL_UNIVERSAL_AUTH_CLIENT_ID`, `INFISICAL_UNIVERSAL_AUTH_CLIENT_SECRET` | The machine identity `ofrd` logs in to Infisical as. Required with `[secrets.infisical]`. |
+| `LANGFUSE_SECRET_KEY`, `LANGFUSE_PUBLIC_KEY` | The Langfuse project's API keys. Required with `[langfuse]`; the public key only without `project_id`. |
+| `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, `OTEL_EXPORTER_OTLP_HEADERS`, `OTEL_EXPORTER_OTLP_TRACES_HEADERS` | Where traces go without `[langfuse]`; see [Traces](telemetry.md) |
 | `RUST_LOG` | Log level |
 
 ## Secrets

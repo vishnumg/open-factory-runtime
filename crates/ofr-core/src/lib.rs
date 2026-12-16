@@ -18,6 +18,8 @@
 //! A task the foreman runs, started by hand or in a thread, is a conversation:
 //! after each of the foreman's turns it waits for your next message (see `chat`).
 //!
+//! Every task can be exported as an OpenTelemetry trace (see `telemetry`).
+//!
 //! Each task keeps a journal, so a restarted ofrd picks up tasks that were
 //! waiting for a person where they were (see `journal`; ofr's choice).
 
@@ -34,6 +36,7 @@ pub mod ingress;
 mod journal;
 mod runtime;
 mod scope;
+pub mod telemetry;
 pub mod triggers;
 
 pub use adapters::*;
@@ -42,3 +45,4 @@ pub use control::CONTROL_SERVER_NAME;
 pub use egress::{Egress, EgressPolicy};
 pub use ofr_types::SecretSource;
 pub use runtime::{Adapters, EVENT_PAYLOAD, Runtime, RuntimeConfig, RuntimeError};
+pub use telemetry::TelemetryConfig;

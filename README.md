@@ -34,6 +34,8 @@ choice is documented in [Spec conformance](docs/spec-conformance.md).
   terminal, through the API or in a Slack thread.
 - **Durable state.** Tasks, runs and activity are kept in SQLite. Tasks waiting
   for a person survive a restart of the daemon.
+- **Traces.** Every task can be exported as an OpenTelemetry trace, with its
+  runs, agent turns, tool calls, tokens and cost, to Langfuse or any OTLP backend.
 - **One API.** The `ofrd` daemon serves an HTTP and JSON `/v1` API over a Unix
   socket, and optionally over TCP with TLS and a bearer token for remote clients
   such as the [control centre](https://github.com/vishnumg/open-factory-control).
@@ -51,6 +53,7 @@ choice is documented in [Spec conformance](docs/spec-conformance.md).
 | Cloud identity (`cloudProviders`) | §5.1 | Implemented (AWS, GCP; needs an HTTPS `ingress_url`) |
 | Harnesses other than `claude-code` | §4 | Planned. Factories using them validate and resolve |
 | Evaluation: scorers and benchmarks | §5.7, §5.8 | Planned. Factories using them validate and resolve |
+| Traces (OTLP, Langfuse) | Not in the spec | Implemented |
 
 The architecture and roadmap are on the
 [architecture page](https://claude.ai/artifact/8EDKipwfytgS9iQ2Ci4UWF).
@@ -126,6 +129,7 @@ pauses at each gate for your answer. See [Running tasks](docs/running-tasks.md).
 | [Network policy](docs/network-policy.md) | Limiting a run's egress, platform hosts, finding blocked hosts, how it is enforced |
 | [Cloud identity](docs/cloud-identity.md) | AWS and GCP credentials for runs through ofrd's OIDC issuer, `ofr identity` |
 | [Exposing the ingress](docs/public-ingress.md) | Giving Slack and GitHub a public address: a reverse proxy on a server, or a tunnel (cloudflared, ngrok, Tailscale Funnel) on a laptop |
+| [Traces](docs/telemetry.md) | Tasks as OpenTelemetry traces in Langfuse or another OTLP backend |
 | [Daemon configuration](docs/ofrd.md) | `ofrd.toml`, running `ofrd` as a service, the TCP listener, logs, the factory change API |
 | [Spec conformance](docs/spec-conformance.md) | Spec version, vendored schemas, and every choice ofr makes where the spec is silent |
 | [Security](SECURITY.md) | Threat model, sandboxing, secrets, and how to report a vulnerability |

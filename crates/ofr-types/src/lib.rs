@@ -339,6 +339,19 @@ pub struct SystemView {
     /// configured, so a setup screen can say where to set a missing secret.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secret_store: Option<SecretStoreView>,
+    /// Where ofrd exports traces, when it does. Never a credential.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub telemetry: Option<TelemetryView>,
+}
+
+/// Where ofrd exports traces.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", tag = "type")]
+pub enum TelemetryView {
+    /// `[langfuse]`: traces to Langfuse's OTLP endpoint (and, later, scores).
+    Langfuse { url: String },
+    /// The standard `OTEL_EXPORTER_OTLP_*` variables: traces to any OTLP/HTTP endpoint.
+    Otlp { endpoint: String },
 }
 
 /// A secret store ofrd reads: where values are set. Never a credential.

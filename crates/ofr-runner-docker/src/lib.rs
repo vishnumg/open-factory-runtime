@@ -12,6 +12,7 @@
 //! container's proxy variables point at the proxy (see `proxy`).
 
 mod proxy;
+mod registry;
 
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
@@ -148,7 +149,12 @@ impl DockerRunner {
         }
     }
 
-    async fn ensure_image(&self, image: &str, notice: &(dyn Fn(String) + Send + Sync)) -> Result<(), String> {
+    async fn ensure_image(
+        &self,
+        image: &str,
+        credentials: Option<bollard::auth::DockerCredentials>,
+        notice: &(dyn Fn(String) + Send + Sync),
+    ) -> Result<(), String> {
         if self
             .docker
             .inspect_image(image, None::<bollard::query_parameters::InspectImageOptions>)
@@ -162,7 +168,7 @@ impl DockerRunner {
             from_image: Some(image.to_string()),
             ..Default::default()
         };
-        let mut pull = self.docker.create_image(Some(options), None, None);
+        let mut pull = self.docker.create_image(Some(options), None, credentials);
         while let Some(step) = pull.next().await {
             step.map_err(|e| format!("could not pull image {image}: {e}"))?;
         }
@@ -221,7 +227,7 @@ impl Runner for DockerRunner {
         let os = platform.os.unwrap_or_default();
         if os != Os::Linux {
             return Err(format!(
-                "runner `{name}` is for {}; this ofrd runs Linux containers, and other platforms arrive in phase 4",
+                "runner `{name}` is for {}; this ofrd's runner (docker) provides only Linux containers",
                 match os {
                     Os::Macos => "macOS",
                     Os::Windows => "Windows",
@@ -233,25 +239,29 @@ impl Runner for DockerRunner {
             && arch != host_arch()
         {
             return Err(format!(
-                "runner `{name}` asks for {arch}, and this host runs {}",
+                "runner `{name}` asks for {arch}; this ofrd's runner (docker) provides only this host's {}",
                 host_arch()
             ));
         }
         if request.spec.capabilities.as_ref().is_some_and(|c| c.computer_use) {
             return Err(format!(
-                "runner `{name}` asks for computer use, which ofr provides from phase 4"
+                "runner `{name}` asks for computer use, which this ofrd's runner (docker) does not provide"
             ));
         }
         let linux = platform
             .linux
             .ok_or_else(|| format!("runner `{name}` declares no platform.linux.dockerImage (§5.5)"))?;
-        if linux.registry_credential_secret_name.is_some() {
-            return Err(format!(
-                "runner `{name}` needs registry credentials, which ofr does not support yet"
-            ));
-        }
         let image = linux.docker_image;
-        self.ensure_image(&image, notice).await?;
+        let credentials = match &request.registry_credentials {
+            Some(config) => Some(registry::credentials(config, &image).map_err(|e| {
+                format!(
+                    "runner `{name}`'s registry credential ({}): {e}",
+                    linux.registry_credential_secret_name.as_deref().unwrap_or_default()
+                )
+            })?),
+            None => None,
+        };
+        self.ensure_image(&image, credentials, notice).await?;
 
         let mut labels = HashMap::from([
             (DAEMON_LABEL.to_string(), self.daemon.clone()),

@@ -40,6 +40,27 @@ waits for a person, together with its blueprint position.
   from Infisical ([Secrets](ofrd.md#secrets)).
 - **git** in the runner image, when the run spec lists repositories.
 
+## Runners
+
+A runner (`runners/<name>.yaml`, §5.5) chooses the run's image, CPU and memory,
+and setup commands. The local Docker runner provides Linux containers on the
+host's architecture. A runner for macOS or Windows, for another architecture, or
+with `capabilities.computerUse: true` ends the run as `ERROR`.
+
+A private image is pulled with the secret its
+`platform.linux.registryCredentialSecretName` names. Its value is a Docker config
+JSON, the format of `~/.docker/config.json` and Kubernetes image pull secrets:
+
+```json
+{"auths": {"ghcr.io": {"username": "me", "password": "<token>"}}}
+```
+
+`"auth": "<base64 of user:password>"` may replace the pair. The image's registry
+(`docker.io` for Docker Hub images) must be one of the `auths`, or the run ends as
+`ERROR` naming it. The value never enters the sandbox, and `ofr secret ls` lists
+it as a registry credential. An image already on the host is used without
+pulling it again.
+
 ## The sandbox
 
 Before the agent starts, each repository in the run spec is cloned on its default

@@ -185,6 +185,10 @@ pub struct SandboxRequest {
     pub env: Vec<(String, String)>,
     pub mounts: Vec<Mount>,
     pub network: SandboxNetwork,
+    /// The value of the runner's `platform.linux.registryCredentialSecretName`
+    /// (§5.5), for pulling its image: a Docker config JSON
+    /// (`{"auths": {"<registry>": {...}}}`, ofr's choice). It never enters the sandbox.
+    pub registry_credentials: Option<String>,
 }
 
 /// A sandbox's network.

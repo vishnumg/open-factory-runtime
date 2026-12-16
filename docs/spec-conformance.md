@@ -89,6 +89,14 @@ rule; these choices fill its gaps, following Warp where it has an answer:
 - **Enforcement is HTTP proxying** on a network with no route out: anything
   that does not use the proxy fails closed.
 
+## Runners
+
+- **A registry credential is a Docker config JSON** (`{"auths": {...}}`), and the
+  image's registry must be one of its `auths` (Warp's rule). The spec says only
+  "secret name holding registry credentials".
+- **What the runner cannot provide fails closed**: macOS and Windows runners,
+  another architecture than the host's, and `computerUse` end as `ERROR`.
+
 ## Repositories
 
 - **Repositories are cloned, and nothing more.** Before the agent starts, each

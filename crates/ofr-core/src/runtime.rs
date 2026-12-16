@@ -2203,6 +2203,21 @@ async fn prepare(
             m
         },
         network: sandbox_network(inner, ctx, run, spec, &c),
+        registry_credentials: match runner_spec
+            .platform
+            .as_ref()
+            .and_then(|p| p.linux.as_ref())
+            .and_then(|l| l.registry_credential_secret_name.as_deref())
+        {
+            Some(name) => {
+                let factory = ctx.factory.view.name.as_str();
+                let value =
+                    required_secret(a.secrets.as_ref(), factory, name, "the runner's registry credential").await?;
+                ctx.secret_values.write().unwrap().insert(value.clone());
+                Some(value)
+            }
+            None => None,
+        },
     };
     let sandbox = a.runner.create(request, &notice).await.map_err(Stop::error)?;
     ctx.sandboxes.lock().unwrap().push(sandbox.clone());

@@ -176,11 +176,12 @@ async fn walk(
                 outputs: outputs.clone(),
             },
         );
-        let (did, target) = match children.get(&stage.worker) {
-            Some(child) if kind != Kind::Inline => (child.run.id, child.diff_target()),
-            _ => (driver.run.id, driver.diff_target()),
+        let did = match children.get(&stage.worker) {
+            Some(child) if kind != Kind::Inline => child,
+            _ => &*driver,
         };
-        crate::scoring::stage_finished(inner, ctx, &current, did, target, seq).await;
+        let (worker, target) = (did.run.worker.clone(), did.diff_target());
+        crate::scoring::stage_finished(inner, ctx, &current, did.run.id, &worker, target, seq).await;
         // A benchmark trial of a stage ends when the stage does (§5.8).
         if finish.to == END || ctx.trial.as_ref().and_then(|t| t.stage.as_deref()) == Some(current.as_str()) {
             return Ok(finish.outputs.or(outputs).unwrap_or_default());

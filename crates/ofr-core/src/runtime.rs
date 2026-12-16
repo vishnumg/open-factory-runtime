@@ -2001,8 +2001,10 @@ pub(crate) async fn close_run(
     }
     // What the run changed in its repositories, for scorers to judge (§5.7).
     if !interrupted && ctx.judge.is_none() && !ctx.factory.factory.scorers.is_empty() {
-        let diffs = run_diffs(inner, ctx, live.diff_target()).await;
-        crate::scoring::save_diffs(inner, live.run.id, &diffs);
+        // Diffs kept when a stage finished stay when the sandbox can't be read.
+        if let Some(diffs) = run_diffs(inner, ctx, live.diff_target()).await {
+            crate::scoring::save_diffs(inner, live.run.id, &diffs);
+        }
     }
     let run = &mut live.run;
     match outcome {
@@ -2025,9 +2027,14 @@ pub(crate) async fn close_run(
 
 /// The diff of each repository checked out in a run's sandbox, from the
 /// commit it was checked out at to what is there now, untracked files
-/// included, as `(directory name, diff)`. Empty when the sandbox is gone.
-pub(crate) async fn run_diffs(inner: &Inner, ctx: &TaskCtx, target: Option<DiffTarget>) -> Vec<(String, String)> {
-    let Some(home) = target else { return vec![] };
+/// included, as `(directory name, diff)`. `None` when the sandbox could not
+/// be read, as when it is gone.
+pub(crate) async fn run_diffs(
+    inner: &Inner,
+    ctx: &TaskCtx,
+    target: Option<DiffTarget>,
+) -> Option<Vec<(String, String)>> {
+    let home = target?;
     let sandbox = ctx
         .sandboxes
         .lock()
@@ -2035,7 +2042,26 @@ pub(crate) async fn run_diffs(inner: &Inner, ctx: &TaskCtx, target: Option<DiffT
         .iter()
         .find(|s| s.id() == home.sandbox)
         .cloned();
-    let Some(sandbox) = sandbox else { return vec![] };
+    let sandbox = match sandbox {
+        Some(s) => s,
+        // A sandbox from before a restart that no turn has resumed: attached
+        // only to read the diff, so without the run's egress proxy. It stays
+        // among the journal's sandboxes, which the task removes when it ends.
+        None if ctx.journal_sandboxes.lock().unwrap().contains(&home.sandbox) => {
+            let network = SandboxNetwork {
+                egress: None,
+                host_services: vec![],
+            };
+            match inner.adapters.runner.attach(&home.sandbox, network).await {
+                Ok(s) => s,
+                Err(e) => {
+                    tracing::warn!(run = %home.run, error = %e, "could not attach a run's sandbox to read its diff");
+                    return None;
+                }
+            }
+        }
+        None => return None,
+    };
     let mut out = vec![];
     for (path, commit) in crate::scoring::checkouts(inner, ctx.id, home.run) {
         // A scratch index, so the agent's own index is left as it was.
@@ -2054,10 +2080,13 @@ pub(crate) async fn run_diffs(inner: &Inner, ctx: &TaskCtx, target: Option<DiffT
                 let name = path.rsplit('/').next().unwrap_or(&path).to_string();
                 out.push((name, o.output));
             }
-            Err(e) => tracing::warn!(run = %home.run, error = %format!("{e:#}"), "could not read a run's diff"),
+            Err(e) => {
+                tracing::warn!(run = %home.run, error = %format!("{e:#}"), "could not read a run's diff");
+                return None;
+            }
         }
     }
-    out
+    Some(out)
 }
 
 /// Where a run's repositories are, for `run_diffs`.

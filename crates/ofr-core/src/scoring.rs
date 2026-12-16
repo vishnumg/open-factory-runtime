@@ -100,12 +100,15 @@ pub(crate) fn run_ended(inner: &Arc<Inner>, ctx: &Arc<TaskCtx>, run: &RunView) {
 
 /// A stage's worker named the edge out of it: the scorers that target the
 /// stage judge this visit. `run` is the run that did the stage's work, and
-/// `seq` is where its `stage_finished` was recorded.
+/// `seq` is where its `stage_finished` was recorded. The run's diffs are
+/// kept too when a worker scorer targets its `worker`, while its sandbox is
+/// surely there to read.
 pub(crate) async fn stage_finished(
     inner: &Arc<Inner>,
     ctx: &Arc<TaskCtx>,
     stage: &str,
     run: RunId,
+    worker: &str,
     target: Option<DiffTarget>,
     seq: Option<u64>,
 ) {
@@ -127,14 +130,23 @@ pub(crate) async fn stage_finished(
         .filter(|s| ctx.trial.is_some() || sampled(s.file.sampling_rate, ctx.id, &s.file.name, &unit))
         .map(|s| s.slug.clone())
         .collect();
-    if scorers.is_empty() {
+    let worker_scored = ctx
+        .factory
+        .factory
+        .scorers
+        .values()
+        .any(|s| s.file.workers.as_ref().is_some_and(|w| w.iter().any(|x| x == worker)));
+    if scorers.is_empty() && !worker_scored {
         return;
     }
     // The stage's run goes on, so its repositories are read now.
     let diffs = run_diffs(inner, ctx, target).await;
+    if worker_scored && let Some(diffs) = &diffs {
+        save_diffs(inner, run, diffs);
+    }
     for slug in scorers {
         let judge = Judge::of(&ctx.factory, &slug);
-        start(inner, &ctx.factory, ctx.id, judge, unit.clone(), Some(diffs.clone()));
+        start(inner, &ctx.factory, ctx.id, judge, unit.clone(), diffs.clone());
     }
 }
 
@@ -570,7 +582,9 @@ fn diffs_dir(inner: &Inner, run: RunId) -> std::path::PathBuf {
         .join("diffs")
 }
 
-/// Keep a run's diffs, replacing the ones kept before.
+/// Keep a run's diffs, replacing the ones kept before: a sandbox read with
+/// nothing changed clears them. Callers that could not read the sandbox
+/// leave them as they are.
 pub(crate) fn save_diffs(inner: &Inner, run: RunId, diffs: &[(String, String)]) {
     let dir = diffs_dir(inner, run);
     let _ = std::fs::remove_dir_all(&dir);

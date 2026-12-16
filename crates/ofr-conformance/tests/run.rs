@@ -3924,6 +3924,61 @@ async fn an_idle_conversation_sleeps_then_ends() {
     ofrd.stop().await;
 }
 
+/// When an idle conversation sleeps, the sandboxes of its finished child
+/// runs stop too, and are kept until the task ends. The next message wakes
+/// only the foreman's.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_idle_conversation_stops_its_finished_runs_sandboxes() {
+    if !docker_available().await {
+        return;
+    }
+    let ofrd = Ofrd::start_tuned(tempfile::tempdir().unwrap(), &[], STUB_LOGIN, |c| {
+        c.conversation_sleep = Duration::from_secs(2);
+        c.conversation_end = Duration::from_secs(600);
+    })
+    .await;
+    let c = &ofrd.client;
+    let f = basic("", "description: helps");
+    let task = submit(c, f.path(), None, "spawn: helper: say: from the child\nsay: hi").await;
+    let id = task.id.to_string();
+    let label = format!("label=ofr.task={id}");
+    let seen = next_turn(c, &task, 0).await;
+    assert_eq!(c.task(&id).await.unwrap().runs.len(), 2, "{seen:#?}");
+    let slept = until(
+        c,
+        &task,
+        seen.last().unwrap().seq,
+        |a| matches!(&a.kind, ActivityKind::Notice { message } if message.contains("sleeps")),
+    )
+    .await;
+    assert_eq!(containers_running(&label).await, 0, "every sandbox should be stopped");
+    let all = tokio::process::Command::new("docker")
+        .args(["ps", "-aq", "--filter", &label])
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&all.stdout).lines().count(),
+        2,
+        "the sandboxes should be kept"
+    );
+
+    // Waking starts the foreman's sandbox only.
+    c.send_message(&id, &say("history")).await.unwrap();
+    next_turn(c, &task, slept.last().unwrap().seq).await;
+    assert_eq!(
+        containers_running(&label).await,
+        1,
+        "only the foreman's sandbox should wake"
+    );
+
+    c.end_task(&id, &EndTask::default()).await.unwrap();
+    let (done, activity) = finish(c, &task).await;
+    assert_eq!(done.state, RunState::Succeeded, "{activity:#?}");
+    assert!(containers_gone(&label).await, "the sandboxes were not removed");
+    ofrd.stop().await;
+}
+
 /// A conversation waiting for your turn survives a restart, and the next
 /// message resumes the foreman's session.
 #[tokio::test(flavor = "multi_thread")]

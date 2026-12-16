@@ -163,6 +163,8 @@ pub(crate) struct TaskCtx {
     replay: Mutex<Option<Replay>>,
     /// Sandboxes the journal shows, which a recovered task removes when it ends.
     journal_sandboxes: Mutex<Vec<String>>,
+    /// Sandboxes of runs that have finished, which an idle conversation stops.
+    finished_sandboxes: Mutex<Vec<String>>,
     /// Turns and sandbox preparations in progress, which a stop interrupts.
     active: AtomicUsize,
     /// The thread the task talks in, when it started in one.
@@ -1166,6 +1168,7 @@ fn new_ctx(
         payload,
         replay: Mutex::new(None),
         journal_sandboxes: Mutex::new(vec![]),
+        finished_sandboxes: Mutex::new(vec![]),
         active: AtomicUsize::new(0),
         flow: Mutex::new(None),
         conversation,
@@ -1649,21 +1652,24 @@ pub(crate) struct Live {
 }
 
 impl Live {
-    /// Whether the run's harness session is running.
-    pub fn awake(&self) -> bool {
-        self.session.is_some()
-    }
-
     /// End the session and stop its sandbox, keeping both to resume on the
     /// next turn. Returns the sandbox's id.
+    /// After a restart, before the session is resumed, its sandbox may still
+    /// be running: it is stopped too.
     pub(crate) async fn sleep(&mut self, inner: &Inner, ctx: &TaskCtx) -> Option<String> {
         let home = self.home.clone()?;
-        let session = self.session.take()?;
-        session.close().await;
-        close_endpoints(inner, self.run.id);
-        ctx.sandboxes.lock().unwrap().retain(|s| s.id() != home.sandbox);
-        // Removed with the task's other sandboxes if the task ends asleep.
-        ctx.journal_sandboxes.lock().unwrap().push(home.sandbox.clone());
+        match self.session.take() {
+            Some(session) => {
+                session.close().await;
+                close_endpoints(inner, self.run.id);
+                ctx.sandboxes.lock().unwrap().retain(|s| s.id() != home.sandbox);
+                // Removed with the task's other sandboxes if the task ends asleep.
+                ctx.journal_sandboxes.lock().unwrap().push(home.sandbox.clone());
+            }
+            // Already among the journal's sandboxes, which the task removes when it ends.
+            None if self.resume.is_some() => {}
+            None => return None,
+        }
         if let Err(e) = inner.adapters.runner.stop(&home.sandbox).await {
             tracing::warn!(task = %ctx.id, error = %format!("{e:#}"), "could not stop a sandbox");
         }
@@ -1671,6 +1677,23 @@ impl Live {
         self.resume = Some(home);
         Some(id)
     }
+}
+
+/// Stop the sandboxes of the task's runs that have finished, as when a
+/// conversation sleeps, keeping them so the task removes them when it ends.
+/// Returns how many were stopped.
+pub(crate) async fn stop_finished_sandboxes(inner: &Inner, ctx: &TaskCtx) -> usize {
+    let ids = ctx.finished_sandboxes.lock().unwrap().clone();
+    let mut stopped = 0;
+    for id in ids {
+        match inner.adapters.runner.stop(&id).await {
+            Ok(()) => stopped += 1,
+            Err(e) => {
+                tracing::warn!(task = %ctx.id, sandbox = %id, error = %format!("{e:#}"), "could not stop a finished run's sandbox")
+            }
+        }
+    }
+    stopped
 }
 
 /// Where a run's session lives, to resume it after a restart or a sleep.
@@ -1924,6 +1947,14 @@ pub(crate) async fn close_run(
     mut live: Live,
     outcome: Result<(), Stop>,
 ) -> RunView {
+    // Its sandbox is no longer needed until the task ends; an idle
+    // conversation stops it. After a restart, so is a replayed run's.
+    if let Some(home) = &live.home {
+        let mut finished = ctx.finished_sandboxes.lock().unwrap();
+        if !finished.contains(&home.sandbox) {
+            finished.push(home.sandbox.clone());
+        }
+    }
     // A run that ended before the restart keeps the row it ended with.
     if ctx.replaying()
         && let Ok(Some(task)) = inner.adapters.store.task(ctx.id)

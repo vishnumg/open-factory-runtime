@@ -8,9 +8,9 @@ use std::sync::Mutex;
 
 use anyhow::Context;
 use jiff::Timestamp;
-use ofr_core::{ActivityFilter, Store, TaskFilter};
+use ofr_core::{ActivityFilter, ScoreFilter, Store, TaskFilter};
 use ofr_types::{
-    Activity, DeliveryView, FactoryView, QuestionView, RunId, RunState, RunView, Target, TaskId, TaskView,
+    Activity, DeliveryView, FactoryView, QuestionView, RunId, RunState, RunView, ScoreView, Target, TaskId, TaskView,
 };
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde_json::Value;
@@ -90,6 +90,21 @@ CREATE TABLE steps (
 );
 CREATE INDEX steps_task ON steps (task, seq);
 "#,
+    r#"
+ALTER TABLE runs ADD COLUMN scorer TEXT;
+CREATE TABLE scores (
+    task TEXT NOT NULL REFERENCES tasks (id),
+    scorer TEXT NOT NULL,
+    unit TEXT NOT NULL,
+    factory TEXT NOT NULL,
+    status TEXT NOT NULL,
+    passed INTEGER,
+    created_at TEXT NOT NULL,
+    body TEXT NOT NULL,
+    PRIMARY KEY (task, scorer, unit)
+);
+CREATE INDEX scores_factory ON scores (factory, created_at);
+"#,
 ];
 
 /// Deliveries kept per factory and source; older ones are dropped (ofr's choice).
@@ -162,6 +177,7 @@ fn run_from_row(r: &Row<'_>) -> rusqlite::Result<RunView> {
         result: r.get("result")?,
         cost_usd: r.get("cost_usd")?,
         stage: r.get("stage")?,
+        scorer: r.get("scorer")?,
     })
 }
 
@@ -266,8 +282,8 @@ impl Store for SqliteStore {
 
     fn put_run(&self, r: &RunView) -> anyhow::Result<()> {
         self.conn.lock().unwrap().execute(
-            "INSERT INTO runs (id, task, parent, worker, state, reason, created_at, finished_at, result, cost_usd, stage)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+            "INSERT INTO runs (id, task, parent, worker, state, reason, created_at, finished_at, result, cost_usd, stage, scorer)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
              ON CONFLICT (id) DO UPDATE SET state = excluded.state, reason = excluded.reason,
                 finished_at = excluded.finished_at, result = excluded.result, cost_usd = excluded.cost_usd,
                 stage = excluded.stage",
@@ -283,6 +299,7 @@ impl Store for SqliteStore {
                 r.result,
                 r.cost_usd,
                 r.stage,
+                r.scorer,
             ],
         )?;
         Ok(())
@@ -506,6 +523,55 @@ impl Store for SqliteStore {
     fn blob_dir(&self) -> PathBuf {
         self.blobs.clone()
     }
+
+    fn put_score(&self, s: &ScoreView) -> anyhow::Result<()> {
+        self.conn.lock().unwrap().execute(
+            "INSERT INTO scores (task, scorer, unit, factory, status, passed, created_at, body)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT (task, scorer, unit) DO UPDATE SET status = excluded.status, passed = excluded.passed,
+                created_at = excluded.created_at, body = excluded.body",
+            params![
+                s.task.to_string(),
+                s.scorer,
+                s.unit.key(),
+                s.factory,
+                serde_json::to_value(s.status)?.as_str().unwrap_or_default(),
+                s.passed,
+                ts(&s.created_at),
+                serde_json::to_string(s)?,
+            ],
+        )?;
+        Ok(())
+    }
+
+    fn scores(&self, f: &ScoreFilter) -> anyhow::Result<Vec<ScoreView>> {
+        let conn = self.conn.lock().unwrap();
+        let status = f
+            .status
+            .map(|s| serde_json::to_value(s).map(|v| v.as_str().unwrap_or_default().to_string()))
+            .transpose()?;
+        let mut stmt = conn.prepare(
+            "SELECT body FROM scores
+             WHERE (?1 IS NULL OR factory = ?1) AND (?2 IS NULL OR task = ?2) AND (?3 IS NULL OR scorer = ?3)
+               AND (?4 IS NULL OR status = ?4) AND (?5 = 0 OR passed = 0)
+             ORDER BY created_at DESC, rowid DESC LIMIT ?6",
+        )?;
+        let rows = stmt
+            .query_map(
+                params![
+                    f.factory,
+                    f.task.map(|t| t.to_string()),
+                    f.scorer,
+                    status,
+                    f.failing,
+                    f.limit as i64
+                ],
+                |r| r.get::<_, String>(0),
+            )?
+            .map(|b| Ok(serde_json::from_str(&b?)?))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
 }
 
 #[cfg(test)]
@@ -551,6 +617,7 @@ mod tests {
             result: None,
             cost_usd: None,
             stage: None,
+            scorer: None,
         }
     }
 

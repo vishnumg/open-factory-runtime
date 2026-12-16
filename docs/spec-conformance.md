@@ -244,6 +244,29 @@ infrastructure-killed task as `ERROR`, not retryable.
 - Stopping `ofrd` interrupts turns in progress and leaves waiting tasks and their
   containers for the next `ofrd`.
 
+## Scorers
+
+See [Evaluation](evaluation.md).
+
+- **A judgment is a run**: a judge run of the task it judges, under the judged
+  run, with the scorer's run spec. It has no repositories, network policy,
+  cloud identity or skills; its only tool is `submit_score`. It never changes
+  the task's state.
+- **When a unit is complete** (§5.7 says scorers evaluate "completed work"): a
+  worker's run ending `SUCCEEDED` or `FAILED`, a stage's worker naming the edge
+  out of the stage, a task ending `SUCCEEDED` or `FAILED`. Runs ending `ERROR`
+  or `CANCELLED` are not judged automatically.
+- **`samplingRate`** is applied as one draw per scorer and unit, derived from a
+  hash of the task, scorer and unit, so it never changes.
+- **Top-level `mcpServers` apply to judges** as the level above
+  `scorerDefaults`, as they apply to workers above `workerDefaults`.
+- **Evidence**: rubric, transcript (tool results cut to 8 KB), result, and each
+  checked-out repository's diff from its checkout commit (cut to 200 KB).
+- **A judge that returns no label is a scoring error**, never a failing
+  verdict, and is not retried. A judge cut off by a restart is not resumed.
+- **`ofr score`** judges on demand with the factory as it is added now; a new
+  score of a unit replaces the earlier one.
+
 ## Traces
 
 The spec says nothing about telemetry. See [Traces](telemetry.md).

@@ -2583,6 +2583,7 @@ async fn a_queued_task_survives_a_restart() {
         result: None,
         cost_usd: None,
         stage: None,
+        scorer: None,
     };
     store.put_run(&root).unwrap();
     store
@@ -2640,6 +2641,7 @@ async fn a_task_without_a_journal_ends_in_error() {
         result: None,
         cost_usd: None,
         stage: None,
+        scorer: None,
     };
     store.put_run(&run).unwrap();
     drop(store);
@@ -3945,6 +3947,8 @@ type Received = (Option<String>, serde_json::Value);
 #[derive(Clone, Default)]
 struct StubCollector {
     spans: Arc<std::sync::Mutex<Vec<Received>>>,
+    /// Bodies posted to Langfuse's score API, `/api/public/scores`.
+    scores: Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
 }
 
 impl StubCollector {
@@ -3970,10 +3974,18 @@ impl StubCollector {
             }
             axum::Json(serde_json::json!({}))
         }
+        async fn scores(
+            State(me): State<StubCollector>,
+            axum::Json(body): axum::Json<serde_json::Value>,
+        ) -> axum::Json<serde_json::Value> {
+            me.scores.lock().unwrap().push(body);
+            axum::Json(serde_json::json!({"id": "x"}))
+        }
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/v1/traces", l.local_addr().unwrap());
         let app = axum::Router::new()
             .route("/v1/traces", axum::routing::post(traces))
+            .route("/api/public/scores", axum::routing::post(scores))
             .with_state(me.clone());
         tokio::spawn(axum::serve(l, app).into_future());
         (me, url)
@@ -4004,6 +4016,7 @@ fn telemetry(data: &Path, endpoint: &str) -> ofr_core::TelemetryConfig {
         endpoint: endpoint.into(),
         headers: vec![("Authorization".into(), "Bearer sk-test".into())],
         cursor: data.join("telemetry-cursor"),
+        scores: None,
         view: ofr_types::TelemetryView::Otlp {
             endpoint: endpoint.into(),
         },
@@ -4140,5 +4153,388 @@ async fn an_unreachable_collector_does_not_affect_runs() {
     let (task, activity) = finish(&ofrd.client, &task).await;
     assert_eq!(task.state, RunState::Succeeded, "{activity:#?}");
     assert_eq!(messages(&activity), ["hello"]);
+    ofrd.stop().await;
+}
+
+/// A scorer file (§5.7): `good` (1.0) passes and `bad` (0.0) does not.
+fn scorer(front: &str, rubric: &str) -> String {
+    format!(
+        "---\n{front}\nlabels:\n  - value: good\n    score: 1.0\n  - value: bad\n    score: 0.0\npassingScore: 0.5\n---\n{rubric}\n"
+    )
+}
+
+/// A task's scores, once `want` of them are no longer pending.
+async fn scores(client: &Client, task: &TaskView, want: usize) -> Vec<ofr_types::ScoreView> {
+    for _ in 0..1200 {
+        let got = client.task_scores(&task.id.to_string()).await.unwrap();
+        let done = got
+            .iter()
+            .filter(|s| s.status != ofr_types::ScoreStatus::Pending)
+            .count();
+        if done >= want {
+            return got;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!(
+        "expected {want} scores; got {:#?}",
+        client.task_scores(&task.id.to_string()).await.unwrap()
+    );
+}
+
+/// The activity of one run.
+async fn run_activity(client: &Client, task: &TaskView, run: ofr_types::RunId) -> Vec<Activity> {
+    let all = until(client, task, 0, |a| {
+        a.run == Some(run) && matches!(&a.kind, ActivityKind::RunState { state, .. } if state.is_final())
+    })
+    .await;
+    all.into_iter().filter(|a| a.run == Some(run)).collect()
+}
+
+/// §5.7 scorers, §4 scorer chain: a scorer that targets a worker judges each
+/// of its runs once the run ends, in a judge run of its own under the judged
+/// run. The judge's model comes from `scorerDefaults`, never from
+/// `workerDefaults`; it reads the rubric, transcript and result in
+/// /ofr/evidence and returns a label with `submit_score`. A scorer whose
+/// `samplingRate` is 0 judges nothing by itself.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_scorer_judges_each_run() {
+    if !docker_available().await {
+        return;
+    }
+    let (collector, endpoint) = StubCollector::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let scores_url = endpoint.replace("/v1/traces", "/api/public/scores");
+    let ofrd = Ofrd::start_tuned(dir, &[], STUB_LOGIN, |c| {
+        let mut t = telemetry(&data, &endpoint);
+        t.scores = Some(scores_url);
+        c.telemetry = Some(t);
+    })
+    .await;
+    let f = basic("scorerDefaults:\n  model: judge-model\n", "description: helps");
+    for (path, text) in [
+        (
+            "scorers/quality/scorer.md",
+            scorer(
+                "name: Quality\nworkers: [helper]",
+                "file: /ofr/evidence/transcript.md\nfile: /ofr/evidence/result.md\nfile: /ofr/evidence/rubric.md\nscore: good | it said hello",
+            ),
+        ),
+        (
+            "scorers/never/scorer.md",
+            scorer("name: Never\nworkers: [helper]\nsamplingRate: 0", "score: bad | no"),
+        ),
+    ] {
+        let p = f.path().join(path);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, text).unwrap();
+    }
+    let task = submit(&ofrd.client, f.path(), Some("helper"), "say: hello").await;
+    let (task, activity) = finish(&ofrd.client, &task).await;
+    assert_eq!(task.state, RunState::Succeeded, "{activity:#?}");
+    let judged = task.runs[0].id;
+
+    let list = scores(&ofrd.client, &task, 1).await;
+    assert_eq!(list.len(), 1, "{list:#?}");
+    let s = &list[0];
+    assert_eq!(s.scorer, "Quality");
+    assert_eq!(s.unit, ofr_types::ScoreUnit::Run { run: judged });
+    assert_eq!(s.status, ofr_types::ScoreStatus::Done, "{s:#?}");
+    assert_eq!(s.label.as_deref(), Some("good"));
+    assert_eq!(s.score, Some(1.0));
+    assert_eq!(s.passed, Some(true));
+    assert_eq!(s.reasoning.as_deref(), Some("it said hello"));
+
+    // The judge is a run of the task, under the judged run; the task stays as it was.
+    let task = ofrd.client.task(&task.id.to_string()).await.unwrap();
+    assert_eq!(task.state, RunState::Succeeded);
+    let judge = task.runs.iter().find(|r| r.scorer.is_some()).unwrap();
+    assert_eq!(Some(judge.id), s.scorer_run);
+    assert_eq!(judge.scorer.as_deref(), Some("Quality"));
+    assert_eq!(judge.parent, Some(judged));
+    assert_eq!(judge.state, RunState::Succeeded);
+
+    let mine = run_activity(&ofrd.client, &task, judge.id).await;
+    let model = mine.iter().find_map(|a| match &a.kind {
+        ActivityKind::HarnessStarted { model, .. } => model.clone(),
+        _ => None,
+    });
+    assert_eq!(model.as_deref(), Some("judge-model"));
+    let said = messages(&mine);
+    assert!(
+        said[0].contains("# Transcript") && said[0].contains("**Agent:** hello"),
+        "{said:#?}"
+    );
+    assert_eq!(said[1], "hello\n");
+    assert!(
+        said[2].contains("# Quality") && said[2].contains("Passing score: 0.5"),
+        "{said:#?}"
+    );
+
+    // The verdict is on the activity stream, under the judged run, and in Langfuse.
+    let recorded = until(&ofrd.client, &task, 0, |a| {
+        matches!(a.kind, ActivityKind::ScoreRecorded { .. })
+    })
+    .await;
+    let last = recorded.last().unwrap();
+    assert_eq!(last.run, Some(judged));
+    for _ in 0..100 {
+        if !collector.scores.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let sent = collector.scores.lock().unwrap().clone();
+    assert_eq!(sent.len(), 1, "{sent:#?}");
+    assert_eq!(sent[0]["name"], "Quality");
+    assert_eq!(sent[0]["value"], 1.0);
+    assert_eq!(sent[0]["dataType"], "NUMERIC");
+    assert_eq!(sent[0]["traceId"], task.id.0.simple().to_string());
+    assert_eq!(sent[0]["comment"], "good: it said hello");
+    assert_eq!(sent[0]["observationId"], hex8(judged));
+
+    // The factory's scores, and only failing ones.
+    let all = ofrd.client.factory_scores("case", None, false, 50).await.unwrap();
+    assert_eq!(all.len(), 1);
+    let failing = ofrd.client.factory_scores("case", None, true, 50).await.unwrap();
+    assert!(failing.is_empty());
+    ofrd.stop().await;
+}
+
+fn hex8(run: ofr_types::RunId) -> String {
+    run.0.as_bytes()[..8].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// §5.7: `ofr score` judges a task on demand, whatever the sampling rate, and
+/// a new score of a unit replaces the earlier one. A label the scorer lacks
+/// is refused with the valid ones; a judge that returns no label is a scoring
+/// error, not a failing verdict.
+#[tokio::test(flavor = "multi_thread")]
+async fn scoring_on_demand_replaces_and_errors_are_not_verdicts() {
+    if !docker_available().await {
+        return;
+    }
+    let ofrd = Ofrd::start(&[]).await;
+    let f = basic("", "description: helps");
+    for (path, text) in [
+        (
+            "scorers/strict/scorer.md",
+            scorer(
+                "name: Strict\nworkers: [helper]\nsamplingRate: 0",
+                "score: great | not a label\nscore: bad | too short",
+            ),
+        ),
+        (
+            "scorers/silent/scorer.md",
+            scorer("name: Silent\nworkers: [helper]\nsamplingRate: 0", "say: no verdict"),
+        ),
+    ] {
+        let p = f.path().join(path);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, text).unwrap();
+    }
+    let task = submit(&ofrd.client, f.path(), Some("helper"), "say: hi").await;
+    let (task, _) = finish(&ofrd.client, &task).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(ofrd.client.task_scores(&task.id.to_string()).await.unwrap().is_empty());
+
+    let id = task.id.to_string();
+    let started = ofrd
+        .client
+        .score(&id, &ofr_types::ScoreRequest::default())
+        .await
+        .unwrap();
+    assert_eq!(started.len(), 2);
+    assert!(started.iter().all(|s| s.status == ofr_types::ScoreStatus::Pending));
+    let list = scores(&ofrd.client, &task, 2).await;
+    let strict = list.iter().find(|s| s.scorer == "Strict").unwrap();
+    assert_eq!(strict.label.as_deref(), Some("bad"));
+    assert_eq!(strict.passed, Some(false));
+    let silent = list.iter().find(|s| s.scorer == "Silent").unwrap();
+    assert_eq!(silent.status, ofr_types::ScoreStatus::Error);
+    assert_eq!(silent.passed, None);
+    assert!(
+        silent
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("without calling submit_score")
+    );
+
+    // The invalid label was refused with the valid ones.
+    let judge = strict.scorer_run.unwrap();
+    let mine = run_activity(&ofrd.client, &task, judge).await;
+    let errors = tool_errors(&mine);
+    assert!(
+        errors[0].contains("`great` is not one of this scorer's labels: `good`, `bad`"),
+        "{errors:?}"
+    );
+
+    // Failing lists the bad verdict only; a scoring error is not failing.
+    let failing = ofrd.client.factory_scores("case", None, true, 50).await.unwrap();
+    assert_eq!(failing.len(), 1);
+    assert_eq!(failing[0].scorer, "Strict");
+
+    // Scoring again replaces the unit's score.
+    let again = ofrd
+        .client
+        .score(
+            &id,
+            &ofr_types::ScoreRequest {
+                run: Some(task.runs[0].id.short()),
+                scorer: Some("Strict".into()),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(again.len(), 1);
+    let mut list = vec![];
+    for _ in 0..600 {
+        list = ofrd.client.task_scores(&id).await.unwrap();
+        if list.iter().all(|s| s.status != ofr_types::ScoreStatus::Pending)
+            && list.iter().any(|s| s.scorer == "Strict" && s.scorer_run != Some(judge))
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(list.len(), 2, "{list:#?}");
+    let strict = list.iter().find(|s| s.scorer == "Strict").unwrap();
+    assert_ne!(strict.scorer_run, Some(judge));
+    assert_eq!(strict.status, ofr_types::ScoreStatus::Done);
+
+    // A scorer the factory lacks is refused.
+    let err = ofrd
+        .client
+        .score(
+            &id,
+            &ofr_types::ScoreRequest {
+                run: None,
+                scorer: Some("Nope".into()),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("no scorer named `Nope`"), "{err}");
+    ofrd.stop().await;
+}
+
+/// §5.7: a stage scorer judges each visit to its stage once the stage's
+/// worker names the edge out of it, and a task scorer (`scopeMode: task`)
+/// judges the whole task once it ends. The evidence holds what the stage's
+/// run changed in its repository, from the commit it was checked out at.
+#[tokio::test(flavor = "multi_thread")]
+async fn stage_and_task_scorers_judge_with_diffs() {
+    if !docker_available().await {
+        return;
+    }
+    let image = git_image().await;
+    let ofrd = Ofrd::start(&[]).await;
+    let f = factory(&[
+        (
+            "factory.yaml",
+            "schemaVersion: \"0.1\"\nname: case\ncodeForges: [stub]\nrepositories:\n  - owner: acme\n    name: app\n\
+                 workerDefaults:\n  model: stub-model\n  runner: box\nscorerDefaults:\n  runner: plain\n\
+                 blueprint:\n  worker: foreman\n  start:\n    to: build\n  stages:\n    build:\n      worker: helper\n\
+                 \x20     outputs: The build.\n      prompt: |\n        say: finish: end | built it\n      to: end\n"
+                .to_string(),
+        ),
+        (
+            "runners/box.yaml",
+            format!(
+                "platform:\n  os: linux\n  linux:\n    dockerImage: {image}\n\
+                 setupCommands:\n  - echo changed >> README.md\n  - echo new > NEW.md\n"
+            ),
+        ),
+        ("runners/plain.yaml", runner("")),
+        ("workers/foreman/worker.md", worker("workerRole: foreman", "Foreman.")),
+        ("workers/helper/worker.md", worker("description: helps", "Helper.")),
+        (
+            "scorers/stage/scorer.md",
+            scorer(
+                "name: Build quality\nstages: [build]",
+                "file: /ofr/evidence/diffs/app.diff\nfile: /ofr/evidence/result.md\nscore: good | fine",
+            ),
+        ),
+        (
+            "scorers/task/scorer.md",
+            scorer(
+                "name: Whole task\nscopeMode: task",
+                "file: /ofr/evidence/transcript.md\nscore: bad | meh",
+            ),
+        ),
+    ]);
+    let task = submit_to(&ofrd.client, f.path(), Target::default(), "finish: build | | build it").await;
+    let (task, activity) = finish(&ofrd.client, &task).await;
+    assert_eq!(task.state, RunState::Succeeded, "{activity:#?}");
+    let list = scores(&ofrd.client, &task, 2).await;
+    assert_eq!(list.len(), 2, "{list:#?}");
+
+    let stage = list.iter().find(|s| s.scorer == "Build quality").unwrap();
+    let ofr_types::ScoreUnit::Stage { stage: name, run, .. } = &stage.unit else {
+        panic!("{stage:#?}")
+    };
+    assert_eq!(name, "build");
+    let helper = task.runs.iter().find(|r| r.worker == "helper").unwrap();
+    assert_eq!(*run, helper.id);
+    assert_eq!(stage.label.as_deref(), Some("good"));
+    let mine = run_activity(&ofrd.client, &task, stage.scorer_run.unwrap()).await;
+    let said = messages(&mine);
+    assert!(said[0].contains("+changed") && said[0].contains("+new"), "{said:#?}");
+    assert_eq!(said[1], "finish: end | built it\n");
+
+    let whole = list.iter().find(|s| s.scorer == "Whole task").unwrap();
+    assert_eq!(whole.unit, ofr_types::ScoreUnit::Task);
+    assert_eq!(whole.passed, Some(false));
+    let judge = whole.scorer_run.unwrap();
+    let task = ofrd.client.task(&task.id.to_string()).await.unwrap();
+    assert_eq!(
+        task.runs.iter().find(|r| r.id == judge).unwrap().parent,
+        Some(task.runs[0].id)
+    );
+    let mine = run_activity(&ofrd.client, &task, judge).await;
+    let transcript = &messages(&mine)[0];
+    // The whole tree, without other judges.
+    assert!(
+        transcript.contains("## foreman") && transcript.contains("## helper"),
+        "{transcript}"
+    );
+    assert!(!transcript.contains("Build quality"), "{transcript}");
+    ofrd.stop().await;
+}
+
+/// §5.7, ofr's choice: a judge that was working when ofrd stopped is not
+/// resumed; its score ends as a scoring error.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_judge_cut_off_by_a_restart_is_a_scoring_error() {
+    if !docker_available().await {
+        return;
+    }
+    let ofrd = Ofrd::start(&[]).await;
+    let f = basic("", "description: helps");
+    let p = f.path().join("scorers/slow/scorer.md");
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    std::fs::write(
+        p,
+        scorer("name: Slow\nworkers: [helper]", "sleep: 60\nscore: good | late"),
+    )
+    .unwrap();
+    let task = submit(&ofrd.client, f.path(), Some("helper"), "say: hi").await;
+    let (task, _) = finish(&ofrd.client, &task).await;
+    // Wait for the judge's turn to start.
+    until(&ofrd.client, &task, 0, |a| {
+        matches!(a.kind, ActivityKind::HarnessStarted { .. }) && a.run != Some(task.runs[0].id)
+    })
+    .await;
+    let dir = ofrd.crash().await;
+    let ofrd = Ofrd::start_in(dir, &[], STUB_LOGIN).await;
+    let list = ofrd.client.task_scores(&task.id.to_string()).await.unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].status, ofr_types::ScoreStatus::Error);
+    assert!(list[0].error.as_deref().unwrap().contains("ofrd stopped"), "{list:#?}");
+    let task = ofrd.client.task(&task.id.to_string()).await.unwrap();
+    let judge = task.runs.iter().find(|r| r.scorer.is_some()).unwrap();
+    assert_eq!(judge.state, RunState::Error);
     ofrd.stop().await;
 }

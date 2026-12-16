@@ -15,8 +15,8 @@ use futures::Stream;
 use ofr_ofs::RunSpec;
 use ofr_ofs::model::{InstanceShape, RunnerFile};
 use ofr_types::{
-    Activity, ActivityKind, DeliveryView, FactoryView, QuestionView, RunId, RunState, RunView, SecretSource, TaskId,
-    TaskView,
+    Activity, ActivityKind, DeliveryView, FactoryView, QuestionView, RunId, RunState, RunView, ScoreView, SecretSource,
+    TaskId, TaskView,
 };
 use serde_json::{Map, Value};
 use tokio::io::AsyncWrite;
@@ -65,6 +65,35 @@ pub trait Store: Send + Sync {
     fn steps(&self, task: TaskId) -> anyhow::Result<Vec<(RunId, Value)>>;
     /// Where run blobs, such as raw harness output, are kept.
     fn blob_dir(&self) -> PathBuf;
+    /// Insert a score, or replace the one with the same task, scorer and unit.
+    fn put_score(&self, score: &ScoreView) -> anyhow::Result<()>;
+    /// Scores that match `filter`, newest first.
+    fn scores(&self, filter: &ScoreFilter) -> anyhow::Result<Vec<ScoreView>>;
+}
+
+/// Which scores to list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScoreFilter {
+    pub factory: Option<String>,
+    pub task: Option<TaskId>,
+    pub scorer: Option<String>,
+    pub status: Option<ofr_types::ScoreStatus>,
+    /// Only finished scores that did not pass.
+    pub failing: bool,
+    pub limit: usize,
+}
+
+impl Default for ScoreFilter {
+    fn default() -> Self {
+        Self {
+            factory: None,
+            task: None,
+            scorer: None,
+            status: None,
+            failing: false,
+            limit: 50,
+        }
+    }
 }
 
 /// Which tasks to list. Empty `states` means every state.

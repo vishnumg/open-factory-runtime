@@ -55,6 +55,16 @@ it sends the public and secret keys as Basic credentials, as earlier versions
 ask. Traces go to `<url>/api/public/otel/v1/traces`. `ofrd` refuses to start
 when `[langfuse]` is set and a key it needs is missing.
 
+### Scores
+
+With `[langfuse]` set, each scorer's verdict is also sent to Langfuse's score
+API (`<url>/api/public/scores`) as a numeric score named after the scorer, on
+the task's trace and the judged run's observation (the trace alone for a task
+scorer), with the label and reasoning as its comment. Its id comes from the
+task, scorer and unit, so scoring a unit again replaces it. Langfuse's own
+evaluators are not used: the factory's scorers run in `ofrd`. See
+[Evaluation](evaluation.md). Other OTLP backends get no scores.
+
 ## Other OTLP backends
 
 Without `[langfuse]`, `ofrd` reads OpenTelemetry's standard variables:

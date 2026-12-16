@@ -11,7 +11,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures::{Stream, StreamExt};
-use ofr_core::{ActivityFilter, Runtime, RuntimeError, TaskFilter};
+use ofr_core::{ActivityFilter, Runtime, RuntimeError, ScoreFilter, TaskFilter};
 use ofr_types::{
     API_VERSION, AddFactory, Answer, ErrorBody, FactoryChanges, FireAutomation, QuestionView, SecretStatus, SubmitTask,
     SystemView, VersionView,
@@ -45,12 +45,14 @@ pub fn router(rt: Runtime, system: SystemView) -> Router {
         )
         .route("/v1/factories/{f}/automations/{a}/fire", post(fire))
         .route("/v1/factories/{f}/deliveries", get(deliveries))
+        .route("/v1/factories/{f}/scores", get(factory_scores))
         .route("/v1/tasks", get(tasks))
         .route("/v1/tasks/{id}", get(task).delete(cancel))
         .route("/v1/tasks/{id}/gates/{stage}/{gate}", post(answer_gate))
         .route("/v1/tasks/{id}/stages/{stage}/decision", post(answer_decision))
         .route("/v1/tasks/{id}/messages", post(send_message))
         .route("/v1/tasks/{id}/end", post(end_task))
+        .route("/v1/tasks/{id}/scores", get(task_scores).post(score_task))
         .route("/v1/activity", get(activity))
         .with_state(rt)
 }
@@ -307,6 +309,42 @@ async fn end_task(
     body: Option<Json<ofr_types::EndTask>>,
 ) -> ApiResult<ofr_types::TaskView> {
     Ok(Json(rt.end(&id, body.map(|b| b.0).unwrap_or_default())?))
+}
+
+async fn task_scores(State(rt): State<Runtime>, Path(id): Path<String>) -> ApiResult<Vec<ofr_types::ScoreView>> {
+    Ok(Json(rt.task_scores(&id)?))
+}
+
+async fn score_task(
+    State(rt): State<Runtime>,
+    Path(id): Path<String>,
+    body: Option<Json<ofr_types::ScoreRequest>>,
+) -> ApiResult<Vec<ofr_types::ScoreView>> {
+    Ok(Json(rt.score(&id, body.map(|b| b.0).unwrap_or_default())?))
+}
+
+#[derive(Debug, Deserialize)]
+struct ScoresQuery {
+    scorer: Option<String>,
+    /// Only finished scores below the scorer's passing score.
+    #[serde(default)]
+    failing: bool,
+    limit: Option<usize>,
+}
+
+async fn factory_scores(
+    State(rt): State<Runtime>,
+    Path(f): Path<String>,
+    Query(q): Query<ScoresQuery>,
+) -> ApiResult<Vec<ofr_types::ScoreView>> {
+    let filter = ScoreFilter {
+        factory: Some(f),
+        scorer: q.scorer,
+        failing: q.failing,
+        limit: q.limit.unwrap_or(50).clamp(1, 500),
+        ..ScoreFilter::default()
+    };
+    Ok(Json(rt.scores(&filter)?))
 }
 
 #[derive(Debug, Deserialize)]

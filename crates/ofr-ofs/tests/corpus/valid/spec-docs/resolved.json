@@ -634,5 +634,50 @@
         "worker": "workers/foreman/worker.md"
       }
     }
+  },
+  "scorers": {
+    "Implementation Code Quality": {
+      "worker": "Implementation Code Quality",
+      "workerRole": "custom",
+      "harness": {
+        "type": "claude-code",
+        "model": "claude-haiku-4-5"
+      },
+      "runner": {
+        "name": "linux-standard",
+        "description": "Standard Linux x86_64 build and test sandbox.",
+        "setupCommands": [
+          "export PAGER=cat",
+          "corepack enable"
+        ],
+        "instanceShape": {
+          "vcpus": 4,
+          "memoryGb": 8
+        },
+        "platform": {
+          "os": "linux",
+          "arch": "x86_64",
+          "linux": {
+            "dockerImage": "node:22-bookworm"
+          }
+        }
+      },
+      "secrets": [],
+      "mcpServers": {
+        "linear": {
+          "url": "https://mcp.linear.app/sse"
+        }
+      },
+      "repositories": [],
+      "skills": [],
+      "prompt": "# Rubric\n\nEvaluate the completed `implement` stage run as a strict maintainer.\n",
+      "origins": {
+        "harness.model": "factory.yaml:35",
+        "harness.type": "factory.yaml:35 (bare model: runs on the default harness)",
+        "mcpServers.linear": "factory.yaml:21",
+        "prompt": "scorers/implementation-quality/scorer.md",
+        "runner": "factory.yaml:36"
+      }
+    }
   }
 }

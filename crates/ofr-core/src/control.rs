@@ -44,6 +44,9 @@ pub(crate) struct RunControl {
     pub blueprint: bool,
     /// The run is a conversation's foreman, so it gets `end_task`.
     pub conversation: bool,
+    /// The run is a scorer's judge (§5.7): its only tool is `submit_score`,
+    /// which takes one of these labels.
+    pub labels: Option<Vec<String>>,
     /// Where the run is in the blueprint, shared with the scope driver.
     pub point: Arc<Mutex<Point>>,
 }
@@ -68,6 +71,8 @@ pub(crate) struct Point {
     pub chat: bool,
     /// The summary given to `end_task` during the current turn.
     pub ended: Option<String>,
+    /// A judge's verdict from `submit_score`: its label and reasoning.
+    pub score: Option<(String, String)>,
 }
 
 /// The edge choice a scope's worker owes.
@@ -195,6 +200,28 @@ impl Point {
             .ok_or("end_task needs `summary`: what was done, for the person")?;
         self.ended = Some(summary.to_string());
         Ok("The task ends when this turn does. End your turn now.".into())
+    }
+
+    fn submit_score(&mut self, labels: &[String], args: &serde_json::Map<String, Value>) -> Result<String, String> {
+        let label = args
+            .get("label")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or_default();
+        if !labels.iter().any(|l| l == label) {
+            return Err(if label.is_empty() {
+                format!("submit_score needs `label`: one of {}", list(labels))
+            } else {
+                format!("`{label}` is not one of this scorer's labels: {}", list(labels))
+            });
+        }
+        let reasoning = args
+            .get("reasoning")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or_default();
+        self.score = Some((label.to_string(), reasoning.to_string()));
+        Ok(format!("Score `{label}` recorded. End your turn now."))
     }
 
     fn open_gate(&mut self, args: &serde_json::Map<String, Value>) -> Result<String, String> {
@@ -433,6 +460,23 @@ fn end_task_tool() -> Tool {
     )
 }
 
+fn submit_score_tool(labels: &[String]) -> Tool {
+    Tool::new(
+        "submit_score",
+        "Record your verdict on the work you were asked to judge: one of the scorer's labels, and why. \
+         Call it once, after reading the evidence, then end your turn.",
+        object_schema(json!({
+            "type": "object",
+            "properties": {
+                "label": {"type": "string", "enum": labels, "description": "The label that fits the work, by the rubric."},
+                "reasoning": {"type": "string", "description": "Why, in a few sentences that point at the evidence."}
+            },
+            "required": ["label", "reasoning"],
+            "additionalProperties": false
+        })),
+    )
+}
+
 fn tool_error(message: impl Into<String>) -> CallToolResponse {
     CallToolResult::error(vec![ContentBlock::text(message.into())]).into()
 }
@@ -450,6 +494,9 @@ impl ServerHandler for RunTools {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
+        if let Some(labels) = &self.control.labels {
+            return Ok(ListToolsResult::with_all_items(vec![submit_score_tool(labels)]));
+        }
         let mut tools = if self.control.blueprint {
             vec![finish_stage_tool(), open_gate_tool()]
         } else {
@@ -467,6 +514,16 @@ impl ServerHandler for RunTools {
         _context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
         let args = request.arguments.unwrap_or_default();
+        if let Some(labels) = &self.control.labels {
+            let result = match request.name.as_ref() {
+                "submit_score" => self.control.point.lock().unwrap().submit_score(labels, &args),
+                other => Err(format!("ofr has no tool `{other}` for this run; use submit_score")),
+            };
+            return Ok(match result {
+                Ok(text) => CallToolResult::success(vec![ContentBlock::text(text)]).into(),
+                Err(text) => tool_error(text),
+            });
+        }
         match request.name.as_ref() {
             "spawn_worker" if !self.control.blueprint => {}
             name @ ("finish_stage" | "open_gate") if self.control.blueprint => {

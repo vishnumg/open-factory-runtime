@@ -16,8 +16,8 @@
 #            file (mode 0600) if it is missing, links this script and
 #            ofr-tunnel into ~/.local/bin, and starts ofrd. PATH is kept as it is
 #            now, so ofrd finds docker and claude the way your shell does.
-#            --ofrd defaults to `ofrd` on PATH, else target/release/ofrd next to
-#            this script; --config passes `--config PATH` to ofrd.
+#            --ofrd defaults to target/release/ofrd in this script's checkout,
+#            else `ofrd` on PATH; --config passes `--config PATH` to ofrd.
 # restart    restarts ofrd and waits until it answers. Waiting tasks survive.
 # logs       follows ofrd's log (journalctl).
 # secret set writes NAME=VALUE to the secrets file. Without VALUE it asks for
@@ -92,10 +92,13 @@ secret_ls() {
   sed -n -E 's/^[[:space:]]*(export[[:space:]]+)?([A-Za-z_][A-Za-z0-9_]*)=.*/\2/p' "$env_file"
 }
 
+# The release build in this script's checkout, else ofrd on PATH. The checkout
+# comes first: an older `cargo install`ed ofrd on PATH may not read today's
+# ofrd.toml.
 find_ofrd() {
-  if command -v ofrd >/dev/null 2>&1; then command -v ofrd; return; fi
   local here; here="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
   [ -x "$here/../target/release/ofrd" ] && { readlink -f "$here/../target/release/ofrd"; return; }
+  if command -v ofrd >/dev/null 2>&1; then command -v ofrd; return; fi
   die "ofrd not found; build it (cargo build --release) or pass --ofrd PATH"
 }
 

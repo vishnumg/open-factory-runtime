@@ -1980,7 +1980,7 @@ fn creds(inner: &Arc<Inner>, ctx: &Arc<TaskCtx>, run: &RunView, spec: &RunSpec) 
     for name in &spec.secrets {
         let value = a.secrets.get(factory, name).ok_or_else(|| {
             Stop::error(format!(
-                "secret `{name}` has no value; set it on the factory's secrets (`ofr secret set`) or in ofrd's environment, and try again"
+                "secret `{name}` has no value; set it where ofrd reads secrets (its environment, unless another store is configured) and try again"
             ))
         })?;
         values.insert(name.clone(), value.clone());
@@ -1991,7 +1991,7 @@ fn creds(inner: &Arc<Inner>, ctx: &Arc<TaskCtx>, run: &RunView, spec: &RunSpec) 
             let name = auth.secret_name.clone().unwrap_or_default();
             let value = a.secrets.get(factory, &name).ok_or_else(|| {
                 Stop::error(format!(
-                    "the harness's auth secret `{name}` has no value; set it on the factory's secrets (`ofr secret set`) or in ofrd's environment, and try again"
+                    "the harness's auth secret `{name}` has no value; set it where ofrd reads secrets (its environment, unless another store is configured) and try again"
                 ))
             })?;
             ctx.secret_values.write().unwrap().insert(value.clone());

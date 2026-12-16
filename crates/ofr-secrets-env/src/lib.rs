@@ -47,6 +47,5 @@ mod tests {
         assert_eq!(s.get("f", "A").as_deref(), Some("x"));
         assert_eq!(s.get("f", "B"), None);
         assert_eq!(s.get("f", "C"), None);
-        assert!(s.put("f", "A", Some("y")).is_err());
     }
 }

@@ -8,7 +8,7 @@ command talks to the `ofrd` daemon.
 - [Authoring](#authoring): `init`, `validate`, `config`
 - [Tasks](#tasks): `run`, `ps`, `attach`, `answer`, `say`, `end`, `cancel`
 - [Factories](#factories): `factory add`, `factory ls`, `factory new`, `factory rm`
-- [Secrets](#secrets): `secret ls`, `secret set`, `secret rm`
+- [Secrets](#secrets): `secret ls`
 - [Automations](#automations): `automation ls`, `automation fire`, `deliveries`
 - [Exit codes](#exit-codes)
 
@@ -135,11 +135,9 @@ Stops a task and every run in it.
 
 | Command | Description |
 | --- | --- |
-| `ofr secret ls` | Lists the secrets the factory's runs need (declared, harness login, clone token), and whether each comes from ofrd's environment, is stored, or is missing. Never the values. |
-| `ofr secret set NAME` | Stores a value for the factory, read from standard input. A value in ofrd's environment still wins. |
-| `ofr secret rm NAME` | Removes the stored value. |
+| `ofr secret ls` | Lists the secrets the factory's runs need (declared, harness login, clone token), and whether each has a value in ofrd's environment or is missing. Never the values. |
 
-Each takes `-f DIR` or `--factory NAME` to choose the factory. See
+It takes `-f DIR` or `--factory NAME` to choose the factory. See
 [Secrets](ofrd.md#secrets).
 
 ## Automations

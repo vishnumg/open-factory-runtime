@@ -101,25 +101,17 @@ impl ActivityFilter {
     }
 }
 
-/// Secret values by name, per factory. Factory files hold names only (§5.1);
-/// each factory sees its own values (ofr's choice: factories are isolated).
+/// Secret values by name, read for one factory's runs. Factory files hold
+/// names only (§5.1). ofr only reads secrets: their values are set and kept in
+/// the store the adapter reads, such as ofrd's environment or a secret manager,
+/// never through ofr. The factory is passed so a store can keep factories'
+/// values apart (ofr's choice: factories are isolated).
 pub trait Secrets: Send + Sync {
     /// The value of `name` for runs of `factory`.
     fn get(&self, factory: &str, name: &str) -> Option<String>;
     /// Where that value comes from, when there is one.
     fn source(&self, factory: &str, name: &str) -> Option<SecretSource> {
         self.get(factory, name).map(|_| SecretSource::Environment)
-    }
-    /// Store `value` for `factory`, or remove the stored value (`None`).
-    /// Stores that only read, such as the environment, refuse.
-    fn put(&self, factory: &str, name: &str, value: Option<&str>) -> anyhow::Result<()> {
-        let _ = (factory, name, value);
-        anyhow::bail!("this secret store is read-only: set `{name}` where ofrd starts")
-    }
-    /// Drop every value stored for `factory`: it was removed.
-    fn forget(&self, factory: &str) -> anyhow::Result<()> {
-        let _ = factory;
-        Ok(())
     }
 }
 

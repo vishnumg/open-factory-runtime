@@ -359,8 +359,8 @@ impl Harness for ClaudeCli {
                 if !env.iter().any(|(k, _)| LOGIN_SECRETS.contains(&k.as_str())) {
                     (s.emit)(ActivityKind::Notice {
                         message: "no Claude login for this factory: set CLAUDE_CODE_OAUTH_TOKEN \
-                                  (from `claude setup-token`) or ANTHROPIC_API_KEY on the factory's secrets \
-                                  (`ofr secret set`) or where ofrd starts, or give the harness `auth` a secret"
+                                  (from `claude setup-token`) or ANTHROPIC_API_KEY where ofrd reads \
+                                  secrets (its environment), or give the harness `auth` a secret"
                             .into(),
                     });
                 }

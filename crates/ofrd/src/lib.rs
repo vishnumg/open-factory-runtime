@@ -22,8 +22,7 @@ use ofr_ofs::model::InstanceShape;
 
 pub use config::Config;
 
-/// Build the runtime from a config: SQLite store, secrets from ofrd's
-/// environment with values set through the API beneath them, Docker runner,
+/// Build the runtime from a config: SQLite store, env secrets, Docker runner,
 /// the claude-code harness, the GitHub forge and the Slack integration.
 pub async fn runtime(config: &Config) -> anyhow::Result<Runtime> {
     let data = config.data_dir();
@@ -36,7 +35,7 @@ pub async fn runtime(config: &Config) -> anyhow::Result<Runtime> {
         ofr_harness_claude_cli::HARNESS_TYPE.to_string(),
         Arc::new(claude) as Arc<dyn Harness>,
     )]);
-    let secrets = ofr_secrets_local::LocalSecrets::open(&data.join("secrets"), ofr_secrets_env::EnvSecrets::new())?;
+    let secrets = ofr_secrets_env::EnvSecrets::new();
     let github = ofr_forge_github::GitHub::new(config.github_token_secret());
     let forges: HashMap<String, Arc<dyn Forge>> = HashMap::from([(
         ofr_forge_github::FORGE_NAME.to_string(),

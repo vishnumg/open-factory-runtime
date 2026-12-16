@@ -267,15 +267,13 @@ pub struct SecretStatus {
     pub role: SecretRole,
 }
 
-/// Where a secret's value comes from.
+/// Where a secret's value comes from: the store ofrd's secrets adapter
+/// reads. Values are set there, never through ofr.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum SecretSource {
-    /// ofrd's environment. It wins over a stored value.
+    /// ofrd's environment.
     Environment,
-    /// Set through the API (`PUT /v1/factories/{f}/secrets/{name}`) and kept
-    /// in ofrd's data directory.
-    Stored,
 }
 
 /// Why a factory needs a secret.
@@ -290,14 +288,6 @@ pub enum SecretRole {
     HarnessLogin,
     /// A code forge clones private repositories with it, such as `GITHUB_TOKEN`.
     CloneToken,
-}
-
-/// `PUT /v1/factories/{f}/secrets/{name}`: the value to store. ofrd never
-/// returns it.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SetSecret {
-    pub value: String,
 }
 
 /// `GET /v1/system`: how this ofrd is reached from outside, for setup screens.

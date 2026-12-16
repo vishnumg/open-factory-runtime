@@ -1,0 +1,158 @@
+#!/usr/bin/env bash
+# ofr-tunnel: give ofrd's webhook ingress a public HTTPS address with a tunnel,
+# for trying Slack and GitHub events on a laptop. A deployment helper, not part
+# of ofr: on a server, use a domain and a reverse proxy instead.
+#
+#   scripts/ofr-tunnel start [cloudflared|ngrok|tailscale] [--apply]
+#   scripts/ofr-tunnel status
+#   scripts/ofr-tunnel stop
+#
+# start   runs the tunnel in the background to ofrd's `ingress_listen` (adding
+#         `ingress_listen = "127.0.0.1:8088"` to ofrd.toml with --apply if it is
+#         missing), waits for its public address and prints it. With --apply it
+#         also writes that address to `ingress_url`. Restart ofrd afterwards.
+#         The tool defaults to the first of cloudflared, ngrok, tailscale found.
+# status  prints the running tunnel and its address.
+# stop    stops the tunnel this script started.
+#
+# OFRD_CONFIG overrides the config file ($XDG_CONFIG_HOME/ofr/ofrd.toml).
+# See docs/public-ingress.md.
+set -euo pipefail
+
+config="${OFRD_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/ofr/ofrd.toml}"
+state="${XDG_STATE_HOME:-$HOME/.local/state}/ofr"
+pidfile="$state/tunnel.pid"
+log="$state/tunnel.log"
+urlfile="$state/tunnel.url"
+default_listen="127.0.0.1:8088"
+
+die() { echo "ofr-tunnel: $*" >&2; exit 1; }
+
+# The value of a top-level string key in ofrd.toml, or nothing.
+toml_get() {
+  [ -f "$config" ] || return 0
+  sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*\"\([^\"]*\)\".*/\1/p" "$config" | head -n1
+}
+
+# Set a top-level string key in ofrd.toml, replacing it or adding it first
+# (before any [table], where top-level keys must go).
+toml_set() {
+  mkdir -p "$(dirname "$config")"
+  touch "$config"
+  if grep -qE "^[[:space:]]*$1[[:space:]]*=" "$config"; then
+    sed -i.bak -E "s|^[[:space:]]*$1[[:space:]]*=.*|$1 = \"$2\"|" "$config" && rm -f "$config.bak"
+  else
+    { echo "$1 = \"$2\""; cat "$config"; } > "$config.new" && mv "$config.new" "$config"
+  fi
+}
+
+running() { [ -f "$pidfile" ] && kill -0 "$(cat "$pidfile")" 2>/dev/null; }
+
+wait_for() { # wait_for SECONDS COMMAND...: retry until it prints something
+  local n=$(( $1 * 2 )); shift
+  for _ in $(seq "$n"); do
+    local out; out="$("$@" 2>/dev/null || true)"
+    if [ -n "$out" ]; then echo "$out"; return 0; fi
+    sleep 0.5
+  done
+  return 1
+}
+
+cloudflared_url() { grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' "$log" | head -n1; }
+ngrok_url() {
+  curl -sf http://127.0.0.1:4040/api/tunnels | grep -oE '"public_url":"https://[^"]+"' | head -n1 | cut -d'"' -f4
+}
+tailscale_url() {
+  tailscale status --json | sed -n 's/.*"DNSName": *"\([^"]*\)\.".*/https:\/\/\1/p' | head -n1
+}
+
+start() {
+  local tool="" apply=0
+  for a in "$@"; do
+    case "$a" in
+      --apply) apply=1 ;;
+      cloudflared|ngrok|tailscale) tool="$a" ;;
+      *) die "unknown argument: $a" ;;
+    esac
+  done
+  if [ -z "$tool" ]; then
+    for t in cloudflared ngrok tailscale; do command -v "$t" >/dev/null && { tool="$t"; break; }; done
+    [ -n "$tool" ] || die "install one of cloudflared, ngrok or tailscale (see docs/public-ingress.md)"
+  fi
+  command -v "$tool" >/dev/null || die "$tool is not installed"
+  running && die "a tunnel is already running (pid $(cat "$pidfile")); run: $0 stop"
+
+  local listen; listen="$(toml_get ingress_listen)"
+  if [ -z "$listen" ]; then
+    if [ "$apply" = 1 ]; then
+      toml_set ingress_listen "$default_listen"
+      listen="$default_listen"
+      echo "added ingress_listen = \"$listen\" to $config"
+    else
+      die "ofrd's ingress is off: add ingress_listen = \"$default_listen\" to $config, or rerun with --apply"
+    fi
+  fi
+  local port="${listen##*:}"
+  mkdir -p "$state"
+  : > "$log"
+
+  local url=""
+  case "$tool" in
+    cloudflared)
+      nohup cloudflared tunnel --no-autoupdate --url "http://127.0.0.1:$port" >>"$log" 2>&1 &
+      echo $! > "$pidfile"
+      url="$(wait_for 30 cloudflared_url)" || die "cloudflared gave no address; see $log"
+      ;;
+    ngrok)
+      nohup ngrok http "$port" --log stdout >>"$log" 2>&1 &
+      echo $! > "$pidfile"
+      url="$(wait_for 30 ngrok_url)" || die "ngrok gave no address; see $log"
+      ;;
+    tailscale)
+      tailscale funnel --bg "$port" >>"$log" 2>&1 || die "tailscale funnel failed; see $log"
+      url="$(wait_for 10 tailscale_url)" || die "could not read this machine's Tailscale name"
+      ;;
+  esac
+  echo "$tool" > "$pidfile.kind"
+  echo "$url" > "$urlfile"
+
+  echo "public address: $url  ->  http://127.0.0.1:$port"
+  if [ "$apply" = 1 ]; then
+    toml_set ingress_url "$url"
+    echo "wrote ingress_url = \"$url\" to $config"
+  else
+    echo "set in $config:  ingress_url = \"$url\"   (or rerun with --apply)"
+  fi
+  echo "then restart ofrd, and use $url/hooks/<factory>/... in Slack and GitHub."
+  [ "$tool" = cloudflared ] && echo "note: a quick tunnel's address changes every time it starts."
+  return 0
+}
+
+status() {
+  local kind; kind="$(cat "$pidfile.kind" 2>/dev/null || true)"
+  if [ "$kind" = tailscale ] || running; then
+    echo "$kind tunnel: $(cat "$urlfile" 2>/dev/null)"
+    echo "ofrd.toml ingress_url: $(toml_get ingress_url)"
+  else
+    echo "no tunnel running"
+  fi
+}
+
+stop() {
+  local kind; kind="$(cat "$pidfile.kind" 2>/dev/null || true)"
+  if [ "$kind" = tailscale ]; then
+    tailscale funnel reset >/dev/null 2>&1 || true
+  elif running; then
+    kill "$(cat "$pidfile")"
+  else
+    echo "no tunnel running"
+  fi
+  rm -f "$pidfile" "$pidfile.kind" "$urlfile"
+}
+
+case "${1:-}" in
+  start) shift; start "$@" ;;
+  status) status ;;
+  stop) stop ;;
+  *) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+esac

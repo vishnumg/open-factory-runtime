@@ -66,7 +66,7 @@ The event payload includes `thread`: the thread's messages, from
    request URL with your ingress URL and factory name.
 2. Install the app to your workspace.
 3. Set `SLACK_BOT_TOKEN` to the bot token and `SLACK_SIGNING_SECRET` to the
-   signing secret, with `ofr secret set` or in `ofrd`'s environment.
+   signing secret in `ofrd`'s environment, and restart `ofrd`.
 4. Invite the app to each channel it should listen in (`/invite @app`).
 
 Slack verifies the request URL when you save it, so `ofrd` must be running with

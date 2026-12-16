@@ -165,11 +165,16 @@ async fn your_turn(inner: &Arc<Inner>, ctx: &Arc<TaskCtx>, live: &mut Live) -> R
             }
             _ = tokio::time::sleep_until(sleep_at), if !slept => {
                 slept = true;
+                // After a restart the session was never resumed: its sandbox
+                // stops, but a sleep from before the restart is not announced again.
+                let awake = live.awake();
                 let own = live.sleep(inner, ctx).await;
                 // The sandboxes of finished runs, such as a blueprint's stages, stop too.
                 let finished = stop_finished_sandboxes(inner, ctx).await;
                 if own.is_some() || finished > 0 {
                     tracing::info!(task = %ctx.id, sandbox = ?own, finished, "conversation idle; its sandboxes sleep");
+                }
+                if awake {
                     emit(inner, ctx, Some(live.run.id), ActivityKind::Notice {
                         message: "nobody has written for a while, so the sandboxes sleep; your next message wakes the foreman's".into(),
                     });

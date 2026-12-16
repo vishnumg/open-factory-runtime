@@ -122,7 +122,7 @@ impl DockerRunner {
         let abort = |handles: &[tokio::task::JoinHandle<()>]| handles.iter().for_each(|h| h.abort());
         for service in host_services {
             let at = SocketAddr::new(gateway, service.port());
-            match tokio::net::TcpListener::bind(at).await {
+            match Self::bind_again(at).await {
                 Ok(l) => handles.push(proxy::relay(l, *service)),
                 Err(e) => {
                     abort(&handles);
@@ -131,7 +131,7 @@ impl DockerRunner {
             }
         }
         let at = SocketAddr::new(gateway, port.unwrap_or(0));
-        let listener = match tokio::net::TcpListener::bind(at).await {
+        let listener = match Self::bind_again(at).await {
             Ok(l) => l,
             Err(e) => {
                 abort(&handles);
@@ -141,6 +141,23 @@ impl DockerRunner {
         let port = listener.local_addr().map(|a| a.port()).unwrap_or_default();
         handles.push(proxy::serve(listener, egress));
         Ok((port, handles))
+    }
+
+    /// Bind `at`. When it names a port, an earlier runner in this process may
+    /// still be closing its listener there: aborting a task drops its socket
+    /// only when the task is next polled. So an address in use is tried again
+    /// for up to two seconds before it counts as taken.
+    async fn bind_again(at: SocketAddr) -> std::io::Result<tokio::net::TcpListener> {
+        let mut tries = 0;
+        loop {
+            match tokio::net::TcpListener::bind(at).await {
+                Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && at.port() != 0 && tries < 40 => {
+                    tries += 1;
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+                other => return other,
+            }
+        }
     }
 
     fn close_listeners(listeners: &Listeners, id: &str) {

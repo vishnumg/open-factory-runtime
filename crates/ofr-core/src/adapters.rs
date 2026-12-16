@@ -106,12 +106,24 @@ impl ActivityFilter {
 /// the store the adapter reads, such as ofrd's environment or a secret manager,
 /// never through ofr. The factory is passed so a store can keep factories'
 /// values apart (ofr's choice: factories are isolated).
+#[async_trait]
 pub trait Secrets: Send + Sync {
-    /// The value of `name` for runs of `factory`.
-    fn get(&self, factory: &str, name: &str) -> Option<String>;
+    /// The value of `name` for runs of `factory`: `None` when the store has
+    /// none, an error when the store could not be read.
+    async fn get(&self, factory: &str, name: &str) -> anyhow::Result<Option<String>>;
     /// Where that value comes from, when there is one.
-    fn source(&self, factory: &str, name: &str) -> Option<SecretSource> {
-        self.get(factory, name).map(|_| SecretSource::Environment)
+    async fn source(&self, factory: &str, name: &str) -> anyhow::Result<Option<SecretSource>>;
+}
+
+/// The value of a secret, for a caller that carries on without it: a store
+/// that cannot be read counts as missing, and is logged.
+pub(crate) async fn secret_or_none(secrets: &dyn Secrets, factory: &str, name: &str) -> Option<String> {
+    match secrets.get(factory, name).await {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::warn!(factory, secret = name, error = %format!("{e:#}"), "could not read a secret");
+            None
+        }
     }
 }
 

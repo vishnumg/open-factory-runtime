@@ -34,6 +34,28 @@ pub struct GitHubForge {
     pub token_secret: Option<String>,
 }
 
+/// Where ofrd reads secrets besides its own environment.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SecretStores {
+    pub infisical: Option<InfisicalStore>,
+}
+
+/// `[secrets.infisical]`: an Infisical project, read with a machine identity
+/// whose Universal Auth client id and secret are in ofrd's environment.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InfisicalStore {
+    /// The instance. Default: Infisical Cloud, `https://app.infisical.com`.
+    pub url: Option<String>,
+    /// The project's id.
+    pub project_id: String,
+    /// The environment's slug, such as `prod`.
+    pub environment: String,
+    /// The folder, where `{factory}` stands for the factory's name. Default: `/`.
+    pub path: Option<String>,
+}
+
 /// The contents of ofrd.toml. Every key is optional.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -54,6 +76,8 @@ pub struct Config {
     pub control_host: Option<String>,
     /// Code forges. Default: `github`, with the `GITHUB_TOKEN` secret when set.
     pub forges: Option<Forges>,
+    /// Secret stores read after ofrd's environment. Default: none.
+    pub secrets: Option<SecretStores>,
     /// Where the ingress listener accepts webhook deliveries (§5.6), such as
     /// `127.0.0.1:8088`. Off when absent. It serves only `/hooks/...`, never `/v1`.
     pub ingress_listen: Option<SocketAddr>,
@@ -141,6 +165,7 @@ impl Config {
             return Err(anyhow!("ingress_url must start with https:// or http://"));
         }
         config.check_api()?;
+        config.check_secrets()?;
         if let Some(s) = &config.default_shape
             && (s.vcpus == 0 || s.memory_gb == 0)
         {
@@ -195,6 +220,28 @@ impl Config {
         Ok(())
     }
 
+    fn check_secrets(&self) -> anyhow::Result<()> {
+        let Some(i) = self.secrets.as_ref().and_then(|s| s.infisical.as_ref()) else {
+            return Ok(());
+        };
+        if i.project_id.trim().is_empty() || i.environment.trim().is_empty() {
+            return Err(anyhow!("secrets.infisical needs a project_id and an environment"));
+        }
+        if let Some(u) = &i.url
+            && !(u.starts_with("https://") || u.starts_with("http://"))
+        {
+            return Err(anyhow!("secrets.infisical.url must start with https:// or http://"));
+        }
+        if let Some(p) = &i.path
+            && !p.starts_with('/')
+        {
+            return Err(anyhow!(
+                "secrets.infisical.path must start with /, such as / or /{{factory}}"
+            ));
+        }
+        Ok(())
+    }
+
     pub fn socket(&self) -> PathBuf {
         self.socket.clone().unwrap_or_else(default_socket_path)
     }
@@ -227,8 +274,33 @@ mod tests {
 
     #[test]
     fn rejects_unknown_keys() {
-        let err = Config::parse("socket = \"/tmp/x.sock\"\nsecrets = {}\n").unwrap_err();
-        assert!(format!("{err:#}").contains("unknown field `secrets`"), "{err:#}");
+        let err = Config::parse("socket = \"/tmp/x.sock\"\nvalues = {}\n").unwrap_err();
+        assert!(format!("{err:#}").contains("unknown field `values`"), "{err:#}");
+    }
+
+    #[test]
+    fn checks_the_infisical_store() {
+        let err = |t: &str| format!("{:#}", Config::parse(t).unwrap_err());
+        assert!(err("[secrets.infisical]\nproject_id = \"p\"\n").contains("missing field `environment`"));
+        assert!(
+            err("[secrets.infisical]\nproject_id = \" \"\nenvironment = \"prod\"\n").contains("needs a project_id")
+        );
+        assert!(
+            err("[secrets.infisical]\nproject_id = \"p\"\nenvironment = \"prod\"\npath = \"x\"\n")
+                .contains("must start with /")
+        );
+        assert!(
+            err("[secrets.infisical]\nproject_id = \"p\"\nenvironment = \"prod\"\nurl = \"infisical.com\"\n")
+                .contains("must start with https://")
+        );
+        assert!(
+            Config::parse("[secrets]\n")
+                .unwrap()
+                .secrets
+                .unwrap()
+                .infisical
+                .is_none()
+        );
     }
 
     #[test]
@@ -249,9 +321,17 @@ conversation_end_days = 2
 
 [forges.github]
 token_secret = "OFR_CLONE_TOKEN"
+
+[secrets.infisical]
+url = "https://eu.infisical.com"
+project_id = "p1"
+environment = "prod"
+path = "/{factory}"
 "#,
         )
         .unwrap();
+        let i = c.secrets.as_ref().and_then(|s| s.infisical.as_ref()).unwrap();
+        assert_eq!((i.project_id.as_str(), i.path.as_deref()), ("p1", Some("/{factory}")));
         assert_eq!(c.default_shape, Some(Shape { vcpus: 4, memory_gb: 8 }));
         assert_eq!(
             (c.conversation_sleep_minutes, c.conversation_end_days),

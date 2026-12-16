@@ -40,6 +40,12 @@ conversation_end_days = 7
 
 [forges.github]
 token_secret = "GITHUB_TOKEN"
+
+[secrets.infisical]
+url = "https://app.infisical.com"
+project_id = "6f1c..."
+environment = "prod"
+path = "/{factory}"
 ```
 
 ### Core
@@ -68,6 +74,17 @@ Both must be at least 1.
 | Key | Default | Description |
 | --- | --- | --- |
 | `forges.github.token_secret` | `GITHUB_TOKEN` | The secret whose value authenticates clones of private GitHub repositories. It is used for the clone only; agents that push use the secrets their run spec declares. |
+
+### Secret stores
+
+| Key | Default | Description |
+| --- | --- | --- |
+| `secrets.infisical.url` | `https://app.infisical.com` | The Infisical instance: Infisical Cloud (`https://eu.infisical.com` for the EU region) or a self-hosted URL |
+| `secrets.infisical.project_id` | Required | The project that holds the secrets |
+| `secrets.infisical.environment` | Required | The environment's slug, such as `prod` |
+| `secrets.infisical.path` | `/` | The folder. `{factory}` stands for the factory's name, so `/{factory}` gives each factory its own folder. |
+
+See [Secrets](#secrets).
 
 ### Webhook ingress
 
@@ -107,6 +124,7 @@ ofr ps
 | `CLAUDE_CODE_OAUTH_TOKEN` or `ANTHROPIC_API_KEY` | Claude credentials for runs, unless the harness's `auth` names a secret |
 | Each secret a factory declares | Read by name when a run needs it; never stored |
 | The variable named by `api_token_secret` | The TCP listener's bearer token |
+| `INFISICAL_UNIVERSAL_AUTH_CLIENT_ID`, `INFISICAL_UNIVERSAL_AUTH_CLIENT_SECRET` | The machine identity `ofrd` logs in to Infisical as. Required with `[secrets.infisical]`. |
 | `RUST_LOG` | Log level |
 
 ## Secrets
@@ -114,15 +132,49 @@ ofr ps
 ofr reads secrets; it does not keep them. A run reads each secret it needs for its
 factory from the secrets adapter: those `factory.yaml` declares, the harness login
 (`CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN`; any one
-is enough) and the clone token named by `forges.github.token_secret`. The first
-adapter reads `ofrd`'s environment. Set values where `ofrd` starts, or with a tool
-that injects them, such as `varlock run -- ofrd`, then restart `ofrd`. With
-[`ofrd-service`](#running-ofrd-as-a-service), that is
-`ofrd-service secret set NAME` followed by `ofrd-service restart`.
+is enough) and the clone token named by `forges.github.token_secret`.
+
+`ofrd` looks in two places, in order:
+
+1. **Its own environment.** Set values where `ofrd` starts, or with a tool that
+   injects them, such as `varlock run -- ofrd`, then restart `ofrd`. With
+   [`ofrd-service`](#running-ofrd-as-a-service), that is
+   `ofrd-service secret set NAME` followed by `ofrd-service restart`. A value
+   here wins, for every factory.
+2. **Infisical**, when `[secrets.infisical]` is set. `ofrd` logs in as a machine
+   identity with Universal Auth and reads the factory's folder. Values set in
+   Infisical are read again within 15 seconds, without a restart.
+
+### Infisical
+
+1. In Infisical, create a project and an environment (such as `prod`), and a
+   folder per factory if you use `path = "/{factory}"`. Secrets that several
+   factories share can live in one folder that each factory's folder imports;
+   the folder's own secrets win over imported ones.
+2. Create a machine identity with Universal Auth, give it read access to the
+   project (the Viewer role is enough), and create a client secret.
+3. Start `ofrd` with the identity's credentials in its environment:
+
+   ```sh
+   export INFISICAL_UNIVERSAL_AUTH_CLIENT_ID=...
+   export INFISICAL_UNIVERSAL_AUTH_CLIENT_SECRET=...
+   ofrd
+   ```
+
+   With `ofrd-service`, set both with `ofrd-service secret set` instead.
+
+4. Add `[secrets.infisical]` to `ofrd.toml` with the project's id and the
+   environment's slug, and check with `ofr secret ls`.
+
+`ofrd` refuses to start when the section is set and either variable is missing.
+When Infisical cannot be reached, or refuses the identity, a run that needs a
+secret from it ends `ERROR` with the reason, and `ofr secret ls` shows the
+secrets as `unreadable`.
 
 `ofr secret ls` and `GET /v1/factories/{f}/secrets` list every secret the
 factory's runs need, with its role (`declared`, `harnessLogin`, `cloneToken`) and
-its source when it has a value. Values are never returned.
+its source (`environment` or `infisical`) when it has a value, and `error` when
+the store could not be read. Values are never returned.
 
 ## Running ofrd as a service
 
@@ -159,6 +211,10 @@ control centre shows these commands wherever a change needs a restart.
 
 `GET /v1/system` reports the ingress listener's address and the base URL senders
 use (`ingressUrl`), and `ingressLocalOnly` when that URL names this machine only.
+It also names the secret store `ofrd` reads after its environment
+(`secretStore`, such as `{"type": "infisical", "url": ..., "projectId": ...,
+"environment": "prod", "path": "/{factory}"}`), so a setup screen can say where to
+set a missing secret.
 Services such as Slack and GitHub cannot deliver to a loopback URL: set
 `ingress_url` to a public HTTPS URL that forwards to `ingress_listen`, such as a
 reverse proxy or a tunnel; see [Exposing the ingress](public-ingress.md).

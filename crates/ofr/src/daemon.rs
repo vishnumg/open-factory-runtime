@@ -223,6 +223,9 @@ pub async fn secret_ls(ctx: &Ctx, factory: Option<&str>, dir: Option<&Path>) -> 
             for s in &list {
                 println!("{:width$}  {:12}  {}", s.name, secret_source(s), secret_role(s.role));
             }
+            if let Some(e) = list.iter().find_map(|s| s.error.as_deref()) {
+                eprintln!("ofr: the secret store could not be read: {e}");
+            }
         }
         Err(e) => return ctx.api_fail(&e),
     }
@@ -232,6 +235,8 @@ pub async fn secret_ls(ctx: &Ctx, factory: Option<&str>, dir: Option<&Path>) -> 
 fn secret_source(s: &ofr_types::SecretStatus) -> &'static str {
     match s.source {
         Some(ofr_types::SecretSource::Environment) => "environment",
+        Some(ofr_types::SecretSource::Infisical) => "infisical",
+        None if s.error.is_some() => "unreadable",
         None => "missing",
     }
 }

@@ -105,7 +105,7 @@ impl Ofrd {
         };
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
         let server = tokio::spawn(async move {
-            ofrd::serve(runtime, listener, None, Some(ingress_listener), async move {
+            ofrd::serve(runtime, listener, None, Some(ingress_listener), None, async move {
                 let _ = stopped.await;
             })
             .await

@@ -10,6 +10,7 @@
 pub mod api;
 pub mod config;
 pub mod ingress;
+pub mod secrets;
 
 use std::collections::HashMap;
 use std::os::unix::fs::PermissionsExt;
@@ -22,7 +23,8 @@ use ofr_ofs::model::InstanceShape;
 
 pub use config::Config;
 
-/// Build the runtime from a config: SQLite store, env secrets, Docker runner,
+/// Build the runtime from a config: SQLite store, env secrets (then Infisical,
+/// when configured), Docker runner,
 /// the claude-code harness, the GitHub forge and the Slack integration.
 pub async fn runtime(config: &Config) -> anyhow::Result<Runtime> {
     let data = config.data_dir();
@@ -35,7 +37,7 @@ pub async fn runtime(config: &Config) -> anyhow::Result<Runtime> {
         ofr_harness_claude_cli::HARNESS_TYPE.to_string(),
         Arc::new(claude) as Arc<dyn Harness>,
     )]);
-    let secrets = ofr_secrets_env::EnvSecrets::new();
+    let secrets = secrets::stores(config)?;
     let github = ofr_forge_github::GitHub::new(config.github_token_secret());
     let forges: HashMap<String, Arc<dyn Forge>> = HashMap::from([(
         ofr_forge_github::FORGE_NAME.to_string(),
@@ -66,7 +68,7 @@ pub async fn runtime(config: &Config) -> anyhow::Result<Runtime> {
     Runtime::start(
         Adapters {
             store: Arc::new(store),
-            secrets: Arc::new(secrets),
+            secrets,
             runner: Arc::new(runner),
             harnesses,
             forges,
@@ -233,6 +235,7 @@ pub async fn serve(
     listener: tokio::net::UnixListener,
     tcp: Option<TcpApi>,
     ingress: Option<Ingress>,
+    secret_store: Option<ofr_types::SecretStoreView>,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> anyhow::Result<()> {
     let system = ofr_types::SystemView {
@@ -242,6 +245,7 @@ pub async fn serve(
             .map(|a| a.to_string()),
         ingress_local_only: ingress.as_ref().is_some_and(|i| local_only(&i.url)),
         ingress_url: ingress.as_ref().map(|i| i.url.clone()),
+        secret_store,
     };
     let app = api::router(rt.clone(), system);
     if let Some(t) = tcp {

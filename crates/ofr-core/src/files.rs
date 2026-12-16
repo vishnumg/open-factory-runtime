@@ -203,7 +203,7 @@ impl Runtime {
     /// logins of the harnesses its workers use, and the clone tokens of the
     /// forges its repositories are on. Whether each has a value and where
     /// from; never the values.
-    pub fn factory_secrets(&self, name: &str) -> Result<Vec<SecretStatus>, RuntimeError> {
+    pub async fn factory_secrets(&self, name: &str) -> Result<Vec<SecretStatus>, RuntimeError> {
         let loaded = self.loaded(name)?;
         let a = &self.inner.adapters;
         let m = loaded.factory.manifest();
@@ -233,19 +233,21 @@ impl Runtime {
             }
         }
         let mut seen = HashSet::new();
-        Ok(wanted
-            .into_iter()
-            .filter(|(n, _)| seen.insert(n.clone()))
-            .map(|(n, role)| {
-                let source = a.secrets.source(name, &n);
-                SecretStatus {
-                    set: source.is_some(),
-                    source,
-                    role,
-                    name: n,
-                }
-            })
-            .collect())
+        let mut out = vec![];
+        for (n, role) in wanted.into_iter().filter(|(n, _)| seen.insert(n.clone())) {
+            let (source, error) = match a.secrets.source(name, &n).await {
+                Ok(source) => (source, None),
+                Err(e) => (None, Some(format!("{e:#}"))),
+            };
+            out.push(SecretStatus {
+                set: source.is_some(),
+                source,
+                role,
+                name: n,
+                error,
+            });
+        }
+        Ok(out)
     }
 
     /// factory.yaml as parsed, and the resolved factory (`ofr config`).

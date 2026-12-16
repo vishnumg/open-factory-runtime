@@ -135,7 +135,7 @@ Stops a task and every run in it.
 
 | Command | Description |
 | --- | --- |
-| `ofr secret ls` | Lists the secrets the factory's runs need (declared, harness login, clone token), and whether each has a value in ofrd's environment or is missing. Never the values. |
+| `ofr secret ls` | Lists the secrets the factory's runs need (declared, harness login, clone token), and where each value comes from (`environment`, `infisical`), or `missing`, or `unreadable` when the store could not be read. Never the values. |
 
 It takes `-f DIR` or `--factory NAME` to choose the factory. See
 [Secrets](ofrd.md#secrets).

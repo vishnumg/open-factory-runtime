@@ -87,7 +87,7 @@ async fn run(config: Config) -> anyhow::Result<()> {
         }
         tracing::info!("shutting down");
     };
-    let result = ofrd::serve(runtime, listener, tcp, ingress, shutdown).await;
+    let result = ofrd::serve(runtime, listener, tcp, ingress, ofrd::secrets::view(&config), shutdown).await;
     let _ = std::fs::remove_file(&socket);
     result
 }

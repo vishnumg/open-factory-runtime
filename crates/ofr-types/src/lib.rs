@@ -265,6 +265,10 @@ pub struct SecretStatus {
     /// Why the factory needs it.
     #[serde(default)]
     pub role: SecretRole,
+    /// Why the store could not be read, when it could not: `set` is then
+    /// unknown and reported as false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// Where a secret's value comes from: the store ofrd's secrets adapter
@@ -274,6 +278,8 @@ pub struct SecretStatus {
 pub enum SecretSource {
     /// ofrd's environment.
     Environment,
+    /// The Infisical project named in ofrd.toml's `[secrets.infisical]`.
+    Infisical,
 }
 
 /// Why a factory needs a secret.
@@ -305,6 +311,24 @@ pub struct SystemView {
     /// (loopback), so services such as Slack and GitHub cannot reach it.
     #[serde(default)]
     pub ingress_local_only: bool,
+    /// The secret store ofrd reads after its environment, when one is
+    /// configured, so a setup screen can say where to set a missing secret.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_store: Option<SecretStoreView>,
+}
+
+/// A secret store ofrd reads: where values are set. Never a credential.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", tag = "type")]
+pub enum SecretStoreView {
+    /// `[secrets.infisical]`. `path` may hold `{factory}`, the factory's name.
+    #[serde(rename_all = "camelCase")]
+    Infisical {
+        url: String,
+        project_id: String,
+        environment: String,
+        path: String,
+    },
 }
 
 /// `GET /v1/factories/{f}/config`: factory.yaml as parsed, and the resolved

@@ -6,6 +6,7 @@ members = [
     "crates/ofr-core",
     "crates/ofr-store-sqlite",
     "crates/ofr-secrets-env",
+    "crates/ofr-secrets-infisical",
     "crates/ofr-runner-docker",
     "crates/ofr-forge-github",
     "crates/ofr-integration-slack",
@@ -29,6 +30,7 @@ ofr-types = { path = "crates/ofr-types", version = "0.1.0" }
 ofr-core = { path = "crates/ofr-core", version = "0.1.0" }
 ofr-store-sqlite = { path = "crates/ofr-store-sqlite", version = "0.1.0" }
 ofr-secrets-env = { path = "crates/ofr-secrets-env", version = "0.1.0" }
+ofr-secrets-infisical = { path = "crates/ofr-secrets-infisical", version = "0.1.0" }
 ofr-runner-docker = { path = "crates/ofr-runner-docker", version = "0.1.0" }
 ofr-forge-github = { path = "crates/ofr-forge-github", version = "0.1.0" }
 ofr-integration-slack = { path = "crates/ofr-integration-slack", version = "0.1.0" }

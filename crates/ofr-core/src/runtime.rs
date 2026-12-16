@@ -1952,6 +1952,23 @@ pub(crate) async fn ask(
 
 /// The run's credentials and MCP servers: what both starting and resuming a
 /// session need.
+/// A secret a run cannot start without.
+async fn required_secret(secrets: &dyn Secrets, factory: &str, name: &str, what: &str) -> Result<String, Stop> {
+    secrets
+        .get(factory, name)
+        .await
+        .map_err(|e| unreadable(name, e))?
+        .ok_or_else(|| {
+            Stop::error(format!(
+                "{what} `{name}` has no value; set it where ofrd reads secrets (its environment, or the secret store ofrd.toml names) and try again"
+            ))
+        })
+}
+
+fn unreadable(name: &str, e: anyhow::Error) -> Stop {
+    Stop::error(format!("could not read the secret `{name}`: {e:#}"))
+}
+
 struct Creds {
     harness: Arc<dyn Harness>,
     /// The run's secrets, for the sandbox's environment.
@@ -1960,7 +1977,7 @@ struct Creds {
     mcp_servers: Map<String, Value>,
 }
 
-fn creds(inner: &Arc<Inner>, ctx: &Arc<TaskCtx>, run: &RunView, spec: &RunSpec) -> Result<Creds, Stop> {
+async fn creds(inner: &Arc<Inner>, ctx: &Arc<TaskCtx>, run: &RunView, spec: &RunSpec) -> Result<Creds, Stop> {
     let a = &inner.adapters;
     let factory = ctx.factory.view.name.as_str();
     let harness = a.harnesses.get(&spec.harness.kind).cloned().ok_or_else(|| {
@@ -1978,32 +1995,25 @@ fn creds(inner: &Arc<Inner>, ctx: &Arc<TaskCtx>, run: &RunView, spec: &RunSpec) 
     let mut env = vec![];
     let mut values: HashMap<String, String> = HashMap::new();
     for name in &spec.secrets {
-        let value = a.secrets.get(factory, name).ok_or_else(|| {
-            Stop::error(format!(
-                "secret `{name}` has no value; set it where ofrd reads secrets (its environment, unless another store is configured) and try again"
-            ))
-        })?;
+        let value = required_secret(a.secrets.as_ref(), factory, name, "secret").await?;
         values.insert(name.clone(), value.clone());
         env.push((name.clone(), value));
     }
     let auth = match &spec.harness.auth {
         Some(auth) if auth.source == AuthSource::Secret => {
             let name = auth.secret_name.clone().unwrap_or_default();
-            let value = a.secrets.get(factory, &name).ok_or_else(|| {
-                Stop::error(format!(
-                    "the harness's auth secret `{name}` has no value; set it where ofrd reads secrets (its environment, unless another store is configured) and try again"
-                ))
-            })?;
+            let value = required_secret(a.secrets.as_ref(), factory, &name, "the harness's auth secret").await?;
             ctx.secret_values.write().unwrap().insert(value.clone());
             HarnessAuthValue::Secret(value)
         }
         _ => {
-            let login: Vec<(String, String)> = harness
-                .login_secrets()
-                .iter()
-                .chain(harness.login_settings())
-                .filter_map(|n| a.secrets.get(factory, n).map(|v| (n.to_string(), v)))
-                .collect();
+            let mut login: Vec<(String, String)> = vec![];
+            for n in harness.login_secrets().iter().chain(harness.login_settings()) {
+                let value = a.secrets.get(factory, n).await.map_err(|e| unreadable(n, e))?;
+                if let Some(v) = value {
+                    login.push((n.to_string(), v));
+                }
+            }
             ctx.secret_values
                 .write()
                 .unwrap()
@@ -2041,7 +2051,7 @@ async fn resume(
     r: Resume,
     point: Arc<Mutex<Point>>,
 ) -> Result<Box<dyn Session>, Stop> {
-    let c = creds(inner, ctx, run, &r.spec)?;
+    let c = creds(inner, ctx, run, &r.spec).await?;
     let sandbox = inner
         .adapters
         .runner
@@ -2068,7 +2078,7 @@ async fn prepare(
     let notice = |message: String| say(ActivityKind::Notice { message });
 
     // What this phase cannot provide yet fails closed, or is said out loud.
-    let c = creds(inner, ctx, run, spec)?;
+    let c = creds(inner, ctx, run, spec).await?;
     if spec.network_policy.is_some() {
         return Err(Stop::error(
             "this run has a networkPolicy, and ofr enforces network policies from phase 4; \
@@ -2338,9 +2348,13 @@ async fn checkout(
             name.clone()
         };
         let path = format!("{workspace}/{dir}");
-        let token = forge
-            .token_secret()
-            .and_then(|s| secrets.get(&ctx.factory.view.name, s));
+        let token = match forge.token_secret() {
+            Some(s) => secrets
+                .get(&ctx.factory.view.name, s)
+                .await
+                .map_err(|e| unreadable(s, e))?,
+            None => None,
+        };
         ctx.secret_values
             .write()
             .unwrap()

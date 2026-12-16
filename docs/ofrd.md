@@ -68,7 +68,7 @@ project_id = "cm..."
 
 | Key | Default | Description |
 | --- | --- | --- |
-| `conversation_sleep_minutes` | `30` | Minutes an idle conversation waits before its sandbox is stopped (kept, and started again by the next message) |
+| `conversation_sleep_minutes` | `30` | Minutes an idle conversation waits before its sandbox is stopped (kept, and started again by the next message), with the sandboxes of the task's finished runs |
 | `conversation_end_days` | `7` | Days an idle conversation waits before it ends `SUCCEEDED` |
 
 Both must be at least 1.

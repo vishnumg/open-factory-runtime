@@ -9,7 +9,9 @@
 //! a blueprint, the conversation starts once the blueprint reaches `end`.
 //!
 //! While it waits, the sandbox sleeps after a while: its session ends and its
-//! container stops, and the next message starts both again.
+//! container stops, and the next message starts both again. The containers of
+//! the task's runs that have finished, such as its blueprint's stages, stop
+//! too; they stay stopped and are removed when the task ends.
 
 use std::sync::Arc;
 
@@ -17,7 +19,9 @@ use jiff::Timestamp;
 use ofr_types::{ActivityKind, QuestionId, QuestionKind, QuestionView, RunState};
 
 use crate::journal::Step;
-use crate::runtime::{Inner, Live, Stop, TaskCtx, emit, off_course, put_state, record, save_run, send};
+use crate::runtime::{
+    Inner, Live, Stop, TaskCtx, emit, off_course, put_state, record, save_run, send, stop_finished_sandboxes,
+};
 
 /// Who ends a conversation that nobody wrote to for too long.
 pub(crate) const IDLE: &str = "idle";
@@ -148,6 +152,7 @@ async fn your_turn(inner: &Arc<Inner>, ctx: &Arc<TaskCtx>, live: &mut Live) -> R
 
     let sleep_at = tokio::time::Instant::now() + inner.config.conversation_sleep;
     let mut end_at = tokio::time::Instant::now() + inner.config.conversation_end;
+    let mut slept = false;
     let answered = loop {
         tokio::select! {
             r = &mut rx => match r {
@@ -158,11 +163,20 @@ async fn your_turn(inner: &Arc<Inner>, ctx: &Arc<TaskCtx>, live: &mut Live) -> R
                 ctx.waiters.lock().unwrap().remove(&q.id);
                 return Err(Stop::cancelled());
             }
-            _ = tokio::time::sleep_until(sleep_at), if live.awake() => {
-                if let Some(sandbox) = live.sleep(inner, ctx).await {
-                    tracing::info!(task = %ctx.id, %sandbox, "conversation idle; its sandbox sleeps");
+            _ = tokio::time::sleep_until(sleep_at), if !slept => {
+                slept = true;
+                // After a restart the session was never resumed: its sandbox
+                // stops, but a sleep from before the restart is not announced again.
+                let awake = live.awake();
+                let own = live.sleep(inner, ctx).await;
+                // The sandboxes of finished runs, such as a blueprint's stages, stop too.
+                let finished = stop_finished_sandboxes(inner, ctx).await;
+                if own.is_some() || finished > 0 {
+                    tracing::info!(task = %ctx.id, sandbox = ?own, finished, "conversation idle; its sandboxes sleep");
+                }
+                if awake {
                     emit(inner, ctx, Some(live.run.id), ActivityKind::Notice {
-                        message: "nobody has written for a while, so the sandbox sleeps; your next message wakes it".into(),
+                        message: "nobody has written for a while, so the sandboxes sleep; your next message wakes the foreman's".into(),
                     });
                 }
             }

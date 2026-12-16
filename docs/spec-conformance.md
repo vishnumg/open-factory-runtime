@@ -218,6 +218,8 @@ The spec has no follow-ups; Warp's follow-ups continue the same conversation.
   ends. Both end `SUCCEEDED`; cancel still cancels.
 - After `conversation_sleep_minutes` with no message the session ends and the
   container stops (kept); the next message starts it and resumes the session.
+  The containers of the task's finished runs stop too (kept until the task
+  ends, not started again).
   After `conversation_end_days` the task ends `SUCCEEDED`.
 
 ## Restart recovery

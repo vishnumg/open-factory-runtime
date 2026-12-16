@@ -129,8 +129,11 @@ message.
 - `ofr end TASK` ends the conversation. The foreman can also end it with its
   `end_task` tool. Either way, the task ends `SUCCEEDED`.
 - After `conversation_sleep_minutes` (default 30) with no message, the sandbox
-  stops; your next message starts it again and resumes the session. After
-  `conversation_end_days` (default 7) the task ends `SUCCEEDED`.
+  stops; your next message starts it again and resumes the session. The
+  sandboxes of the task's runs that have finished, such as its blueprint's
+  stages or workers the foreman spawned, stop too; they stay stopped and are
+  removed when the task ends. After `conversation_end_days` (default 7) the
+  task ends `SUCCEEDED`.
 
 Tasks aimed at another worker, and tasks started by schedules, webhooks and forge
 events, end after their turn.

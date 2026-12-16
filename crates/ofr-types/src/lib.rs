@@ -296,6 +296,27 @@ pub enum SecretRole {
     CloneToken,
 }
 
+/// `GET /v1/factories/{f}/identity`: what AWS and GCP need to trust a
+/// factory's runs (`cloudProviders`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IdentityView {
+    /// ofrd's OIDC issuer URL, `<ingress_url>/oidc`, when it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issuer: Option<String>,
+    /// The issuer's public keys (a JWK set), for providers that take them
+    /// uploaded instead of fetching them, such as GCP.
+    pub jwks: Value,
+    /// The token subject of each worker's runs.
+    pub subjects: Vec<String>,
+    /// `cloudProviders.aws.roleArn`, when declared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aws_role_arn: Option<String>,
+    /// The token audience for `cloudProviders.gcp`, when declared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gcp_audience: Option<String>,
+}
+
 /// `GET /v1/system`: how this ofrd is reached from outside, for setup screens.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

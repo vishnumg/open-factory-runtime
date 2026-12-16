@@ -1,14 +1,15 @@
 //! The ingress listener: webhook deliveries from outside (§5.6).
 //!
 //! It is a separate TCP listener, off unless `ingress_listen` is set, and it
-//! serves only `POST /hooks/...`, so it can never reach the control API.
+//! serves only `POST /hooks/...` and ofrd's public OIDC documents under
+//! `/oidc` (for cloud identity), so it can never reach the control API.
 //! Deciding what a delivery does is ofr-core's; this only speaks HTTP.
 
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::post;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use ofr_core::ingress::MAX_BODY;
 use ofr_core::{IngressRequest, Runtime, Source};
@@ -20,6 +21,8 @@ pub fn router(rt: Runtime) -> Router {
         .route("/hooks/{f}/webhooks/{name}/{token}", post(webhook_with_token))
         .route("/hooks/{f}/forges/github", post(github))
         .route("/hooks/{f}/integrations/slack", post(slack))
+        .route("/oidc/.well-known/openid-configuration", get(oidc_discovery))
+        .route("/oidc/jwks.json", get(oidc_jwks))
         // Bodies a little over the limit still reach core, which records the 413.
         .layer(DefaultBodyLimit::max(4 * MAX_BODY))
         .with_state(rt)
@@ -101,4 +104,18 @@ async fn slack(State(rt): State<Runtime>, Path(f): Path<String>, h: HeaderMap, b
         },
     )
     .await
+}
+
+async fn oidc_discovery(State(rt): State<Runtime>) -> Response {
+    match rt.oidc_discovery() {
+        Some(d) => Json(d).into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+async fn oidc_jwks(State(rt): State<Runtime>) -> Response {
+    match rt.oidc_jwks() {
+        Some(k) => Json(k).into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
 }

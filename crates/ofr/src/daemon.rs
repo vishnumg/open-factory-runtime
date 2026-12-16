@@ -249,6 +249,92 @@ fn secret_role(r: ofr_types::SecretRole) -> &'static str {
     }
 }
 
+pub async fn identity(ctx: &Ctx, factory: Option<&str>, dir: Option<&Path>, jwks: bool) -> u8 {
+    let (client, name) = match client_and_factory(ctx, factory, dir).await {
+        Ok(x) => x,
+        Err(code) => return code,
+    };
+    let id = match client.factory_identity(&name).await {
+        Ok(id) => id,
+        Err(e) => return ctx.api_fail(&e),
+    };
+    if jwks {
+        println!("{}", serde_json::to_string_pretty(&id.jwks).unwrap());
+        return OK;
+    }
+    if ctx.json {
+        println!("{}", serde_json::to_string(&id).unwrap());
+        return OK;
+    }
+    print!("{}", identity_text(&name, &id));
+    OK
+}
+
+/// The setup text `ofr identity` prints.
+fn identity_text(factory: &str, id: &ofr_types::IdentityView) -> String {
+    let mut out = String::new();
+    let issuer = match &id.issuer {
+        Some(i) if i.starts_with("https://") => i.clone(),
+        Some(i) => {
+            out.push_str(&format!(
+                "issuer: {i}\n  not HTTPS: set ingress_url in ofrd.toml to a public https:// URL\n"
+            ));
+            i.clone()
+        }
+        None => {
+            out.push_str("issuer: none. Set ingress_listen and an https:// ingress_url in ofrd.toml.\n");
+            "https://<ingress_url>/oidc".to_string()
+        }
+    };
+    if id.issuer.as_deref().is_some_and(|i| i.starts_with("https://")) {
+        out.push_str(&format!("issuer: {issuer}\n"));
+    }
+    out.push_str("subjects:\n");
+    for s in &id.subjects {
+        out.push_str(&format!("  {s}\n"));
+    }
+    let host = issuer.trim_start_matches("https://").trim_start_matches("http://");
+    if let Some(arn) = &id.aws_role_arn {
+        let account = arn.split(':').nth(4).filter(|a| !a.is_empty()).unwrap_or("<account>");
+        let policy = serde_json::json!({
+            "Version": "2012-10-17",
+            "Statement": [{
+                "Effect": "Allow",
+                "Principal": {"Federated": format!("arn:aws:iam::{account}:oidc-provider/{host}")},
+                "Action": "sts:AssumeRoleWithWebIdentity",
+                "Condition": {
+                    "StringEquals": {format!("{host}:aud"): "sts.amazonaws.com"},
+                    "StringLike": {format!("{host}:sub"): format!("factory:{factory}:worker:*")},
+                },
+            }],
+        });
+        out.push_str(&format!(
+            "\nAWS ({arn}):\n  1. IAM > Identity providers > Add provider: OpenID Connect, URL {issuer}, audience sts.amazonaws.com\n  \
+             2. Give the role this trust policy (narrow `sub` to one worker to scope it):\n{}\n",
+            serde_json::to_string_pretty(&policy).unwrap()
+        ));
+    }
+    if let Some(aud) = &id.gcp_audience {
+        let parts: Vec<&str> = aud.split('/').collect();
+        let (project, pool, provider) = (parts.get(4), parts.get(8), parts.get(10));
+        out.push_str(&format!(
+            "\nGCP ({aud}):\n  gcloud iam workload-identity-pools providers create-oidc {} \\\n    \
+             --project={} --location=global --workload-identity-pool={} \\\n    \
+             --issuer-uri={issuer} \\\n    \
+             --attribute-mapping=google.subject=assertion.sub,attribute.factory=assertion.factory,attribute.worker=assertion.worker \\\n    \
+             --attribute-condition=\"assertion.factory=='{factory}'\"\n  \
+             If GCP cannot reach the issuer, save `ofr identity --jwks` to a file and add --jwk-json-path=<file>.\n",
+            provider.unwrap_or(&"<provider>"),
+            project.unwrap_or(&"<project>"),
+            pool.unwrap_or(&"<pool>"),
+        ));
+    }
+    if id.aws_role_arn.is_none() && id.gcp_audience.is_none() {
+        out.push_str("\nfactory.yaml declares no cloudProviders.\n");
+    }
+    out
+}
+
 pub async fn automation_ls(ctx: &Ctx, factory: Option<&str>, dir: Option<&Path>) -> u8 {
     let (client, name) = match client_and_factory(ctx, factory, dir).await {
         Ok(x) => x,
@@ -1115,5 +1201,27 @@ mod tests {
             factory_line(&factory(false)),
             "demo\t/srv/demo\t2 workers\tno blueprint"
         );
+    }
+}
+
+#[cfg(test)]
+mod identity_tests {
+    #[test]
+    fn prints_aws_and_gcp_setup() {
+        let id = ofr_types::IdentityView {
+            issuer: Some("https://ofr.example.com/oidc".into()),
+            jwks: serde_json::json!({"keys": []}),
+            subjects: vec!["factory:f:worker:deploy".into()],
+            aws_role_arn: Some("arn:aws:iam::123456789012:role/deploy".into()),
+            gcp_audience: Some(
+                "//iam.googleapis.com/projects/42/locations/global/workloadIdentityPools/pool/providers/prov".into(),
+            ),
+        };
+        let text = super::identity_text("f", &id);
+        assert!(text.starts_with("issuer: https://ofr.example.com/oidc\n"));
+        assert!(text.contains("arn:aws:iam::123456789012:oidc-provider/ofr.example.com/oidc"));
+        assert!(text.contains("\"ofr.example.com/oidc:sub\": \"factory:f:worker:*\""));
+        assert!(text.contains("create-oidc prov"));
+        assert!(text.contains("--project=42 --location=global --workload-identity-pool=pool"));
     }
 }

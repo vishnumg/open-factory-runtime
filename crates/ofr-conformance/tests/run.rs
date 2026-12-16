@@ -153,6 +153,7 @@ async fn runtime(
 ) -> Runtime {
     let mut config = RuntimeConfig {
         default_image: image(),
+        identity_key: Some(data.join("oidc-signing-key.der")),
         ..Default::default()
     };
     tune(&mut config);
@@ -737,23 +738,117 @@ async fn the_agent_sees_the_resolved_mcp_servers() {
     ofrd.stop().await;
 }
 
-/// Cloud identity (`cloudProviders`) is not provided yet, so a run that asks
-/// for it fails closed rather than run without it.
+const CLOUD: &str = "cloudProviders:\n  aws:\n    roleArn: arn:aws:iam::123456789012:role/deploy\n  \
+gcp:\n    projectNumber: \"42\"\n    workloadIdentityFederationPoolId: pool\n    \
+workloadIdentityFederationProviderId: ofr\n";
+
+/// AWS only trusts a public HTTPS issuer, so a run that asks for cloud
+/// identity while ofrd has no HTTPS ingress_url fails closed.
 #[tokio::test(flavor = "multi_thread")]
-async fn what_this_phase_lacks_fails_closed() {
+async fn cloud_identity_needs_an_https_issuer() {
     if !docker_available().await {
         return;
     }
     let ofrd = Ofrd::start(&[]).await;
-    let f = basic(
-        "cloudProviders:\n  aws:\n    roleArn: arn:aws:iam::123456789012:role/r\n",
-        "description: helps",
-    );
+    let f = basic(CLOUD, "description: helps");
     let task = submit(&ofrd.client, f.path(), Some("helper"), "say: hi").await;
     let (task, activity) = finish(&ofrd.client, &task).await;
     assert_eq!(task.state, RunState::Error);
-    assert!(task.runs[0].reason.as_deref().unwrap().contains("cloudProviders"));
+    assert!(task.runs[0].reason.as_deref().unwrap().contains("HTTPS issuer URL"));
     assert!(!kinds(&activity).contains(&"sandbox_ready".to_string()));
+    ofrd.stop().await;
+}
+
+/// GET a path on ofrd's ingress; returns the status and JSON answer.
+async fn ingress_get(ofrd: &Ofrd, path: &str) -> (u16, serde_json::Value) {
+    use http_body_util::BodyExt;
+    let addr = ofrd.ingress.trim_start_matches("http://").to_string();
+    let stream = tokio::net::TcpStream::connect(&addr).await.unwrap();
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream))
+        .await
+        .unwrap();
+    tokio::spawn(conn);
+    let req = hyper::Request::get(format!("{}{path}", ofrd.ingress))
+        .header("host", addr.as_str())
+        .body(http_body_util::Empty::<bytes::Bytes>::new())
+        .unwrap();
+    let resp = sender.send_request(req).await.unwrap();
+    let status = resp.status().as_u16();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null),
+    )
+}
+
+fn jwt_part(token: &str, i: usize) -> serde_json::Value {
+    use base64::Engine;
+    let part = token.trim().split('.').nth(i).unwrap();
+    serde_json::from_slice(&base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(part).unwrap()).unwrap()
+}
+
+/// Cloud identity: ofrd publishes its OIDC documents on the ingress, and a
+/// run gets Warp's AWS and GCP variables, a GCP credential file and tokens
+/// for each audience, signed with the published key, whose subject names
+/// the factory and worker.
+#[tokio::test(flavor = "multi_thread")]
+async fn cloud_identity_gives_runs_aws_and_gcp_credentials() {
+    if !docker_available().await {
+        return;
+    }
+    let ofrd = Ofrd::start_tuned(tempfile::tempdir().unwrap(), &[], STUB_LOGIN, |c| {
+        c.ingress_url = Some("https://ofr.example.com".into());
+    })
+    .await;
+    let (status, discovery) = ingress_get(&ofrd, "/oidc/.well-known/openid-configuration").await;
+    assert_eq!(status, 200);
+    assert_eq!(discovery["issuer"], "https://ofr.example.com/oidc");
+    assert_eq!(discovery["jwks_uri"], "https://ofr.example.com/oidc/jwks.json");
+    let (status, jwks) = ingress_get(&ofrd, "/oidc/jwks.json").await;
+    assert_eq!(status, 200);
+    let kid = jwks["keys"][0]["kid"].as_str().unwrap().to_string();
+
+    let f = basic(CLOUD, "description: helps");
+    let script = "env: AWS_ROLE_ARN\nenv: AWS_ROLE_SESSION_NAME\nenv: GOOGLE_APPLICATION_CREDENTIALS\n\
+                  env: CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE\nfile: /run/ofr/identity/aws-token\n\
+                  file: /run/ofr/identity/gcp-token\nfile: /run/ofr/identity/gcp-credentials.json";
+    let task = submit(&ofrd.client, f.path(), Some("helper"), script).await;
+    let (task, activity) = finish(&ofrd.client, &task).await;
+    assert_eq!(task.state, RunState::Succeeded, "{activity:#?}");
+    let said = messages(&activity);
+    let run = task.runs[0].id;
+    assert_eq!(said[0], "AWS_ROLE_ARN=arn:aws:iam::123456789012:role/deploy");
+    assert_eq!(said[1], format!("AWS_ROLE_SESSION_NAME=ofr-{}", run.short()));
+    assert_eq!(
+        said[2],
+        "GOOGLE_APPLICATION_CREDENTIALS=/run/ofr/identity/gcp-credentials.json"
+    );
+    assert_eq!(
+        said[3],
+        "CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE=/run/ofr/identity/gcp-credentials.json"
+    );
+    let gcp_aud = "//iam.googleapis.com/projects/42/locations/global/workloadIdentityPools/pool/providers/ofr";
+    for (token, aud) in [(&said[4], "sts.amazonaws.com"), (&said[5], gcp_aud)] {
+        assert_eq!(jwt_part(token, 0)["kid"], kid.as_str());
+        let claims = jwt_part(token, 1);
+        assert_eq!(claims["iss"], "https://ofr.example.com/oidc");
+        assert_eq!(claims["sub"], "factory:case:worker:helper");
+        assert_eq!(claims["aud"], aud);
+        assert_eq!(claims["run_id"], run.to_string());
+    }
+    let creds: serde_json::Value = serde_json::from_str(&said[6]).unwrap();
+    assert_eq!(creds["type"], "external_account");
+    assert_eq!(creds["audience"], gcp_aud);
+    assert_eq!(creds["credential_source"]["file"], "/run/ofr/identity/gcp-token");
+
+    // `ofr identity` reads the same.
+    let id = ofrd.client.factory_identity("case").await.unwrap();
+    assert_eq!(id.issuer.as_deref(), Some("https://ofr.example.com/oidc"));
+    assert_eq!(
+        id.subjects,
+        ["factory:case:worker:foreman", "factory:case:worker:helper"]
+    );
+    assert_eq!(id.jwks, jwks);
     ofrd.stop().await;
 }
 

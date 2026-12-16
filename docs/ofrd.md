@@ -90,7 +90,7 @@ See [Secrets](#secrets).
 
 | Key | Default | Description |
 | --- | --- | --- |
-| `ingress_listen` | Off | Where the ingress listener accepts webhook deliveries (§5.6). It serves only `POST /hooks/...`, never `/v1`. |
+| `ingress_listen` | Off | Where the ingress listener accepts webhook deliveries (§5.6). It serves only `POST /hooks/...` and the public OIDC documents under `/oidc` for [cloud identity](cloud-identity.md), never `/v1`. |
 | `ingress_url` | `http://` + `ingress_listen` | The public base URL senders use, such as a tunnel's URL |
 
 See [Automations and webhooks](automations.md#receiving-deliveries).

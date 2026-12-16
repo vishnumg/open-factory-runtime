@@ -264,6 +264,9 @@ See [Evaluation](evaluation.md).
   `scorerDefaults`, as they apply to workers above `workerDefaults`.
 - **Evidence**: rubric, transcript (tool results cut to 8 KB), result, and each
   checked-out repository's diff from its checkout commit (cut to 200 KB).
+  A run's last diffs that could be read are kept, so a sandbox that cannot be
+  read, as after a restart, never clears them (see
+  [Evaluation](evaluation.md#evidence)).
 - **A judge that returns no label is a scoring error**, never a failing
   verdict, and is not retried. A judge cut off by a restart is not resumed.
 - **`ofr score`** judges on demand with the factory as it is added now; a new

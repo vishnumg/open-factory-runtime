@@ -99,6 +99,10 @@ cd my-factory
 ofr run --worker triage "Triage issue 12"
 ```
 
+To keep `ofrd` running across logins and crashes, with its secrets in a file
+rather than your shell, run it as a systemd user service with
+`scripts/ofrd-service install`; see [Running ofrd as a service](docs/ofrd.md#running-ofrd-as-a-service).
+
 ```text
 task 3f9c0a1b2d4e started for worker triage
 [triage] sandbox ready: rust:1-bookworm
@@ -120,7 +124,7 @@ pauses at each gate for your answer. See [Running tasks](docs/running-tasks.md).
 | [Automations and webhooks](docs/automations.md) | Schedules, custom webhooks, GitHub events, ingress setup |
 | [Slack](docs/slack.md) | Starting and answering tasks from Slack, app manifest |
 | [Exposing the ingress](docs/public-ingress.md) | Giving Slack and GitHub a public address: a reverse proxy on a server, or a tunnel (cloudflared, ngrok, Tailscale Funnel) on a laptop |
-| [Daemon configuration](docs/ofrd.md) | `ofrd.toml`, the TCP listener, logs, the factory change API |
+| [Daemon configuration](docs/ofrd.md) | `ofrd.toml`, running `ofrd` as a service, the TCP listener, logs, the factory change API |
 | [Spec conformance](docs/spec-conformance.md) | Spec version, vendored schemas, and every choice ofr makes where the spec is silent |
 | [Security](SECURITY.md) | Threat model, sandboxing, secrets, and how to report a vulnerability |
 | [Contributing](CONTRIBUTING.md) | Repository layout, building, testing and the conformance corpus |

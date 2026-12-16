@@ -10,7 +10,7 @@
 # start   runs the tunnel in the background to ofrd's `ingress_listen` (adding
 #         `ingress_listen = "127.0.0.1:8088"` to ofrd.toml with --apply if it is
 #         missing), waits for its public address and prints it. With --apply it
-#         also writes that address to `ingress_url`. Restart ofrd afterwards.
+#         also writes that address to `ingress_url`. Restart ofrd afterwards (ofrd-service restart).
 #         The tool defaults to the first of cloudflared, ngrok, tailscale found.
 # status  prints the running tunnel and its address.
 # stop    stops the tunnel this script started.
@@ -123,7 +123,7 @@ start() {
   else
     echo "set in $config:  ingress_url = \"$url\"   (or rerun with --apply)"
   fi
-  echo "then restart ofrd, and use $url/hooks/<factory>/... in Slack and GitHub."
+  echo "then run: ofrd-service restart, and use $url/hooks/<factory>/... in Slack and GitHub."
   [ "$tool" = cloudflared ] && echo "note: a quick tunnel's address changes every time it starts."
   return 0
 }

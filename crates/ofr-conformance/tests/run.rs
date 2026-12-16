@@ -4046,7 +4046,7 @@ async fn an_idle_conversation_stops_its_finished_runs_sandboxes() {
     if !docker_available().await {
         return;
     }
-    let ofrd = Ofrd::start_tuned(tempfile::tempdir().unwrap(), &[], STUB_LOGIN, |c| {
+    let ofrd = Ofrd::start_tuned(DataDir::new(), &[], STUB_LOGIN, |c| {
         c.conversation_sleep = Duration::from_secs(2);
         c.conversation_end = Duration::from_secs(600);
     })
@@ -4101,7 +4101,7 @@ async fn an_idle_conversation_stops_a_failed_runs_sandbox() {
     if !docker_available().await {
         return;
     }
-    let ofrd = Ofrd::start_tuned(tempfile::tempdir().unwrap(), &[], STUB_LOGIN, |c| {
+    let ofrd = Ofrd::start_tuned(DataDir::new(), &[], STUB_LOGIN, |c| {
         c.conversation_sleep = Duration::from_secs(2);
         c.conversation_end = Duration::from_secs(600);
     })

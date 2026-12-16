@@ -9,6 +9,23 @@
 //! `attach` exit 0 when the task succeeds, 1 when it does not, 2 when ofr could
 //! not ask ofrd.
 
+/// `out!` for ofr's output: ends ofr quietly once stdout is closed.
+macro_rules! out {
+    ($($arg:tt)*) => {
+        $crate::write_stdout(format_args!($($arg)*))
+    };
+}
+
+/// `outln!` for ofr's output: ends ofr quietly once stdout is closed.
+macro_rules! outln {
+    () => {
+        $crate::write_stdout(format_args!("\n"))
+    };
+    ($($arg:tt)*) => {
+        $crate::write_stdout(format_args!("{}\n", format_args!($($arg)*)))
+    };
+}
+
 mod benchmark;
 mod daemon;
 mod yaml_out;
@@ -510,7 +527,7 @@ const COULD_NOT: u8 = 2;
 
 fn fail(json: bool, message: &str) -> u8 {
     if json {
-        println!("{}", json!({"valid": false, "error": message}));
+        outln!("{}", json!({"valid": false, "error": message}));
     } else {
         eprintln!("error: {message}");
     }
@@ -556,24 +573,36 @@ fn init(dir: &Path, name: Option<&str>, json: bool) -> u8 {
     }
     if json {
         let paths: Vec<&str> = files.iter().map(|(p, _)| *p).collect();
-        println!("{}", json!({"created": dir, "name": name, "files": paths}));
+        outln!("{}", json!({"created": dir, "name": name, "files": paths}));
     } else {
-        println!("Created factory `{name}` in {}:", dir.display());
+        outln!("Created factory `{name}` in {}:", dir.display());
         for (p, _) in &files {
-            println!("  {p}");
+            outln!("  {p}");
         }
         let cd = if dir == Path::new(".") {
             String::new()
         } else {
             format!(" {}", dir.display())
         };
-        println!("\nNext: add your repositories to factory.yaml, then run `ofr validate{cd}`.");
+        outln!("\nNext: add your repositories to factory.yaml, then run `ofr validate{cd}`.");
     }
     VALID
 }
 
 fn load(dir: &Path, json: bool) -> Result<Report, u8> {
     ofr_ofs::load(dir).map_err(|e| fail(json, &e.to_string()))
+}
+
+/// Writes to stdout. When the reader has gone (`ofr ps | head`), ofr exits 0
+/// at once, so list and stream commands stop as soon as the pipe closes.
+/// Other write errors panic, as `out!` does.
+fn write_stdout(args: std::fmt::Arguments) {
+    if let Err(e) = io::stdout().lock().write_fmt(args) {
+        if e.kind() == io::ErrorKind::BrokenPipe {
+            std::process::exit(0);
+        }
+        panic!("failed printing to stdout: {e}");
+    }
 }
 
 fn print_diagnostics(diags: &[Diagnostic], to_stderr: bool) {
@@ -602,7 +631,7 @@ fn validate(dir: &Path, json: bool) -> u8 {
     };
     let (errors, warnings) = (report.errors(), report.warnings());
     if json {
-        println!(
+        outln!(
             "{}",
             json!({
                 "valid": errors == 0,
@@ -638,13 +667,13 @@ fn validate(dir: &Path, json: bool) -> u8 {
             } else {
                 String::new()
             };
-            println!(
+            outln!(
                 "factory `{}` is valid Open Factory Spec {SPEC_VERSION}: {}{warn}",
                 m.name,
                 parts.join(", ")
             );
         } else {
-            println!("{} and {}", plural(errors, "error"), plural(warnings, "warning"));
+            outln!("{} and {}", plural(errors, "error"), plural(warnings, "warning"));
         }
     }
     if errors == 0 { VALID } else { INVALID }
@@ -657,7 +686,7 @@ fn config(dir: &Path, names: &[String], json: bool) -> u8 {
     };
     let Some(factory) = report.factory else {
         if json {
-            println!("{}", json!({"valid": false, "diagnostics": report.diagnostics}));
+            outln!("{}", json!({"valid": false, "diagnostics": report.diagnostics}));
         } else {
             print_diagnostics(&report.diagnostics, true);
             eprintln!(
@@ -702,7 +731,7 @@ fn config(dir: &Path, names: &[String], json: bool) -> u8 {
     }
     let mut value = serde_json::to_value(&resolved).expect("run specs serialize");
     if json {
-        println!("{}", serde_json::to_string_pretty(&value).expect("json"));
+        outln!("{}", serde_json::to_string_pretty(&value).expect("json"));
         return VALID;
     }
     // Text: YAML with origins as comments.
@@ -727,7 +756,7 @@ fn config(dir: &Path, names: &[String], json: bool) -> u8 {
             yaml_out::render(spec, &origins, "", 4, &mut lines);
         }
     }
-    print!("{}", yaml_out::finish(&lines));
+    out!("{}", yaml_out::finish(&lines));
     for d in &report.diagnostics {
         eprintln!("{d}");
     }

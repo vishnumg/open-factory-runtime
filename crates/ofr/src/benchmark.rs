@@ -30,9 +30,9 @@ pub async fn benchmark_run(ctx: &Ctx, args: BenchmarkArgs) -> u8 {
     let short = run.id.short();
     if args.detach {
         if ctx.json {
-            println!("{}", serde_json::to_string(&run).unwrap());
+            outln!("{}", serde_json::to_string(&run).unwrap());
         } else {
-            println!("{short}");
+            outln!("{short}");
             if std::io::stderr().is_terminal() {
                 eprintln!("see it with: ofr benchmark show {short}");
             }
@@ -40,7 +40,7 @@ pub async fn benchmark_run(ctx: &Ctx, args: BenchmarkArgs) -> u8 {
         return OK;
     }
     if !ctx.json {
-        println!(
+        outln!(
             "benchmark run {short}: suite {}, {} trials, {} at a time",
             run.suite,
             run.trials.len(),
@@ -59,7 +59,7 @@ pub async fn benchmark_run(ctx: &Ctx, args: BenchmarkArgs) -> u8 {
                 let key = (t.task_slug.clone(), t.configuration.clone());
                 let now = (t.state, t.correct);
                 if seen.get(&key) != Some(&now) && (t.task.is_some() || t.state != RunState::Queued) {
-                    println!("{}", trial_line(t));
+                    outln!("{}", trial_line(t));
                 }
                 seen.insert(key, now);
             }
@@ -71,7 +71,7 @@ pub async fn benchmark_run(ctx: &Ctx, args: BenchmarkArgs) -> u8 {
             _ = tokio::time::sleep(Duration::from_secs(1)) => {}
             _ = &mut detach => {
                 if !ctx.json {
-                    println!("detached; the run goes on. See it with: ofr benchmark show {short}");
+                    outln!("detached; the run goes on. See it with: ofr benchmark show {short}");
                 }
                 return OK;
             }
@@ -82,10 +82,10 @@ pub async fn benchmark_run(ctx: &Ctx, args: BenchmarkArgs) -> u8 {
         };
     }
     if ctx.json {
-        println!("{}", serde_json::to_string(&run).unwrap());
+        outln!("{}", serde_json::to_string(&run).unwrap());
     } else {
-        println!();
-        print!("{}", report(&run, false));
+        outln!();
+        out!("{}", report(&run, false));
     }
     if run.state == RunState::Succeeded { OK } else { NOT_OK }
 }
@@ -97,11 +97,11 @@ pub async fn benchmark_show(ctx: &Ctx, id: &str, trials: bool) -> u8 {
     };
     match client.benchmark_run(id).await {
         Ok(run) if ctx.json => {
-            println!("{}", serde_json::to_string(&run).unwrap());
+            outln!("{}", serde_json::to_string(&run).unwrap());
             OK
         }
         Ok(run) => {
-            print!("{}", report(&run, trials));
+            out!("{}", report(&run, trials));
             OK
         }
         Err(e) => ctx.api_fail(&e),
@@ -115,16 +115,16 @@ pub async fn benchmark_ls(ctx: &Ctx, factory: Option<&str>, limit: usize) -> u8 
     };
     match client.benchmark_runs(factory, limit).await {
         Ok(list) if ctx.json => {
-            println!("{}", serde_json::to_string(&list).unwrap());
+            outln!("{}", serde_json::to_string(&list).unwrap());
             OK
         }
         Ok(list) => {
             if list.is_empty() {
-                println!("no benchmark runs");
+                outln!("no benchmark runs");
             }
             for r in &list {
                 let done = r.trials.iter().filter(|t| t.state.is_final()).count();
-                println!(
+                outln!(
                     "{}\t{}\t{}\t{}\t{}\t{done}/{} trials",
                     r.id.short(),
                     r.created_at.strftime("%Y-%m-%d %H:%M:%S"),
@@ -147,11 +147,11 @@ pub async fn benchmark_cancel(ctx: &Ctx, id: &str) -> u8 {
     };
     match client.cancel_benchmark(id).await {
         Ok(run) if ctx.json => {
-            println!("{}", serde_json::to_string(&run).unwrap());
+            outln!("{}", serde_json::to_string(&run).unwrap());
             OK
         }
         Ok(run) => {
-            println!("cancelling benchmark run {}", run.id.short());
+            outln!("cancelling benchmark run {}", run.id.short());
             OK
         }
         Err(e) => {

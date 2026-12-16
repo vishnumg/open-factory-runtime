@@ -191,3 +191,6 @@ Each takes `-f DIR` or `--factory NAME` to choose the factory. See
 | 0 | The factory is valid (warnings allowed), or the task succeeded |
 | 1 | The factory has errors, or the task did not succeed |
 | 2 | ofr could not validate the factory (no such directory, no `factory.yaml`, an unsupported `schemaVersion`, an unreadable file), the usage was invalid, or ofrd could not be reached |
+
+When stdout closes early (`ofr ps --all | head -3`), ofr stops writing and
+exits 0. This is ofr's own behaviour; the spec says nothing about it.

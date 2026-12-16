@@ -37,6 +37,9 @@ choice is documented in [Spec conformance](docs/spec-conformance.md).
 - **Scorers.** Judges runs, stage visits and whole tasks against a scorer's
   rubric, in judge runs that read the transcript, result and repository diffs
   (§5.7). `ofr score` judges on demand.
+- **Benchmarks.** Runs a suite's tasks under each configuration on pinned
+  commits, judges correctness and scorer quality, and compares cost, time and
+  quality (§5.8).
 - **Traces.** Every task can be exported as an OpenTelemetry trace, with its
   runs, agent turns, tool calls, tokens and cost, to Langfuse or any OTLP backend.
 - **One API.** The `ofrd` daemon serves an HTTP and JSON `/v1` API over a Unix
@@ -56,7 +59,7 @@ choice is documented in [Spec conformance](docs/spec-conformance.md).
 | Cloud identity (`cloudProviders`) | §5.1 | Implemented (AWS, GCP; needs an HTTPS `ingress_url`) |
 | Harnesses other than `claude-code` | §4 | Planned. Factories using them validate and resolve |
 | Scorers | §5.7 | Implemented (judge runs; verdicts also sent to Langfuse) |
-| Benchmarks | §5.8 | Planned. Factories using them validate and resolve |
+| Benchmarks | §5.8 | Implemented (trials are tasks; correctness judge; comparison per configuration) |
 | Traces (OTLP, Langfuse) | Not in the spec | Implemented |
 
 The architecture and roadmap are on the
@@ -133,7 +136,7 @@ pauses at each gate for your answer. See [Running tasks](docs/running-tasks.md).
 | [Network policy](docs/network-policy.md) | Limiting a run's egress, platform hosts, finding blocked hosts, how it is enforced |
 | [Cloud identity](docs/cloud-identity.md) | AWS and GCP credentials for runs through ofrd's OIDC issuer, `ofr identity` |
 | [Exposing the ingress](docs/public-ingress.md) | Giving Slack and GitHub a public address: a reverse proxy on a server, or a tunnel (cloudflared, ngrok, Tailscale Funnel) on a laptop |
-| [Evaluation](docs/evaluation.md) | Scorers: what they judge, the judge run, its evidence, results, `ofr score` |
+| [Evaluation](docs/evaluation.md) | Scorers and benchmarks: what they judge, the judge run, trials, results, `ofr score`, `ofr benchmark` |
 | [Traces](docs/telemetry.md) | Tasks as OpenTelemetry traces in Langfuse or another OTLP backend |
 | [Daemon configuration](docs/ofrd.md) | `ofrd.toml`, running `ofrd` as a service, the TCP listener, logs, the factory change API |
 | [Spec conformance](docs/spec-conformance.md) | Spec version, vendored schemas, and every choice ofr makes where the spec is silent |

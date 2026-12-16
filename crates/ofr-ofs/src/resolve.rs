@@ -133,9 +133,17 @@ pub struct ResolvedFactory {
     /// Scorers, by name: the judge runs' settings (§4 scorer chain, §5.7).
     #[serde(skip_serializing_if = "IndexMap::is_empty")]
     pub scorers: IndexMap<String, RunSpec>,
+    /// Benchmark suites (§5.8): `<suite>/correctness`, the correctness judge's
+    /// settings, and `<suite>/<configuration>/<worker>`, each worker a
+    /// configuration overrides, with the override applied.
+    #[serde(skip_serializing_if = "IndexMap::is_empty")]
+    pub benchmarks: IndexMap<String, RunSpec>,
 }
 
 const MANIFEST: &str = "factory.yaml";
+
+/// The name of a suite's built-in correctness scorer (ofr's choice).
+pub const CORRECTNESS: &str = "correctness";
 
 impl Factory {
     /// Resolves every worker and every blueprint stage.
@@ -164,6 +172,23 @@ impl Factory {
             .values()
             .map(|s| (s.file.name.clone(), self.scorer_run_spec(&s.slug)))
             .collect();
+        let mut benchmarks = IndexMap::new();
+        for (slug, suite) in &self.suites {
+            benchmarks.insert(
+                format!("{slug}/{CORRECTNESS}"),
+                self.correctness_run_spec(slug, "(each benchmark task's successCriteria)"),
+            );
+            for c in &suite.file.configurations {
+                for w in &c.workers {
+                    if self.workers.contains_key(&w.worker) {
+                        benchmarks.insert(
+                            format!("{slug}/{}/{}", c.name, w.worker),
+                            self.configured_run_spec(&w.worker, slug, &c.name),
+                        );
+                    }
+                }
+            }
+        }
         ResolvedFactory {
             name: m.name.clone(),
             schema_version: m.schema_version.clone(),
@@ -171,6 +196,7 @@ impl Factory {
             stages,
             automations,
             scorers,
+            benchmarks,
         }
     }
 
@@ -356,9 +382,53 @@ impl Factory {
     /// Top-level `mcpServers` apply to every agent, so they are the level
     /// above `scorerDefaults` (ofr's choice, as for workers).
     pub fn scorer_run_spec(&self, slug: &str) -> RunSpec {
-        let m = self.manifest();
         let s = &self.scorers[slug];
-        let sf = format!("scorers/{slug}/scorer.md");
+        self.judge_run_spec(
+            &s.file.name,
+            &format!("scorers/{slug}/scorer.md"),
+            "",
+            &s.file.model,
+            s.file.runner.value(),
+            s.file.secrets.as_ref(),
+            s.file.mcp_servers.as_ref(),
+            &s.rubric,
+        )
+    }
+
+    /// The run spec of a suite's built-in correctness judge (§5.8):
+    /// `scorerDefaults`, then the suite's `correctnessScorer` `model` and
+    /// `runner`. The rubric is the benchmark task's `successCriteria`.
+    pub fn correctness_run_spec(&self, suite: &str, rubric: &str) -> RunSpec {
+        let s = &self.suites[suite];
+        let c = s.file.correctness_scorer.clone().unwrap_or(CorrectnessScorer {
+            runner: None,
+            model: None,
+        });
+        self.judge_run_spec(
+            CORRECTNESS,
+            &format!("benchmarks/{suite}/suite.yaml"),
+            "/correctnessScorer",
+            &c.model,
+            c.runner.as_ref(),
+            None,
+            None,
+            rubric,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn judge_run_spec(
+        &self,
+        name: &str,
+        sf: &str,
+        base: &str,
+        model: &Option<String>,
+        runner_name: Option<&String>,
+        own_secrets: Option<&Vec<String>>,
+        own_mcp: Option<&McpServers>,
+        rubric: &str,
+    ) -> RunSpec {
+        let m = self.manifest();
         let d = m.scorer_defaults.clone().unwrap_or_default();
         let mut o = IndexMap::new();
 
@@ -370,16 +440,16 @@ impl Factory {
         };
         let field = |m: &Option<String>| m.clone().map(Field::Value).unwrap_or_default();
         self.apply_harness(&mut h, &mut o, MANIFEST, "/scorerDefaults", &field(&d.model), None);
-        self.apply_harness(&mut h, &mut o, &sf, "", &field(&s.file.model), None);
+        self.apply_harness(&mut h, &mut o, sf, base, &field(model), None);
 
         let mut runner = None;
         if let Some(r) = d.runner.value() {
             runner = Some(r.clone());
             o.insert("runner".into(), self.origin(MANIFEST, "/scorerDefaults/runner"));
         }
-        if let Some(r) = s.file.runner.value() {
+        if let Some(r) = runner_name {
             runner = Some(r.clone());
-            o.insert("runner".into(), self.origin(&sf, "/runner"));
+            o.insert("runner".into(), self.origin(sf, &format!("{base}/runner")));
         }
         let runner = runner.and_then(|n| {
             self.runners.get(&n).map(|spec| ResolvedRunner {
@@ -393,9 +463,9 @@ impl Factory {
             secrets = v.clone();
             o.insert("secrets".into(), self.origin(MANIFEST, "/scorerDefaults/secrets"));
         }
-        if let Some(v) = &s.file.secrets {
+        if let Some(v) = own_secrets {
             secrets = v.clone();
-            o.insert("secrets".into(), self.origin(&sf, "/secrets"));
+            o.insert("secrets".into(), self.origin(sf, "/secrets"));
         }
 
         let mut chosen: Option<(&McpServers, &str, String)> = None;
@@ -405,8 +475,8 @@ impl Factory {
         if let Some(v) = &d.mcp_servers {
             chosen = Some((v, MANIFEST, "/scorerDefaults/mcpServers".into()));
         }
-        if let Some(v) = &s.file.mcp_servers {
-            chosen = Some((v, sf.as_str(), "/mcpServers".into()));
+        if let Some(v) = own_mcp {
+            chosen = Some((v, sf, "/mcpServers".into()));
         }
         let mut mcp = McpServers::new();
         if let Some((servers, file, ptr)) = chosen {
@@ -419,9 +489,9 @@ impl Factory {
             }
         }
 
-        o.insert("prompt".into(), sf.clone());
+        o.insert("prompt".into(), sf.to_string());
         RunSpec {
-            worker: s.file.name.clone(),
+            worker: name.to_string(),
             worker_role: WorkerRole::Custom,
             stage: None,
             harness: h,
@@ -432,9 +502,41 @@ impl Factory {
             repositories: vec![],
             cloud_providers: None,
             skills: vec![],
-            prompt: s.rubric.clone(),
+            prompt: rubric.to_string(),
             origins: sort_origins(o),
         }
+    }
+
+    /// A worker's run spec with a benchmark configuration's override of its
+    /// `model` or `harness` (§5.8), applied by the §4 rules an automation's
+    /// overrides follow.
+    pub fn configured_run_spec(&self, worker: &str, suite: &str, configuration: &str) -> RunSpec {
+        let mut spec = self.worker_run_spec(worker);
+        let Some(s) = self.suites.get(suite) else { return spec };
+        let Some((ci, c)) = s
+            .file
+            .configurations
+            .iter()
+            .enumerate()
+            .find(|(_, c)| c.name == configuration)
+        else {
+            return spec;
+        };
+        let file = format!("benchmarks/{suite}/suite.yaml");
+        let mut o = std::mem::take(&mut spec.origins);
+        for (wi, w) in c.workers.iter().enumerate().filter(|(_, w)| w.worker == worker) {
+            let model = w.model.clone().map(Field::Value).unwrap_or_default();
+            self.apply_harness(
+                &mut spec.harness,
+                &mut o,
+                &file,
+                &format!("/configurations/{ci}/workers/{wi}"),
+                &model,
+                w.harness.as_ref(),
+            );
+        }
+        spec.origins = sort_origins(o);
+        spec
     }
 
     /// A `requiredRepos` entry, resolved against the repositories factory.yaml declares.

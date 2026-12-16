@@ -267,6 +267,31 @@ See [Evaluation](evaluation.md).
 - **`ofr score`** judges on demand with the factory as it is added now; a new
   score of a unit replaces the earlier one.
 
+## Benchmarks
+
+See [Evaluation](evaluation.md#benchmarks).
+
+- **A trial is an ordinary task** with the suite's target and the benchmark
+  task's prompt. A stage suite's trial enters the stage as a task started there
+  does, and ends when the stage finishes (a nested scope runs to its end).
+- **Configurations apply like automation overrides** (§4): a worker's `model`
+  or `harness` replaces the resolved one on every run of that worker in the
+  trial. A suite without configurations runs once, as configuration `factory`.
+- **`startingRepoRefs`** are checked out at their commits; in the shorthand
+  form the part before `:` is a forge name or one of its hosts. A pinned
+  repository the run spec does not list is added, as a launch repository.
+- **Correctness** is a built-in judge (`correctness`): rubric =
+  `successCriteria`, labels `pass` 1.0 and `fail` 0.0, passing 1.0; run spec =
+  `scorerDefaults`, then `correctnessScorer`. Factory scorers whose target the
+  trial covers judge it at 100%.
+- **Gates and decisions block a trial** (Warp's way): it is judged as it
+  stands and stays `BLOCKED`. Trials are never conversations.
+- **At most 2 trials at once** by default (`--parallel`). No repetitions; no
+  automatic retries.
+- **Summaries follow Warp**: finished trials only, a missing score is not a
+  zero, total cost includes failed trials and judging, scoring errors are
+  counted apart.
+
 ## Traces
 
 The spec says nothing about telemetry. See [Traces](telemetry.md).

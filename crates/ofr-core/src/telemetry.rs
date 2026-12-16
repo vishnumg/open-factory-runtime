@@ -305,16 +305,21 @@ impl TraceInfo {
                 target,
                 prompt,
                 trigger,
-            } => Some((target, prompt, trigger)),
+                trial,
+            } => Some((target, prompt, trigger, trial)),
             _ => None,
         });
         let name = match submitted {
-            Some((target, _, _)) => format!("{factory}: {target}"),
+            Some((target, _, _, _)) => format!("{factory}: {target}"),
             None => factory.to_string(),
         };
         let mut tags = vec![Value::from(factory)];
-        if let Some((_, _, Some(t))) = submitted {
+        if let Some((_, _, Some(t), _)) = submitted {
             tags.push(Value::from(format!("automation:{}", t.automation)));
+        }
+        if let Some((_, _, _, Some(t))) = submitted {
+            tags.push(Value::from(format!("benchmark:{}", t.suite)));
+            tags.push(Value::from(format!("config:{}", t.configuration)));
         }
         let root = history.iter().find_map(|a| match &a.kind {
             ActivityKind::RunState { parent: None, .. } => a.run,
@@ -332,7 +337,7 @@ impl TraceInfo {
                 attr("ofr.task.id", task.to_string()),
             ],
             root,
-            prompt: submitted.map(|(_, p, _)| p.clone()),
+            prompt: submitted.map(|(_, p, _, _)| p.clone()),
         }
     }
 
@@ -707,6 +712,36 @@ mod tests {
             .map(|a| &a["value"])
     }
 
+    #[test]
+    fn benchmark_trials_are_tagged_with_their_suite_and_configuration() {
+        let task = TaskId::new();
+        let submitted = item(
+            1,
+            0,
+            task,
+            None,
+            ActivityKind::TaskSubmitted {
+                target: Target::default(),
+                prompt: "p".into(),
+                trigger: None,
+                trial: Some(Box::new(ofr_types::TrialRef {
+                    benchmark_run: ofr_types::BenchmarkRunId::new(),
+                    suite: "Smoke".into(),
+                    configuration: "fast".into(),
+                    task: "hello".into(),
+                })),
+            },
+        );
+        let info = TraceInfo::from(task, "demo", &[submitted]);
+        let tags =
+            info.attrs.iter().find(|a| a["key"] == "langfuse.trace.tags").unwrap()["value"]["arrayValue"]["values"]
+                .clone();
+        assert_eq!(
+            tags,
+            json!([{"stringValue": "demo"}, {"stringValue": "benchmark:Smoke"}, {"stringValue": "config:fast"}])
+        );
+    }
+
     fn history() -> (TaskId, RunId, RunId, Vec<Activity>) {
         let task = TaskId::new();
         let root = RunId::new();
@@ -727,6 +762,7 @@ mod tests {
                     target: Target::default(),
                     prompt: "fix the bug".into(),
                     trigger: None,
+                    trial: None,
                 },
             ),
             item(2, 0, task, Some(root), state("foreman", RunState::Queued, None)),

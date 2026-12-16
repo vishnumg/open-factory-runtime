@@ -38,6 +38,23 @@ const MAX_TOOL_OUTPUT: usize = 8 * 1024;
 /// A diff is cut to this many bytes (ofr's choice).
 const MAX_DIFF: usize = 200 * 1024;
 
+/// A scorer and its judge's run spec.
+#[derive(Clone)]
+pub(crate) struct Judge {
+    pub scorer: ofr_ofs::Scorer,
+    pub spec: ofr_ofs::RunSpec,
+}
+
+impl Judge {
+    /// A factory scorer, by slug.
+    pub fn of(factory: &LoadedFactory, slug: &str) -> Self {
+        Self {
+            scorer: factory.factory.scorers[slug].clone(),
+            spec: factory.factory.scorer_run_spec(slug),
+        }
+    }
+}
+
 /// Whether a unit is judged, for a scorer's `samplingRate` (a percentage).
 pub(crate) fn sampled(rate: f64, task: TaskId, scorer: &str, unit: &ScoreUnit) -> bool {
     if rate >= 100.0 {
@@ -68,8 +85,15 @@ pub(crate) fn run_ended(inner: &Arc<Inner>, ctx: &Arc<TaskCtx>, run: &RunView) {
     let unit = ScoreUnit::Run { run: run.id };
     for s in ctx.factory.factory.scorers.values() {
         let targets = s.file.workers.as_ref().is_some_and(|w| w.contains(&run.worker));
-        if targets && sampled(s.file.sampling_rate, ctx.id, &s.file.name, &unit) {
-            start(inner, &ctx.factory, ctx.id, &s.slug, unit.clone(), None);
+        if targets && (ctx.trial.is_some() || sampled(s.file.sampling_rate, ctx.id, &s.file.name, &unit)) {
+            start(
+                inner,
+                &ctx.factory,
+                ctx.id,
+                Judge::of(&ctx.factory, &s.slug),
+                unit.clone(),
+                None,
+            );
         }
     }
 }
@@ -100,7 +124,7 @@ pub(crate) async fn stage_finished(
         .scorers
         .values()
         .filter(|s| s.file.stages.as_ref().is_some_and(|st| st.iter().any(|x| x == stage)))
-        .filter(|s| sampled(s.file.sampling_rate, ctx.id, &s.file.name, &unit))
+        .filter(|s| ctx.trial.is_some() || sampled(s.file.sampling_rate, ctx.id, &s.file.name, &unit))
         .map(|s| s.slug.clone())
         .collect();
     if scorers.is_empty() {
@@ -109,7 +133,8 @@ pub(crate) async fn stage_finished(
     // The stage's run goes on, so its repositories are read now.
     let diffs = run_diffs(inner, ctx, target).await;
     for slug in scorers {
-        start(inner, &ctx.factory, ctx.id, &slug, unit.clone(), Some(diffs.clone()));
+        let judge = Judge::of(&ctx.factory, &slug);
+        start(inner, &ctx.factory, ctx.id, judge, unit.clone(), Some(diffs.clone()));
     }
 }
 
@@ -118,9 +143,19 @@ pub(crate) fn task_ended(inner: &Arc<Inner>, ctx: &Arc<TaskCtx>, root: &RunView)
     if ctx.judge.is_some() || !eligible(root.state) {
         return;
     }
+    // A trial covers the whole task only in a suite with `scopeMode: task`.
+    let sample = match &ctx.trial {
+        Some(t) => t.task_scope,
+        None => true,
+    };
     for s in ctx.factory.factory.scorers.values() {
-        if is_task_scorer(s) && sampled(s.file.sampling_rate, ctx.id, &s.file.name, &ScoreUnit::Task) {
-            start(inner, &ctx.factory, ctx.id, &s.slug, ScoreUnit::Task, None);
+        let draw = || match &ctx.trial {
+            Some(_) => sample,
+            None => sampled(s.file.sampling_rate, ctx.id, &s.file.name, &ScoreUnit::Task),
+        };
+        if is_task_scorer(s) && draw() {
+            let judge = Judge::of(&ctx.factory, &s.slug);
+            start(inner, &ctx.factory, ctx.id, judge, ScoreUnit::Task, None);
         }
     }
 }
@@ -136,11 +171,11 @@ pub(crate) fn start(
     inner: &Arc<Inner>,
     factory: &Arc<LoadedFactory>,
     task: TaskId,
-    slug: &str,
+    judge: Judge,
     unit: ScoreUnit,
     diffs: Option<Vec<(String, String)>>,
 ) -> ScoreView {
-    let scorer = &factory.factory.scorers[slug];
+    let scorer = &judge.scorer;
     let view = ScoreView {
         task,
         factory: factory.view.name.clone(),
@@ -163,22 +198,21 @@ pub(crate) fn start(
     }
     let inner = inner.clone();
     let factory = factory.clone();
-    let slug = slug.to_string();
     let pending = view.clone();
-    tokio::spawn(async move { judge(&inner, factory, &slug, pending, diffs).await });
+    tokio::spawn(async move { run_judge(&inner, factory, judge, pending, diffs).await });
     view
 }
 
 /// Run the judge and record its verdict.
-async fn judge(
+async fn run_judge(
     inner: &Arc<Inner>,
     factory: Arc<LoadedFactory>,
-    slug: &str,
+    judge: Judge,
     mut view: ScoreView,
     diffs: Option<Vec<(String, String)>>,
 ) {
     let store = &inner.adapters.store;
-    let scorer = factory.factory.scorers[slug].clone();
+    let scorer = judge.scorer;
     let task = match store.task(view.task) {
         Ok(Some(t)) => t,
         _ => return,
@@ -203,7 +237,7 @@ async fn judge(
     let _ = store.put_run(&run);
     emit_state(inner, &ctx, &run);
 
-    let spec = factory.factory.scorer_run_spec(slug);
+    let spec = judge.spec;
     let prompt = prompt(&scorer, &view.unit, &task);
     let (run, verdict) = match open_run(inner, &ctx, run, &spec).await {
         Err(run) => (*run, None),
@@ -400,6 +434,32 @@ fn evidence(
     Ok(files)
 }
 
+/// Each finished visit to a stage `wanted` accepts, as a unit.
+pub(crate) fn stage_units(task: &TaskView, history: &[Activity], wanted: impl Fn(&str) -> bool) -> Vec<ScoreUnit> {
+    let mut out = vec![];
+    for a in history {
+        let ActivityKind::StageFinished { stage, .. } = &a.kind else {
+            continue;
+        };
+        let (Some(driver), true) = (a.run, wanted(stage)) else {
+            continue;
+        };
+        // The stage's run: a child run of the driver at that stage, or the driver itself.
+        let run = task
+            .runs
+            .iter()
+            .find(|r| r.scorer.is_none() && r.parent == Some(driver) && r.stage.as_deref() == Some(stage))
+            .map(|r| r.id)
+            .unwrap_or(driver);
+        out.push(ScoreUnit::Stage {
+            stage: stage.clone(),
+            run,
+            finished: a.seq,
+        });
+    }
+    out
+}
+
 /// A transcript, in Markdown, of activity items.
 fn transcript(task: &TaskView, items: &[&Activity]) -> String {
     let worker = |run: Option<RunId>| {
@@ -469,7 +529,7 @@ fn cut(s: &str, max: usize) -> String {
 }
 
 /// A task's activity, oldest first.
-fn task_activity(inner: &Inner, task: TaskId) -> anyhow::Result<Vec<Activity>> {
+pub(crate) fn task_activity(inner: &Inner, task: TaskId) -> anyhow::Result<Vec<Activity>> {
     let filter = ActivityFilter {
         factory: None,
         task: Some(task),
@@ -635,28 +695,9 @@ impl Runtime {
                 }
             }
             if let Some(stages) = &s.file.stages {
-                for a in &history {
-                    let ActivityKind::StageFinished { stage, .. } = &a.kind else {
-                        continue;
-                    };
-                    let (Some(driver), true) = (a.run, stages.contains(stage)) else {
-                        continue;
-                    };
-                    // The stage's run: a child run of the driver at that stage, or the driver itself.
-                    let run = runs
-                        .iter()
-                        .find(|r| r.parent == Some(driver) && r.stage.as_deref() == Some(stage))
-                        .map(|r| r.id)
-                        .unwrap_or(driver);
-                    if only.is_none_or(|o| o.id == run) {
-                        units.push((
-                            s.slug.clone(),
-                            ScoreUnit::Stage {
-                                stage: stage.clone(),
-                                run,
-                                finished: a.seq,
-                            },
-                        ));
+                for unit in stage_units(&task, &history, |st| stages.iter().any(|x| x == st)) {
+                    if only.is_none_or(|o| unit.run() == Some(o.id)) {
+                        units.push((s.slug.clone(), unit));
                     }
                 }
             }
@@ -680,7 +721,7 @@ impl Runtime {
         }
         Ok(units
             .into_iter()
-            .map(|(slug, unit)| start(&self.inner, &loaded, task.id, &slug, unit, None))
+            .map(|(slug, unit)| start(&self.inner, &loaded, task.id, Judge::of(&loaded, &slug), unit, None))
             .collect())
     }
 

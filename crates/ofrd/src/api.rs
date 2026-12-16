@@ -46,6 +46,10 @@ pub fn router(rt: Runtime, system: SystemView) -> Router {
         .route("/v1/factories/{f}/automations/{a}/fire", post(fire))
         .route("/v1/factories/{f}/deliveries", get(deliveries))
         .route("/v1/factories/{f}/scores", get(factory_scores))
+        .route("/v1/factories/{f}/benchmarks/{suite}/runs", post(start_benchmark))
+        .route("/v1/benchmark-runs", get(benchmark_runs))
+        .route("/v1/benchmark-runs/{id}", get(benchmark_run))
+        .route("/v1/benchmark-runs/{id}/cancel", post(cancel_benchmark))
         .route("/v1/tasks", get(tasks))
         .route("/v1/tasks/{id}", get(task).delete(cancel))
         .route("/v1/tasks/{id}/gates/{stage}/{gate}", post(answer_gate))
@@ -321,6 +325,42 @@ async fn score_task(
     body: Option<Json<ofr_types::ScoreRequest>>,
 ) -> ApiResult<Vec<ofr_types::ScoreView>> {
     Ok(Json(rt.score(&id, body.map(|b| b.0).unwrap_or_default())?))
+}
+
+async fn start_benchmark(
+    State(rt): State<Runtime>,
+    Path((f, suite)): Path<(String, String)>,
+    body: Option<Json<ofr_types::StartBenchmark>>,
+) -> ApiResult<ofr_types::BenchmarkRunView> {
+    Ok(Json(rt.start_benchmark(
+        &f,
+        &suite,
+        body.map(|b| b.0).unwrap_or_default(),
+    )?))
+}
+
+#[derive(Debug, Deserialize)]
+struct BenchmarkRunsQuery {
+    factory: Option<String>,
+    limit: Option<usize>,
+}
+
+async fn benchmark_runs(
+    State(rt): State<Runtime>,
+    Query(q): Query<BenchmarkRunsQuery>,
+) -> ApiResult<Vec<ofr_types::BenchmarkRunView>> {
+    Ok(Json(rt.benchmark_runs(
+        q.factory.as_deref(),
+        q.limit.unwrap_or(50).clamp(1, 500),
+    )?))
+}
+
+async fn benchmark_run(State(rt): State<Runtime>, Path(id): Path<String>) -> ApiResult<ofr_types::BenchmarkRunView> {
+    Ok(Json(rt.benchmark_run(&id)?))
+}
+
+async fn cancel_benchmark(State(rt): State<Runtime>, Path(id): Path<String>) -> ApiResult<ofr_types::BenchmarkRunView> {
+    Ok(Json(rt.cancel_benchmark(&id)?))
 }
 
 #[derive(Debug, Deserialize)]

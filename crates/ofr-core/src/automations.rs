@@ -206,6 +206,7 @@ impl Runtime {
                 root_spec: f.automation_run_spec(name),
                 trigger: Some(trigger),
                 payload,
+                trial: None,
             },
         )
     }

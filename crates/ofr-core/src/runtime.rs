@@ -181,16 +181,33 @@ pub(crate) struct TaskCtx {
     pub judge: Option<Vec<String>>,
     /// Files written into every run's sandbox before its session starts.
     pub files: Vec<(String, Vec<u8>)>,
+    /// The benchmark trial the task is: its configuration's overrides apply
+    /// to every run, and its pinned commits are checked out (§5.8).
+    pub trial: Option<crate::benchmarks::Trial>,
 }
 
 impl TaskCtx {
     /// The run spec for a run of `worker`: the automation's for the root
     /// worker, when an automation started the task, else the worker's own.
     pub fn run_spec(&self, worker: &str) -> RunSpec {
+        if let Some(t) = &self.trial {
+            return self
+                .factory
+                .factory
+                .configured_run_spec(worker, &t.suite_slug, &t.r.configuration);
+        }
         match &self.root_spec {
             Some(s) if s.worker == worker => s.clone(),
             _ => self.factory.factory.worker_run_spec(worker),
         }
+    }
+
+    /// The commit a repository is pinned to in this trial, if it is.
+    fn pin(&self, repo: &ofr_ofs::ResolvedRepo) -> Option<String> {
+        let forge = |r: &ofr_ofs::ResolvedRepo| r.code_forge.as_deref().unwrap_or(DEFAULT_FORGE).to_ascii_lowercase();
+        self.trial.as_ref()?.pins.iter().find_map(|(r, commit)| {
+            (r.owner == repo.owner && r.name == repo.name && forge(r) == forge(repo)).then(|| commit.clone())
+        })
     }
 
     /// Whether the task is replaying its journal after a restart.
@@ -250,6 +267,7 @@ pub(crate) struct Start {
     pub root_spec: Option<RunSpec>,
     pub trigger: Option<ofr_types::TriggerView>,
     pub payload: Option<Value>,
+    pub trial: Option<crate::benchmarks::Trial>,
 }
 
 pub(crate) struct Inner {
@@ -370,6 +388,7 @@ impl Runtime {
         }
         crate::scoring::sweep(&rt.inner);
         rt.inner.recovered.store(true, Ordering::SeqCst);
+        rt.resume_benchmarks();
         rt.inner.prune_copies();
         tokio::spawn(crate::automations::schedule_loop(rt.inner.clone()));
         if let Some(t) = rt.inner.config.telemetry.clone() {
@@ -596,6 +615,7 @@ impl Runtime {
                 root_spec: None,
                 trigger: None,
                 payload: None,
+                trial: None,
             },
         )
     }
@@ -619,6 +639,7 @@ impl Runtime {
             stage_display: None,
             questions: vec![],
             trigger: request.trigger.clone(),
+            trial: request.trial.as_ref().map(|t| t.r.clone()),
         };
         let store = &self.inner.adapters.store;
         store.put_task(&task)?;
@@ -627,11 +648,13 @@ impl Runtime {
             factory: loaded.factory.root.clone(),
             launch_repos: request.launch_repos.clone(),
             payload: request.payload.clone(),
+            trial: request.trial.clone(),
         };
         store.put_recovery(task_id, &serde_json::to_value(&recovery).map_err(anyhow::Error::from)?)?;
 
         let thread = request.trigger.as_ref().and_then(|t| t.thread.clone());
-        let conversation = is_conversation(loaded, &worker, request.trigger.as_ref());
+        let conversation = request.trial.is_none() && is_conversation(loaded, &worker, request.trigger.as_ref());
+        let trial_ref = request.trial.as_ref().map(|t| Box::new(t.r.clone()));
         let ctx = new_ctx(
             &self.inner,
             task_id,
@@ -642,6 +665,7 @@ impl Runtime {
             thread,
             conversation,
         );
+        let ctx = with_trial(ctx, request.trial);
         self.inner.tasks.lock().unwrap().insert(task_id, ctx.clone());
         emit(
             &self.inner,
@@ -651,6 +675,7 @@ impl Runtime {
                 target: request.target,
                 prompt: request.prompt.clone(),
                 trigger: request.trigger.map(Box::new),
+                trial: trial_ref,
             },
         );
         emit_state(&self.inner, &ctx, &root);
@@ -701,7 +726,7 @@ impl Runtime {
             .as_ref()
             .and_then(|t| loaded.factory.automation_run_spec(&t.automation));
         let (worker, entry) = plan(&loaded, &task.target, &task.prompt).map_err(|e| e.to_string())?;
-        let conversation = is_conversation(&loaded, &worker, task.trigger.as_ref());
+        let conversation = recovery.trial.is_none() && is_conversation(&loaded, &worker, task.trigger.as_ref());
         let root = task
             .runs
             .iter()
@@ -721,6 +746,7 @@ impl Runtime {
             thread,
             conversation,
         );
+        let ctx = with_trial(ctx, recovery.trial);
         *ctx.journal_sandboxes.lock().unwrap() = crate::journal::sandboxes(steps.iter().map(|(_, s)| s));
         for q in task.questions.iter().filter(|q| q.is_open()) {
             let (tx, rx) = tokio::sync::oneshot::channel();
@@ -1147,7 +1173,18 @@ fn new_ctx(
         end_requested: Mutex::new(None),
         judge: None,
         files: vec![],
+        trial: None,
     })
+}
+
+/// A new context, as a benchmark trial when `trial` is set.
+fn with_trial(ctx: Arc<TaskCtx>, trial: Option<crate::benchmarks::Trial>) -> Arc<TaskCtx> {
+    if trial.is_none() {
+        return ctx;
+    }
+    let mut ctx = Arc::into_inner(ctx).expect("a new context has one owner");
+    ctx.trial = trial;
+    Arc::new(ctx)
 }
 
 /// The context of a scorer's judge run for `id`: its own sandboxes, secrets
@@ -1579,7 +1616,7 @@ pub(crate) async fn spawn_worker(
     let run = new_run(ctx.id, Some(caller.run), worker, None);
     inner.adapters.store.put_run(&run).map_err(|e| format!("{e:#}"))?;
     emit_state(inner, &ctx, &run);
-    let spec = f.worker_run_spec(worker);
+    let spec = ctx.run_spec(worker);
     Ok(Box::pin(execute_run(inner, &ctx, run, spec, prompt)).await)
 }
 
@@ -2367,7 +2404,7 @@ async fn prepare(
         }
     }
     // The forge for each repository the run spec lists (§5.1).
-    let mut checkouts: Vec<(String, String, Arc<dyn Forge>)> = vec![];
+    let mut checkouts: Vec<Checkout> = vec![];
     let mut repos = spec.repositories.clone();
     for r in &ctx.launch_repos {
         if !repos.contains(r) {
@@ -2388,7 +2425,12 @@ async fn prepare(
                 }
             ))
         })?;
-        checkouts.push((r.owner.clone(), r.name.clone(), forge));
+        checkouts.push(Checkout {
+            owner: r.owner.clone(),
+            name: r.name.clone(),
+            forge,
+            commit: ctx.pin(r),
+        });
     }
 
     // The sandbox.
@@ -2431,7 +2473,7 @@ async fn prepare(
         },
         mounts: {
             let mut m = c.harness.mounts();
-            for (_, _, forge) in &checkouts {
+            for Checkout { forge, .. } in &checkouts {
                 for mount in forge.mounts() {
                     if !m.contains(&mount) {
                         m.push(mount);
@@ -2611,6 +2653,15 @@ fn raw_log(dir: &std::path::Path, run: RunId) -> Option<Mutex<std::fs::File>> {
     Some(Mutex::new(file))
 }
 
+/// A repository to clone into a run's workspace, at `commit` when a
+/// benchmark task pins one.
+struct Checkout {
+    owner: String,
+    name: String,
+    forge: Arc<dyn Forge>,
+    commit: Option<String>,
+}
+
 /// The forge a repository is on when the factory names none (ofr's choice).
 pub(crate) const DEFAULT_FORGE: &str = "github";
 
@@ -2622,7 +2673,7 @@ async fn checkout(
     secrets: &dyn Secrets,
     sandbox: &dyn Sandbox,
     user: &AgentUser,
-    repos: &[(String, String, Arc<dyn Forge>)],
+    repos: &[Checkout],
     say: &impl Fn(ActivityKind),
 ) -> Result<Vec<String>, Stop> {
     if repos.is_empty() {
@@ -2634,7 +2685,7 @@ async fn checkout(
         workdir: Some(workspace.clone()),
         env,
     };
-    let names: Vec<String> = repos.iter().map(|(o, n, _)| format!("{o}/{n}")).collect();
+    let names: Vec<String> = repos.iter().map(|c| format!("{}/{}", c.owner, c.name)).collect();
     let git = sandbox
         .exec(&["sh".into(), "-c".into(), "command -v git".into()], &as_agent(vec![]))
         .await
@@ -2646,10 +2697,16 @@ async fn checkout(
         )));
     }
     let mut paths = Vec::new();
-    for (owner, name, forge) in repos {
+    for Checkout {
+        owner,
+        name,
+        forge,
+        commit,
+    } in repos
+    {
         let repo = format!("{owner}/{name}");
         // Two repositories with one name each get `<owner>-<name>`.
-        let shared = repos.iter().filter(|(_, n, _)| n == name).count() > 1;
+        let shared = repos.iter().filter(|c| c.name == *name).count() > 1;
         let dir = if shared {
             format!("{}-{name}", owner.replace('/', "-"))
         } else {
@@ -2682,6 +2739,28 @@ async fn checkout(
                 why = why.replace(secret.as_str(), "[redacted]");
             }
             return Err(Stop::error(format!("could not check out {repo}: {}", tail(&why, 2000))));
+        }
+        // A benchmark task's pinned commit (§5.8), fetched when the default
+        // branch does not reach it.
+        if let Some(commit) = commit {
+            let c = shell_word(commit);
+            let script = format!(
+                "git checkout --quiet {c} 2>/dev/null || {{ git fetch --quiet origin {c} && git checkout --quiet {c}; }}"
+            );
+            let options = ExecOptions {
+                workdir: Some(path.clone()),
+                ..as_agent(forge.clone_env(token.as_deref()))
+            };
+            let out = sandbox
+                .exec(&["sh".into(), "-c".into(), script], &options)
+                .await
+                .map_err(|e| Stop::error(format!("could not check out {repo} at {commit}: {e:#}")))?;
+            if out.exit_code != 0 {
+                return Err(Stop::error(format!(
+                    "could not check out {repo} at {commit}, the commit the benchmark task pins: {}",
+                    tail(out.output.trim(), 2000)
+                )));
+            }
         }
         let head = sandbox
             .exec(

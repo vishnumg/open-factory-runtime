@@ -679,5 +679,200 @@
         "runner": "factory.yaml:36"
       }
     }
+  },
+  "benchmarks": {
+    "implementation-bench/correctness": {
+      "worker": "correctness",
+      "workerRole": "custom",
+      "harness": {
+        "type": "claude-code",
+        "model": "claude-haiku-4-5"
+      },
+      "runner": {
+        "name": "linux-standard",
+        "description": "Standard Linux x86_64 build and test sandbox.",
+        "setupCommands": [
+          "export PAGER=cat",
+          "corepack enable"
+        ],
+        "instanceShape": {
+          "vcpus": 4,
+          "memoryGb": 8
+        },
+        "platform": {
+          "os": "linux",
+          "arch": "x86_64",
+          "linux": {
+            "dockerImage": "node:22-bookworm"
+          }
+        }
+      },
+      "secrets": [],
+      "mcpServers": {
+        "linear": {
+          "url": "https://mcp.linear.app/sse"
+        }
+      },
+      "repositories": [],
+      "skills": [],
+      "prompt": "(each benchmark task's successCriteria)",
+      "origins": {
+        "harness.model": "factory.yaml:35",
+        "harness.type": "factory.yaml:35 (bare model: runs on the default harness)",
+        "mcpServers.linear": "factory.yaml:21",
+        "prompt": "benchmarks/implementation-bench/suite.yaml",
+        "runner": "factory.yaml:36"
+      }
+    },
+    "implementation-bench/opus-claude-code/implementer": {
+      "worker": "implementer",
+      "workerRole": "implement",
+      "harness": {
+        "type": "claude-code",
+        "model": "claude-opus-4-6",
+        "reasoningLevel": "high",
+        "auth": {
+          "source": "environment"
+        }
+      },
+      "runner": {
+        "name": "linux-standard",
+        "description": "Standard Linux x86_64 build and test sandbox.",
+        "setupCommands": [
+          "export PAGER=cat",
+          "corepack enable"
+        ],
+        "instanceShape": {
+          "vcpus": 4,
+          "memoryGb": 8
+        },
+        "platform": {
+          "os": "linux",
+          "arch": "x86_64",
+          "linux": {
+            "dockerImage": "node:22-bookworm"
+          }
+        }
+      },
+      "secrets": [
+        "NPM_READ_TOKEN"
+      ],
+      "mcpServers": {
+        "linear": {
+          "url": "https://mcp.linear.app/sse"
+        }
+      },
+      "repositories": [
+        {
+          "owner": "acme-eng",
+          "name": "storefront",
+          "codeForge": "github"
+        },
+        {
+          "owner": "acme-eng",
+          "name": "payments-api",
+          "codeForge": "github"
+        }
+      ],
+      "skills": [
+        {
+          "name": "crash-investigation",
+          "path": "workers/implementer/skills/crash-investigation"
+        },
+        {
+          "name": "release-notes",
+          "path": "skills/release-notes"
+        }
+      ],
+      "prompt": "You are the Implementation worker for `acme-engineering`.\n\nWrite minimal, well-tested diffs that follow repository conventions. Run tests,\ntypechecks, and linters locally and include verification output in the PR body.\n",
+      "origins": {
+        "harness.auth": "benchmarks/implementation-bench/suite.yaml:11",
+        "harness.model": "benchmarks/implementation-bench/suite.yaml:10",
+        "harness.reasoningLevel": "workers/implementer/worker.md:7",
+        "harness.type": "benchmarks/implementation-bench/suite.yaml:9",
+        "mcpServers.linear": "factory.yaml:21",
+        "prompt": "workers/implementer/worker.md",
+        "repositories.0": "factory.yaml:10",
+        "repositories.1": "factory.yaml:12",
+        "runner": "workers/implementer/worker.md:10",
+        "secrets": "factory.yaml:31",
+        "worker": "workers/implementer/worker.md"
+      }
+    },
+    "implementation-bench/sonnet-default-harness/implementer": {
+      "worker": "implementer",
+      "workerRole": "implement",
+      "harness": {
+        "type": "claude-code",
+        "model": "claude-sonnet-4-6",
+        "reasoningLevel": "high",
+        "auth": {
+          "source": "environment"
+        }
+      },
+      "runner": {
+        "name": "linux-standard",
+        "description": "Standard Linux x86_64 build and test sandbox.",
+        "setupCommands": [
+          "export PAGER=cat",
+          "corepack enable"
+        ],
+        "instanceShape": {
+          "vcpus": 4,
+          "memoryGb": 8
+        },
+        "platform": {
+          "os": "linux",
+          "arch": "x86_64",
+          "linux": {
+            "dockerImage": "node:22-bookworm"
+          }
+        }
+      },
+      "secrets": [
+        "NPM_READ_TOKEN"
+      ],
+      "mcpServers": {
+        "linear": {
+          "url": "https://mcp.linear.app/sse"
+        }
+      },
+      "repositories": [
+        {
+          "owner": "acme-eng",
+          "name": "storefront",
+          "codeForge": "github"
+        },
+        {
+          "owner": "acme-eng",
+          "name": "payments-api",
+          "codeForge": "github"
+        }
+      ],
+      "skills": [
+        {
+          "name": "crash-investigation",
+          "path": "workers/implementer/skills/crash-investigation"
+        },
+        {
+          "name": "release-notes",
+          "path": "skills/release-notes"
+        }
+      ],
+      "prompt": "You are the Implementation worker for `acme-engineering`.\n\nWrite minimal, well-tested diffs that follow repository conventions. Run tests,\ntypechecks, and linters locally and include verification output in the PR body.\n",
+      "origins": {
+        "harness.auth": "workers/implementer/worker.md:8",
+        "harness.model": "benchmarks/implementation-bench/suite.yaml:16",
+        "harness.reasoningLevel": "workers/implementer/worker.md:7",
+        "harness.type": "benchmarks/implementation-bench/suite.yaml:16 (bare model: runs on the default harness)",
+        "mcpServers.linear": "factory.yaml:21",
+        "prompt": "workers/implementer/worker.md",
+        "repositories.0": "factory.yaml:10",
+        "repositories.1": "factory.yaml:12",
+        "runner": "workers/implementer/worker.md:10",
+        "secrets": "factory.yaml:31",
+        "worker": "workers/implementer/worker.md"
+      }
+    }
   }
 }

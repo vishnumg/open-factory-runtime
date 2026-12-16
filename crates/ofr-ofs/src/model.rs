@@ -467,6 +467,48 @@ pub struct BenchmarkTaskFile {
     pub starting_repo_refs: Vec<Value>,
 }
 
+/// A repository a benchmark task pins to a commit (§5.8).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RepoPin {
+    /// The code forge, or, in the shorthand form, the host, such as `github.com`.
+    pub forge: String,
+    pub owner: String,
+    pub name: String,
+    /// A full 40-character commit SHA.
+    pub commit: String,
+}
+
+impl BenchmarkTaskFile {
+    /// The `startingRepoRefs`, in either form; entries that do not parse are
+    /// left out (validation reports them).
+    pub fn pins(&self) -> Vec<RepoPin> {
+        self.starting_repo_refs
+            .iter()
+            .filter_map(|v| match v {
+                Value::String(s) => {
+                    let (forge, rest) = s.split_once(':')?;
+                    let (path, commit) = rest.rsplit_once('@')?;
+                    let (owner, name) = path.rsplit_once('/')?;
+                    Some(RepoPin {
+                        forge: forge.into(),
+                        owner: owner.into(),
+                        name: name.into(),
+                        commit: commit.to_ascii_lowercase(),
+                    })
+                }
+                Value::Object(o) => Some(RepoPin {
+                    forge: o.get("codeForge")?.as_str()?.into(),
+                    owner: o.get("owner")?.as_str()?.into(),
+                    name: o.get("repo")?.as_str()?.into(),
+                    commit: o.get("ref")?.as_str()?.to_ascii_lowercase(),
+                }),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
 /// `blueprint` in `factory.yaml` (§5.3). The root scope.
 #[derive(Debug, Clone, Deserialize)]
 pub struct Blueprint {

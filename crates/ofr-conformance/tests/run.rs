@@ -304,6 +304,12 @@ impl StubForge {
                 std::fs::write(work.join("README.md"), format!("{name} readme\n")).unwrap();
                 git(&work, &["add", "README.md"]);
                 git(&work, &["commit", "-q", "-m", "first"]);
+                if name == "app" {
+                    // A second commit, so a benchmark can pin the first.
+                    std::fs::write(work.join("CHANGELOG.md"), "second\n").unwrap();
+                    git(&work, &["add", "CHANGELOG.md"]);
+                    git(&work, &["commit", "-q", "-m", "second"]);
+                }
                 let bare = root.join("acme").join(format!("{name}.git"));
                 std::fs::create_dir_all(bare.parent().unwrap()).unwrap();
                 git(
@@ -327,6 +333,18 @@ impl StubForge {
             assert!(out.status.success());
             root
         })
+    }
+}
+
+impl StubForge {
+    /// A stub repository's commits, oldest first.
+    fn commits(name: &str) -> Vec<String> {
+        let out = std::process::Command::new("git")
+            .args(["rev-list", "--reverse", "HEAD"])
+            .current_dir(Self::root().join("work").join(name))
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).lines().map(String::from).collect()
     }
 }
 
@@ -2569,6 +2587,7 @@ async fn a_queued_task_survives_a_restart() {
         stage_display: None,
         questions: vec![],
         trigger: None,
+        trial: None,
     };
     store.put_task(&task).unwrap();
     let root = ofr_types::RunView {
@@ -2627,6 +2646,7 @@ async fn a_task_without_a_journal_ends_in_error() {
         stage_display: None,
         questions: vec![],
         trigger: None,
+        trial: None,
     };
     store.put_task(&task).unwrap();
     let run = ofr_types::RunView {
@@ -4536,5 +4556,361 @@ async fn a_judge_cut_off_by_a_restart_is_a_scoring_error() {
     let task = ofrd.client.task(&task.id.to_string()).await.unwrap();
     let judge = task.runs.iter().find(|r| r.scorer.is_some()).unwrap();
     assert_eq!(judge.state, RunState::Error);
+    ofrd.stop().await;
+}
+
+/// Start a benchmark run of a factory's suite and wait for it to end.
+async fn benchmark(
+    client: &Client,
+    dir: &Path,
+    suite: &str,
+    request: ofr_types::StartBenchmark,
+) -> ofr_types::BenchmarkRunView {
+    let f = client.add_factory(&dir.to_string_lossy()).await.unwrap();
+    let run = client.start_benchmark(&f.name, suite, &request).await.unwrap();
+    benchmark_ended(client, &run).await
+}
+
+async fn benchmark_ended(client: &Client, run: &ofr_types::BenchmarkRunView) -> ofr_types::BenchmarkRunView {
+    for _ in 0..1800 {
+        let now = client.benchmark_run(&run.id.to_string()).await.unwrap();
+        if now.state.is_final() {
+            return now;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!(
+        "benchmark run did not end: {:#?}",
+        client.benchmark_run(&run.id.to_string()).await.unwrap()
+    );
+}
+
+/// The model each run of a task started with, by worker or scorer.
+async fn models(client: &Client, task: &TaskView) -> Vec<(String, String)> {
+    let task = client.task(&task.id.to_string()).await.unwrap();
+    let mut out = vec![];
+    for r in &task.runs {
+        let mine = run_activity(client, &task, r.id).await;
+        if let Some(m) = mine.iter().find_map(|a| match &a.kind {
+            ActivityKind::HarnessStarted { model, .. } => model.clone(),
+            _ => None,
+        }) {
+            out.push((r.scorer.clone().unwrap_or_else(|| r.worker.clone()), m));
+        }
+    }
+    out
+}
+
+/// §5.8 benchmarks, a worker suite: one trial per task and configuration,
+/// each an ordinary task of that worker with the configuration's `model` on
+/// its runs. The built-in correctness judge reads the task's
+/// `successCriteria` with labels pass and fail, on `correctnessScorer`'s
+/// model; every factory scorer of the worker judges each trial, whatever its
+/// sampling rate; scorers of other targets do not. The summary has one row
+/// per configuration.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_suite_compares_its_configurations() {
+    if !docker_available().await {
+        return;
+    }
+    let ofrd = Ofrd::start(&[]).await;
+    let f = basic("scorerDefaults:\n  model: judge-model\n", "description: helps");
+    for (path, text) in [
+        (
+            "scorers/quality/scorer.md",
+            scorer(
+                "name: Quality\nworkers: [helper]\nsamplingRate: 0",
+                "score: good | fine",
+            ),
+        ),
+        (
+            "scorers/foreman/scorer.md",
+            scorer(
+                "name: Foreman only\nworkers: [foreman]\nsamplingRate: 0",
+                "score: bad | no",
+            ),
+        ),
+        (
+            "benchmarks/smoke/suite.yaml",
+            "name: Smoke\nworker: helper\ncorrectnessScorer:\n  model: correctness-model\n\
+             configurations:\n  - name: fast\n    workers:\n      - worker: helper\n        model: fast-model\n\
+             \x20 - name: slow\n    workers:\n      - worker: helper\n        model: slow-model\n\
+             tasks: [hello, nope]\n"
+                .to_string(),
+        ),
+        (
+            "benchmarks/smoke/tasks/hello.yaml",
+            "title: Hello\nprompt: \"say: hello\"\nsuccessCriteria: \"score: pass | it said hello\"\n".to_string(),
+        ),
+        (
+            "benchmarks/smoke/tasks/nope.yaml",
+            "title: Nope\nprompt: \"say: nope\"\nsuccessCriteria: \"score: fail | it did not say hello\"\n".to_string(),
+        ),
+    ] {
+        let p = f.path().join(path);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, text).unwrap();
+    }
+    let c = &ofrd.client;
+    let run = benchmark(c, f.path(), "smoke", Default::default()).await;
+    assert_eq!(run.state, RunState::Succeeded, "{run:#?}");
+    assert_eq!(run.suite, "Smoke");
+    let order: Vec<(&str, &str)> = run
+        .trials
+        .iter()
+        .map(|t| (t.task_slug.as_str(), t.configuration.as_str()))
+        .collect();
+    assert_eq!(
+        order,
+        [("hello", "fast"), ("hello", "slow"), ("nope", "fast"), ("nope", "slow")]
+    );
+    for t in &run.trials {
+        assert_eq!(t.state, RunState::Succeeded, "{t:#?}");
+        let task = c.task(&t.task.unwrap().to_string()).await.unwrap();
+        let trial = task.trial.as_ref().unwrap();
+        assert_eq!(trial.benchmark_run, run.id);
+        assert_eq!(trial.configuration, t.configuration);
+        assert_eq!(task.target.worker.as_deref(), Some("helper"));
+        let want = if t.configuration == "fast" {
+            "fast-model"
+        } else {
+            "slow-model"
+        };
+        let models = models(c, &task).await;
+        assert!(models.contains(&("helper".into(), want.into())), "{models:?}");
+        assert!(
+            models.contains(&("correctness".into(), "correctness-model".into())),
+            "{models:?}"
+        );
+        assert!(models.contains(&("Quality".into(), "judge-model".into())), "{models:?}");
+        assert_eq!(t.correct, Some(t.task_slug == "hello"), "{t:#?}");
+        let correctness = t.scores.iter().find(|s| s.scorer == "correctness").unwrap();
+        assert_eq!(correctness.unit, ofr_types::ScoreUnit::Run { run: task.runs[0].id });
+        assert!(t.scores.iter().any(|s| s.scorer == "Quality" && s.score == Some(1.0)));
+        assert!(!t.scores.iter().any(|s| s.scorer == "Foreman only"), "{t:#?}");
+    }
+    assert_eq!(run.summary.len(), 2);
+    for s in &run.summary {
+        assert_eq!(
+            (s.trials, s.finished, s.correct, s.judged, s.scoring_errors),
+            (2, 2, 1, 2, 0),
+            "{s:#?}"
+        );
+        assert_eq!(s.scorers.len(), 1);
+        assert_eq!(
+            (s.scorers[0].scorer.as_str(), s.scorers[0].average, s.scorers[0].count),
+            ("Quality", 1.0, 2)
+        );
+    }
+
+    // Only some configurations and tasks, by name; the run is listed and
+    // found by a prefix of its id.
+    let one = benchmark(
+        c,
+        f.path(),
+        "Smoke",
+        ofr_types::StartBenchmark {
+            configurations: vec!["slow".into()],
+            tasks: vec!["hello".into()],
+            parallel: Some(1),
+        },
+    )
+    .await;
+    assert_eq!(one.trials.len(), 1);
+    assert_eq!(one.summary.len(), 1);
+    assert_eq!(one.summary[0].configuration, "slow");
+    let listed = c.benchmark_runs(Some("case"), 10).await.unwrap();
+    assert_eq!(listed.iter().map(|r| r.id).collect::<Vec<_>>(), [one.id, run.id]);
+    assert_eq!(c.benchmark_run(&run.id.short()).await.unwrap().id, run.id);
+
+    // Unknown suites, configurations and tasks are refused with what there is.
+    for (suite, req) in [
+        ("nope", ofr_types::StartBenchmark::default()),
+        (
+            "smoke",
+            ofr_types::StartBenchmark {
+                configurations: vec!["medium".into()],
+                ..Default::default()
+            },
+        ),
+        (
+            "smoke",
+            ofr_types::StartBenchmark {
+                tasks: vec!["bye".into()],
+                ..Default::default()
+            },
+        ),
+    ] {
+        let err = c.start_benchmark("case", suite, &req).await.unwrap_err();
+        let (code, _) = status(err);
+        assert_eq!(code, 404);
+    }
+    ofrd.stop().await;
+}
+
+/// §5.8, a stage suite: each trial enters the suite's stage and ends when the
+/// stage finishes, whatever edge it takes; correctness judges that stage. A
+/// task's `startingRepoRefs`, in either form, are checked out at their exact
+/// commits; a pinned repository the run spec does not list is added.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stage_suite_ends_with_its_stage_on_pinned_commits() {
+    if !docker_available().await {
+        return;
+    }
+    let image = git_image().await;
+    let ofrd = Ofrd::start(&[]).await;
+    let app = StubForge::commits("app");
+    let docs = StubForge::commits("docs");
+    assert_eq!(app.len(), 2);
+    let f = factory(&[
+        (
+            "factory.yaml",
+            "schemaVersion: \"0.1\"\nname: case\ncodeForges: [stub]\nrepositories:\n  - owner: acme\n    name: app\n\
+             workerDefaults:\n  model: stub-model\n  runner: box\n\
+             blueprint:\n  worker: foreman\n  start:\n    to: build\n  stages:\n    build:\n      worker: helper\n\
+             \x20     prompt: |\n        file: /workspace/app/README.md\n        file: /workspace/app/CHANGELOG.md\n\
+             \x20       file: /workspace/docs/README.md\n        say: finish: review | built it | review it\n      to: review\n\
+             \x20   review:\n      worker: reviewer\n      prompt: |\n        say: finish: end | reviewed\n      to: end\n"
+                .to_string(),
+        ),
+        ("runners/box.yaml", format!("platform:\n  os: linux\n  linux:\n    dockerImage: {image}\n")),
+        ("workers/foreman/worker.md", worker("workerRole: foreman", "Foreman.")),
+        ("workers/helper/worker.md", worker("description: helps", "Helper.")),
+        ("workers/reviewer/worker.md", worker("description: reviews", "Reviewer.")),
+        (
+            "benchmarks/build/suite.yaml",
+            "name: Build\nstage: build\ntasks: [pinned]\n".to_string(),
+        ),
+        (
+            "benchmarks/build/tasks/pinned.yaml",
+            format!(
+                "title: Pinned\nprompt: \"say: starting\"\nsuccessCriteria: \"score: pass | built\"\n\
+                 startingRepoRefs:\n  - \"stub:acme/app@{}\"\n  - codeForge: stub\n    owner: acme\n    repo: docs\n    ref: {}\n",
+                app[0], docs[0]
+            ),
+        ),
+    ]);
+    let c = &ofrd.client;
+    let run = benchmark(c, f.path(), "build", Default::default()).await;
+    assert_eq!(run.state, RunState::Succeeded, "{run:#?}");
+    assert_eq!(run.summary[0].configuration, "factory");
+    let t = &run.trials[0];
+    let task = c.task(&t.task.unwrap().to_string()).await.unwrap();
+    if t.state != RunState::Succeeded {
+        let all = until(c, &task, 0, |a| matches!(a.kind, ActivityKind::ScoreRecorded { .. })).await;
+        panic!(
+            "{:#?}",
+            all.iter()
+                .map(|a| format!("{:?} {:?}", a.run, a.kind))
+                .collect::<Vec<_>>()
+        );
+    }
+    let workers: Vec<&str> = task
+        .runs
+        .iter()
+        .filter(|r| r.scorer.is_none())
+        .map(|r| r.worker.as_str())
+        .collect();
+    assert_eq!(workers, ["foreman", "helper"], "the trial ends with its stage");
+    let helper = task.runs.iter().find(|r| r.worker == "helper").unwrap();
+    let said = messages(&run_activity(c, &task, helper.id).await);
+    // The trial's prompt reaches the stage as its inputs.
+    assert_eq!(said[0], "starting");
+    assert_eq!(said[1], "app readme\n");
+    assert!(
+        said[2].starts_with("cannot read /workspace/app/CHANGELOG.md"),
+        "{said:#?}"
+    );
+    assert_eq!(said[3], "docs readme\n");
+    assert_eq!(t.correct, Some(true));
+    let correctness = t.scores.iter().find(|s| s.scorer == "correctness").unwrap();
+    assert!(
+        matches!(&correctness.unit, ofr_types::ScoreUnit::Stage { stage, run, .. } if stage == "build" && *run == helper.id),
+        "{correctness:#?}"
+    );
+    ofrd.stop().await;
+}
+
+/// §5.8, a `scopeMode: task` suite: each trial runs the whole task from its
+/// entry point, and is not a conversation even when the foreman leads it.
+/// Task scorers judge it. Cancelling a run cancels running trials and starts
+/// no more.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_task_suite_runs_whole_tasks_and_cancels() {
+    if !docker_available().await {
+        return;
+    }
+    let ofrd = Ofrd::start(&[]).await;
+    let f = basic("", "description: helps");
+    for (path, text) in [
+        (
+            "scorers/whole/scorer.md",
+            scorer("name: Whole\nscopeMode: task\nsamplingRate: 0", "score: good | fine"),
+        ),
+        (
+            "benchmarks/whole/suite.yaml",
+            "name: Whole\nscopeMode: task\ntasks: [done]\n".to_string(),
+        ),
+        (
+            "benchmarks/whole/tasks/done.yaml",
+            "title: Done\nprompt: \"say: done\"\nsuccessCriteria: \"score: pass | done\"\n".to_string(),
+        ),
+        (
+            "benchmarks/slow/suite.yaml",
+            "name: Slow\nscopeMode: task\ntasks: [one, two]\n".to_string(),
+        ),
+        (
+            "benchmarks/slow/tasks/one.yaml",
+            "title: One\nprompt: \"sleep: 60\"\nsuccessCriteria: \"score: pass | ok\"\n".to_string(),
+        ),
+        (
+            "benchmarks/slow/tasks/two.yaml",
+            "title: Two\nprompt: \"sleep: 60\"\nsuccessCriteria: \"score: pass | ok\"\n".to_string(),
+        ),
+    ] {
+        let p = f.path().join(path);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, text).unwrap();
+    }
+    let c = &ofrd.client;
+    let run = benchmark(c, f.path(), "whole", Default::default()).await;
+    assert_eq!(run.state, RunState::Succeeded, "{run:#?}");
+    let t = &run.trials[0];
+    assert_eq!(t.state, RunState::Succeeded, "{t:#?}");
+    assert_eq!(t.correct, Some(true));
+    let task = c.task(&t.task.unwrap().to_string()).await.unwrap();
+    assert_eq!(task.runs[0].worker, "foreman");
+    for name in ["correctness", "Whole"] {
+        let s = t.scores.iter().find(|s| s.scorer == name).unwrap();
+        assert_eq!(s.unit, ofr_types::ScoreUnit::Task, "{s:#?}");
+    }
+
+    // Cancel while the first trial runs; the second never starts.
+    let started = c
+        .start_benchmark(
+            "case",
+            "slow",
+            &ofr_types::StartBenchmark {
+                parallel: Some(1),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    for _ in 0..300 {
+        let now = c.benchmark_run(&started.id.to_string()).await.unwrap();
+        if now.trials[0].state == RunState::Inprogress {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    c.cancel_benchmark(&started.id.to_string()).await.unwrap();
+    let ended = benchmark_ended(c, &started).await;
+    assert_eq!(ended.state, RunState::Cancelled, "{ended:#?}");
+    assert_eq!(ended.trials[0].state, RunState::Cancelled);
+    assert_eq!(ended.trials[1].state, RunState::Cancelled);
+    assert!(ended.trials[1].task.is_none());
+    let (code, _) = status(c.cancel_benchmark(&started.id.to_string()).await.unwrap_err());
+    assert_eq!(code, 409);
     ofrd.stop().await;
 }

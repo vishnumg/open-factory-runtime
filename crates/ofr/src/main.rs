@@ -9,6 +9,7 @@
 //! `attach` exit 0 when the task succeeds, 1 when it does not, 2 when ofr could
 //! not ask ofrd.
 
+mod benchmark;
 mod daemon;
 mod yaml_out;
 
@@ -64,12 +65,13 @@ enum Command {
         dir: PathBuf,
     },
     /// Print the resolved factory: every worker's, stage's, worker-targeted
-    /// automation's and scorer's run spec, with where each value came from.
+    /// automation's, scorer's and benchmark configuration's run spec, with
+    /// where each value came from.
     Config {
         /// The factory root, the directory containing factory.yaml.
         #[arg(default_value = ".")]
         dir: PathBuf,
-        /// Only these workers, stages, automations or scorers.
+        /// Only these workers, stages, automations, scorers or benchmark suites.
         names: Vec<String>,
     },
     /// Start a task: a manual trigger with a target and a prompt. Streams the
@@ -179,6 +181,10 @@ enum Command {
         #[arg(short = 'n', long, default_value_t = 50)]
         limit: usize,
     },
+    /// Benchmarks (§5.8): run a suite's tasks under each of its
+    /// configurations, judge each trial, and compare the configurations.
+    #[command(subcommand)]
+    Benchmark(BenchmarkCommand),
     /// Stop a task and every run in it.
     Cancel {
         /// The task id, or a unique prefix of it.
@@ -224,6 +230,52 @@ struct Which {
     /// A factory ofrd already hosts, by name.
     #[arg(long)]
     factory: Option<String>,
+}
+
+#[derive(Subcommand)]
+enum BenchmarkCommand {
+    /// Start a benchmark run: one trial per task and configuration, then
+    /// follow it and print the comparison. Ctrl-C detaches; the run goes on.
+    Run {
+        /// The suite, `benchmarks/<suite>/`, by directory or `name`. Write
+        /// FACTORY/SUITE for a factory ofrd already hosts.
+        suite: String,
+        #[command(flatten)]
+        which: Which,
+        /// Only this configuration, by name. Repeat for more. Default: all.
+        #[arg(long = "config", value_name = "NAME")]
+        configurations: Vec<String>,
+        /// Only this task, `tasks/<slug>.md`. Repeat for more. Default: all.
+        #[arg(long = "task", value_name = "SLUG")]
+        tasks: Vec<String>,
+        /// How many trials run at once.
+        #[arg(long, value_name = "N")]
+        parallel: Option<usize>,
+        /// Print the run id and return at once.
+        #[arg(short, long)]
+        detach: bool,
+    },
+    /// A benchmark run's comparison: one row per configuration.
+    Show {
+        /// The run id, or a unique prefix of it.
+        run: String,
+        /// Also list every trial.
+        #[arg(long)]
+        trials: bool,
+    },
+    /// Benchmark runs, newest first.
+    Ls {
+        /// Only this factory's runs, by name.
+        factory: Option<String>,
+        /// How many to show.
+        #[arg(short = 'n', long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// Stop a benchmark run: no more trials start, and running ones are cancelled.
+    Cancel {
+        /// The run id, or a unique prefix of it.
+        run: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -398,6 +450,45 @@ fn main() -> ExitCode {
                             },
                         )
                         .await
+                    }
+                    Command::Benchmark(BenchmarkCommand::Run {
+                        suite,
+                        which,
+                        configurations,
+                        tasks,
+                        parallel,
+                        detach,
+                    }) => {
+                        let (factory, suite) = match suite.split_once('/') {
+                            Some((f, s)) if which.factory.is_none() && which.dir.is_none() => {
+                                (Some(f.to_string()), s.to_string())
+                            }
+                            _ => (which.factory.clone(), suite.clone()),
+                        };
+                        benchmark::benchmark_run(
+                            &ctx,
+                            benchmark::BenchmarkArgs {
+                                suite,
+                                factory,
+                                dir: which.dir.clone(),
+                                request: ofr_types::StartBenchmark {
+                                    configurations: configurations.clone(),
+                                    tasks: tasks.clone(),
+                                    parallel: *parallel,
+                                },
+                                detach: *detach,
+                            },
+                        )
+                        .await
+                    }
+                    Command::Benchmark(BenchmarkCommand::Show { run, trials }) => {
+                        benchmark::benchmark_show(&ctx, run, *trials).await
+                    }
+                    Command::Benchmark(BenchmarkCommand::Ls { factory, limit }) => {
+                        benchmark::benchmark_ls(&ctx, factory.as_deref(), *limit).await
+                    }
+                    Command::Benchmark(BenchmarkCommand::Cancel { run }) => {
+                        benchmark::benchmark_cancel(&ctx, run).await
                     }
                     Command::Identity { which, jwks } => {
                         daemon::identity(&ctx, which.factory.as_deref(), which.dir.as_deref(), *jwks).await
@@ -585,19 +676,29 @@ fn config(dir: &Path, names: &[String], json: bool) -> u8 {
                     && !resolved.stages.contains_key(*n)
                     && !resolved.automations.contains_key(*n)
                     && !resolved.scorers.contains_key(*n)
+                    && !resolved
+                        .benchmarks
+                        .keys()
+                        .any(|k| k.split('/').next() == Some(n.as_str()))
             })
             .map(String::as_str)
             .collect();
         if !unknown.is_empty() {
             return fail(
                 json,
-                &format!("no worker, stage, automation or scorer named {}", unknown.join(", ")),
+                &format!(
+                    "no worker, stage, automation, scorer or benchmark suite named {}",
+                    unknown.join(", ")
+                ),
             );
         }
         resolved.workers.retain(|k, _| names.contains(k));
         resolved.stages.retain(|k, _| names.contains(k));
         resolved.automations.retain(|k, _| names.contains(k));
         resolved.scorers.retain(|k, _| names.contains(k));
+        resolved
+            .benchmarks
+            .retain(|k, _| names.iter().any(|n| k.split('/').next() == Some(n.as_str())));
     }
     let mut value = serde_json::to_value(&resolved).expect("run specs serialize");
     if json {
@@ -608,7 +709,7 @@ fn config(dir: &Path, names: &[String], json: bool) -> u8 {
     let mut lines = Vec::new();
     let header = json!({"name": value["name"], "schemaVersion": value["schemaVersion"]});
     yaml_out::render(&header, &Default::default(), "", 0, &mut lines);
-    for section in ["workers", "stages", "automations", "scorers"] {
+    for section in ["workers", "stages", "automations", "scorers", "benchmarks"] {
         let Some(map) = value.get_mut(section).and_then(Value::as_object_mut) else {
             continue;
         };

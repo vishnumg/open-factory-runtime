@@ -53,9 +53,11 @@ MUST rules are reported as errors and SHOULD rules as warnings.
 
 Prints the resolved factory, in the manner of `docker compose config`. For every
 worker, blueprint stage, worker-targeted automation and scorer, it shows the run
-spec produced by the §4 inheritance chains. Each value carries a `# file:line`
-comment naming where it was set. Pass worker, stage, automation or scorer names
-to print only those.
+spec produced by the §4 inheritance chains; under `benchmarks:`, each suite's
+correctness judge (`SUITE/correctness`) and each worker a configuration
+overrides (`SUITE/CONFIGURATION/WORKER`). Each value carries a `# file:line`
+comment naming where it was set. Pass worker, stage, automation, scorer or
+suite names to print only those.
 
 ```yaml
 workers:
@@ -131,6 +133,17 @@ Stops a task and every run in it.
 | `ofr scores [--scorer NAME] [--failing] [-n N]` | Lists a factory's latest scores, newest first; `--failing` only those below the passing score. Takes `-f DIR` or `--factory NAME`. Default 50. |
 
 See [Evaluation](evaluation.md).
+
+## Benchmarks
+
+| Command | Description |
+| --- | --- |
+| `ofr benchmark run [FACTORY/]SUITE [--config NAME]... [--task SLUG]... [--parallel N] [-d]` | Starts a benchmark run: one trial per task and configuration, at most N at once (default 2). Follows it and prints the comparison when it ends; Ctrl-C detaches. `-d` prints the run id and returns. Takes `-f DIR` or `--factory NAME` when `FACTORY/` is left out. |
+| `ofr benchmark show RUN [--trials]` | Prints a run's comparison: one row per configuration, the best quality, cheapest and fastest, and what is missing. `--trials` lists every trial. |
+| `ofr benchmark ls [FACTORY] [-n N]` | Lists benchmark runs, newest first. Default 20. |
+| `ofr benchmark cancel RUN` | Cancels a run's running trials and starts no more. |
+
+See [Evaluation](evaluation.md#benchmarks).
 
 ## Factories
 

@@ -466,6 +466,46 @@ impl Client {
             .await
     }
 
+    /// `POST /v1/factories/{f}/benchmarks/{suite}/runs`: start a benchmark run.
+    pub async fn start_benchmark(
+        &self,
+        factory: &str,
+        suite: &str,
+        request: &ofr_types::StartBenchmark,
+    ) -> Result<ofr_types::BenchmarkRunView> {
+        self.call(
+            Method::POST,
+            &format!("/v1/factories/{}/benchmarks/{}/runs", encode(factory), encode(suite)),
+            Self::json(request),
+        )
+        .await
+    }
+
+    /// `GET /v1/benchmark-runs`: benchmark runs, newest first.
+    pub async fn benchmark_runs(
+        &self,
+        factory: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ofr_types::BenchmarkRunView>> {
+        let mut path = format!("/v1/benchmark-runs?limit={limit}");
+        if let Some(f) = factory {
+            path.push_str(&format!("&factory={}", encode(f)));
+        }
+        self.call(Method::GET, &path, None).await
+    }
+
+    /// `GET /v1/benchmark-runs/{id}`: one benchmark run with its trials and summary.
+    pub async fn benchmark_run(&self, id: &str) -> Result<ofr_types::BenchmarkRunView> {
+        self.call(Method::GET, &format!("/v1/benchmark-runs/{}", encode(id)), None)
+            .await
+    }
+
+    /// `POST /v1/benchmark-runs/{id}/cancel`: stop starting trials and cancel running ones.
+    pub async fn cancel_benchmark(&self, id: &str) -> Result<ofr_types::BenchmarkRunView> {
+        self.call(Method::POST, &format!("/v1/benchmark-runs/{}/cancel", encode(id)), None)
+            .await
+    }
+
     /// `GET /v1/factories/{f}/scores`: the factory's latest scores, newest first.
     pub async fn factory_scores(
         &self,

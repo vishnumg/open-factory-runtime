@@ -91,6 +91,10 @@ id!(
     RunId
 );
 id!(
+    /// A benchmark run: one start of a suite's trials (§5.8).
+    BenchmarkRunId
+);
+id!(
     /// A question put to a person: a gate opening or a missing decision.
     QuestionId
 );
@@ -467,6 +471,121 @@ pub struct TaskView {
     /// The automation and event that started the task; absent for a manual submit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trigger: Option<TriggerView>,
+    /// The benchmark trial the task is, when a benchmark run started it (§5.8).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trial: Option<TrialRef>,
+}
+
+/// Which benchmark trial a task is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrialRef {
+    pub benchmark_run: BenchmarkRunId,
+    /// The suite's `name`.
+    pub suite: String,
+    /// The configuration's `name`.
+    pub configuration: String,
+    /// The benchmark task's slug.
+    pub task: String,
+}
+
+/// `POST /v1/factories/{f}/benchmarks/{suite}/runs`: run a suite's trials.
+/// Empty lists mean every configuration and every task.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StartBenchmark {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub configurations: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tasks: Vec<String>,
+    /// How many trials run at once. Default 2.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parallel: Option<usize>,
+}
+
+/// A benchmark run (§5.8): every chosen task under every chosen configuration,
+/// one trial each, with the suite as it was when the run started.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BenchmarkRunView {
+    pub id: BenchmarkRunId,
+    pub factory: String,
+    /// The suite's `name` and directory.
+    pub suite: String,
+    pub suite_slug: String,
+    pub target: Target,
+    pub parallel: usize,
+    /// QUEUED, INPROGRESS, then SUCCEEDED once every trial has ended and been
+    /// judged, or CANCELLED.
+    pub state: RunState,
+    pub created_at: Timestamp,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<Timestamp>,
+    pub trials: Vec<TrialView>,
+    /// One row per configuration, in the suite's order.
+    #[serde(default)]
+    pub summary: Vec<ConfigurationSummary>,
+}
+
+/// One task under one configuration.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrialView {
+    pub configuration: String,
+    /// The benchmark task's slug and title.
+    pub task_slug: String,
+    pub title: String,
+    /// The trial's task, once it started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<TaskId>,
+    /// QUEUED before it starts, then its task's state.
+    pub state: RunState,
+    /// The built-in correctness verdict, once judged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub correct: Option<bool>,
+    /// Every score of the trial's task, correctness included.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scores: Vec<ScoreView>,
+    /// The work's cost, without judging.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_usd: Option<f64>,
+    /// Judging's cost.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub judge_cost_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+}
+
+/// How one configuration did, over its finished trials (Warp's rules: a
+/// missing score is not a zero; total cost includes failed trials and judging).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfigurationSummary {
+    pub configuration: String,
+    pub trials: usize,
+    /// Trials whose task has ended.
+    pub finished: usize,
+    /// Trials judged correct, and judged at all.
+    pub correct: usize,
+    pub judged: usize,
+    /// Trials whose judging failed: neither correct nor not.
+    pub scoring_errors: usize,
+    /// Each factory scorer's average score, over the trials it judged.
+    #[serde(default)]
+    pub scorers: Vec<ScorerAverage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avg_cost_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avg_duration_ms: Option<u64>,
+    pub total_cost_usd: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScorerAverage {
+    pub scorer: String,
+    pub average: f64,
+    pub count: usize,
 }
 
 /// What started a task from an automation (§5.4).
@@ -871,6 +990,9 @@ pub enum ActivityKind {
         /// The automation and event, when an automation started it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         trigger: Option<Box<TriggerView>>,
+        /// The benchmark trial, when a benchmark run started it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        trial: Option<Box<TrialRef>>,
     },
     /// A run moved to a new state.
     /// ofrd started again and picked the task up where it was waiting.

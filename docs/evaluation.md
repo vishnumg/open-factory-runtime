@@ -2,8 +2,9 @@
 
 A factory's scorers (`scorers/<slug>/scorer.md`, §5.7) judge the work its
 workers do. `ofrd` runs each judgment as a run of its own, a *judge run*, with
-the scorer's rubric, and records the label the judge returns. Benchmarks (§5.8)
-are not run yet.
+the scorer's rubric, and records the label the judge returns. A factory's
+benchmark suites (`benchmarks/<suite>/`, §5.8) run its tasks under each
+configuration, judge every trial, and compare the configurations.
 
 ## Scorers
 
@@ -104,3 +105,120 @@ again replaces it there too. See [Traces](telemetry.md).
 
 `--failing` lists only verdicts below the passing score. `ofr config` shows
 each scorer's resolved judge settings under `scorers:`.
+
+## Benchmarks
+
+```yaml
+# benchmarks/smoke/suite.yaml
+name: Smoke
+worker: implement            # or `stage: <stage>`, or `scopeMode: task`
+correctnessScorer:
+  model: claude-haiku-4-5
+configurations:
+  - name: opus
+    workers:
+      - worker: implement
+        model: claude-opus-4-5
+  - name: sonnet
+    workers:
+      - worker: implement
+        model: claude-sonnet-4-5
+tasks: [fix-typo]
+```
+
+```yaml
+# benchmarks/smoke/tasks/fix-typo.yaml
+title: Fix a typo
+prompt: Fix the typo in README.md.
+successCriteria: README.md says "receive", not "recieve". Nothing else changed.
+startingRepoRefs:
+  - github.com:acme/app@0123456789abcdef0123456789abcdef01234567
+```
+
+> **Trials do real work.** A trial is an ordinary task: its agents have the
+> same tools, secrets and network as any other run, and whatever they push,
+> comment or post happens for real. Benchmark workers whose work stays in the
+> sandbox, or pin repositories in a fork.
+
+### Trials
+
+`ofr benchmark run` starts one trial per task and configuration, task by task.
+A trial is an ordinary task, listed by `ofr ps` and followed with `ofr attach`:
+
+| Suite target | The trial |
+| --- | --- |
+| `worker` | A task of that worker |
+| `stage` | Enters that stage, as a task started there would, and ends when the stage finishes, whichever edge it names. A stage with a nested scope runs to its scope's end |
+| `scopeMode: task` | The whole task, from the factory's entry point to its end |
+
+- **Prompt**: the task file's `prompt`.
+- **Configuration**: its workers' `model` or `harness` apply to every run of
+  that worker in the trial, as an automation's overrides do (§4). A suite
+  without configurations runs once, as configuration `factory`.
+- **Repositories**: each `startingRepoRefs` entry is checked out at its exact
+  commit, in either form: `HOST:OWNER/NAME@SHA` or
+  `{codeForge, owner, repo, ref}`. A pinned repository the run spec does not
+  list is added, as `ofr run --repo` adds one.
+- **Questions**: a gate or decision blocks the trial, as it would any task. The
+  trial is judged as it stands and stays `BLOCKED`; answer or cancel it as
+  usual. A trial is never a conversation, even when the foreman leads it.
+- **At most `--parallel` trials run at once**, 2 by default.
+
+The run keeps the suite's tasks and configurations as they were when it
+started; editing the suite does not change a run in progress. A run that was
+going when `ofrd` stopped carries on when it starts again.
+
+### Judging
+
+Once a trial's task ends, or blocks, it is judged:
+
+- **Correctness**: a built-in judge named `correctness`, with the task's
+  `successCriteria` as its rubric and labels `pass` (1.0) and `fail` (0.0),
+  passing at 1.0. It judges the trial's target: the worker's run, the stage
+  visit or the whole task. Its run spec is `scorerDefaults`, then the suite's
+  `correctnessScorer` `model` and `runner`. `ofr config` shows it under
+  `benchmarks:` as `SUITE/correctness`, with each configured worker as
+  `SUITE/CONFIGURATION/WORKER`.
+- **Factory scorers** whose target the trial covers judge it too, at 100%
+  whatever their `samplingRate`: a worker suite's scorers of that worker, a
+  stage suite's scorers of that stage, and every scorer for a task suite.
+
+A trial that ended `ERROR` or `CANCELLED` is not judged.
+
+### Results
+
+`ofr benchmark show` prints one row per configuration:
+
+```
+benchmark run 7c1d2e9a  ofr-dev  suite Smoke (worker implement)  SUCCEEDED
+
+CONFIGURATION  TRIALS  CORRECT    QUALITY  AVG COST  AVG TIME  TOTAL COST
+opus           4       4/4 (100%) 0.88     $1.42     3m10s     $6.01
+sonnet         4       3/4 (75%)  0.75     $0.31     2m02s     $1.40
+
+best quality: opus (100% correct)
+cheapest: sonnet ($0.31 a trial)
+fastest: sonnet (2m02s a trial)
+```
+
+The summary follows Warp's rules: averages use finished trials only; a missing
+score is not a zero; total cost includes failed trials and judging; a scoring
+error is counted apart from a fail. `show` warns about trials that did not
+finish or have no correctness result. With `--trials` it also lists every
+trial with its task id.
+
+When traces go to Langfuse, a trial's trace is tagged `benchmark:<suite>` and
+`config:<configuration>`, and its scores are sent like any other.
+
+### Benchmark commands and API
+
+| Command | API |
+| --- | --- |
+| `ofr benchmark run [FACTORY/]SUITE [--config NAME]... [--task SLUG]... [--parallel N] [-d]` | `POST /v1/factories/{f}/benchmarks/{suite}/runs` with `{"configurations": [...], "tasks": [...], "parallel": N}` (all optional) |
+| `ofr benchmark show RUN [--trials]` | `GET /v1/benchmark-runs/{id}` |
+| `ofr benchmark ls [FACTORY] [-n N]` | `GET /v1/benchmark-runs?factory=&limit=` |
+| `ofr benchmark cancel RUN` | `POST /v1/benchmark-runs/{id}/cancel` |
+
+`SUITE` is the suite's directory or its `name`. `ofr benchmark run` follows the
+run and prints the comparison when it ends; Ctrl-C detaches and the run goes
+on. Cancelling a run cancels its running trials and starts no more.

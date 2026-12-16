@@ -31,8 +31,8 @@ pub use diagnostic::{Diagnostic, Severity};
 pub use init::starter;
 pub use load::{Automation, Factory, LoadError, Report, Scorer, Skill, Suite, Worker, load};
 pub use resolve::{
-    DEFAULT_HARNESS, Execution, KNOWN_HARNESSES, ResolvedFactory, ResolvedHarness, ResolvedRepo, ResolvedRunner,
-    RunSpec, StageSpec, parse_model,
+    CORRECTNESS, DEFAULT_HARNESS, Execution, KNOWN_HARNESSES, ResolvedFactory, ResolvedHarness, ResolvedRepo,
+    ResolvedRunner, RunSpec, StageSpec, parse_model,
 };
 
 /// The Open Factory Spec version ofr reads.

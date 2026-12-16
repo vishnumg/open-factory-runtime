@@ -56,17 +56,94 @@ async fn docker_available() -> bool {
     true
 }
 
+/// Run `docker` with `args` and return the lines it prints, or nothing if it
+/// fails or is not installed. For cleanup in `Drop`, which cannot await.
+fn docker_lines(args: &[&str]) -> Vec<String> {
+    std::process::Command::new("docker")
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).lines().map(str::to_string).collect())
+        .unwrap_or_default()
+}
+
+/// The directory a case's ofrd keeps its data in, `<dir>/data`. Dropping it
+/// removes the Docker containers and networks labelled with that data dir,
+/// which a stopped ofrd keeps for gated tasks and a crashed or panicking one
+/// leaves behind, and then the directory.
+struct DataDir(tempfile::TempDir);
+
+impl DataDir {
+    fn new() -> Self {
+        Self(tempfile::tempdir().unwrap())
+    }
+
+    fn path(&self) -> &Path {
+        self.0.path()
+    }
+}
+
+impl Drop for DataDir {
+    fn drop(&mut self) {
+        let label = format!("label=ofr.daemon={}", self.path().join("data").to_string_lossy());
+        let containers = docker_lines(&["ps", "-aq", "--filter", &label]);
+        if !containers.is_empty() {
+            let mut args = vec!["rm", "-f"];
+            args.extend(containers.iter().map(String::as_str));
+            docker_lines(&args);
+        }
+        let networks = docker_lines(&["network", "ls", "-q", "--filter", &label]);
+        if !networks.is_empty() {
+            let mut args = vec!["network", "rm"];
+            args.extend(networks.iter().map(String::as_str));
+            docker_lines(&args);
+        }
+    }
+}
+
+/// A container a case started by hand, removed when dropped.
+struct Container(String);
+
+impl Drop for Container {
+    fn drop(&mut self) {
+        docker_lines(&["rm", "-f", &self.0]);
+    }
+}
+
 struct Ofrd {
     client: Client,
     /// The ingress listener's base URL, `http://127.0.0.1:<port>`.
     ingress: String,
-    _dir: tempfile::TempDir,
-    stop: tokio::sync::oneshot::Sender<()>,
-    server: tokio::task::JoinHandle<Result<(), String>>,
+    /// `None` once `stop` or `crash` has handed it back.
+    dir: Option<DataDir>,
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
+    /// `None` once `stop` or `crash` has ended the server.
+    server: Option<tokio::task::JoinHandle<Result<(), String>>>,
     data: PathBuf,
     rt: Runtime,
     /// The stub Slack Web API this ofrd's Slack integration calls.
     slack: StubSlack,
+}
+
+/// An ofrd dropped without `stop` or `crash` handing its data dir back, as
+/// when its case panics, halts
+/// like a crash first, so nothing starts a container after its data dir is
+/// cleaned up.
+impl Drop for Ofrd {
+    fn drop(&mut self) {
+        // Not handed back by `stop` or `crash`, even if one of them panicked
+        // after taking the server.
+        if self.dir.is_some() {
+            self.rt.halt();
+            if let Some(server) = self.server.take() {
+                server.abort();
+            }
+        }
+        self.dir.take();
+    }
 }
 
 impl Ofrd {
@@ -76,17 +153,17 @@ impl Ofrd {
 
     /// `login` stands in for the Claude credentials in ofrd's environment.
     async fn start_with_login(secrets: &[(&str, &str)], login: &[(&str, &str)]) -> Self {
-        Self::start_in(tempfile::tempdir().unwrap(), secrets, login).await
+        Self::start_in(DataDir::new(), secrets, login).await
     }
 
     /// Start ofrd on the data an earlier one left in `dir`.
-    async fn start_in(dir: tempfile::TempDir, secrets: &[(&str, &str)], login: &[(&str, &str)]) -> Self {
+    async fn start_in(dir: DataDir, secrets: &[(&str, &str)], login: &[(&str, &str)]) -> Self {
         Self::start_tuned(dir, secrets, login, |_| {}).await
     }
 
     /// Start ofrd with some of its settings changed.
     async fn start_tuned(
-        dir: tempfile::TempDir,
+        dir: DataDir,
         secrets: &[(&str, &str)],
         login: &[(&str, &str)],
         tune: impl FnOnce(&mut RuntimeConfig),
@@ -114,9 +191,9 @@ impl Ofrd {
         Self {
             client: Client::new(&socket),
             ingress,
-            _dir: dir,
-            stop,
-            server,
+            dir: Some(dir),
+            stop: Some(stop),
+            server: Some(server),
             data,
             rt,
             slack,
@@ -124,20 +201,21 @@ impl Ofrd {
     }
 
     /// Stop ofrd as if its process died: nothing more is recorded.
-    async fn crash(self) -> tempfile::TempDir {
+    async fn crash(mut self) -> DataDir {
         self.rt.halt();
-        self.server.abort();
-        let _ = self.server.await;
-        self._dir
+        let server = self.server.take().unwrap();
+        server.abort();
+        let _ = server.await;
+        self.dir.take().unwrap()
     }
 
     /// Stop ofrd; the returned directory keeps its data until dropped.
-    async fn stop(self) -> tempfile::TempDir {
-        let _ = self.stop.send(());
+    async fn stop(mut self) -> DataDir {
+        let _ = self.stop.take().unwrap().send(());
         // Stopping ends open activity streams too, so the server must finish.
-        let done = tokio::time::timeout(Duration::from_secs(10), self.server).await;
+        let done = tokio::time::timeout(Duration::from_secs(10), self.server.take().unwrap()).await;
         assert!(done.is_ok(), "ofrd did not stop within 10s");
-        self._dir
+        self.dir.take().unwrap()
     }
 }
 
@@ -814,7 +892,7 @@ async fn cloud_identity_gives_runs_aws_and_gcp_credentials() {
     if !docker_available().await {
         return;
     }
-    let ofrd = Ofrd::start_tuned(tempfile::tempdir().unwrap(), &[], STUB_LOGIN, |c| {
+    let ofrd = Ofrd::start_tuned(DataDir::new(), &[], STUB_LOGIN, |c| {
         c.ingress_url = Some("https://ofr.example.com".into());
     })
     .await;
@@ -1056,7 +1134,7 @@ async fn docker(args: &[&str]) -> std::process::Output {
 /// A registry on the host that needs the user `ofr` and password `ofr-pass`,
 /// holding the test image as `<registry>/ofr-private:case`, which is not in
 /// the local image cache. Returns the registry address and its container.
-async fn private_registry() -> (String, String, tempfile::TempDir) {
+async fn private_registry() -> (String, Container, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     // bcrypt of `ofr-pass`.
     std::fs::write(
@@ -1082,8 +1160,8 @@ async fn private_registry() -> (String, String, tempfile::TempDir) {
     ])
     .await;
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    let container = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    let port = docker(&["port", &container, "5000/tcp"]).await;
+    let container = Container(String::from_utf8_lossy(&out.stdout).trim().to_string());
+    let port = docker(&["port", &container.0, "5000/tcp"]).await;
     let addr = String::from_utf8_lossy(&port.stdout)
         .lines()
         .next()
@@ -1181,7 +1259,7 @@ async fn private_runner_images_are_pulled_with_their_credential() {
         task.runs[0].reason
     );
     ofrd.stop().await;
-    let _ = docker(&["rm", "-f", &registry]).await;
+    drop(registry);
 }
 
 /// A missing registry credential is reported like any missing secret.
@@ -2323,6 +2401,42 @@ async fn containers_running(filter: &str) -> usize {
     String::from_utf8_lossy(&ps.stdout).lines().count()
 }
 
+/// The containers and networks labelled with an ofrd's data dir.
+async fn labelled_leftovers(data: &Path) -> (usize, usize) {
+    let filter = format!("label=ofr.daemon={}", data.to_string_lossy());
+    let containers = docker(&["ps", "-aq", "--filter", &filter]).await;
+    let networks = docker(&["network", "ls", "-q", "--filter", &filter]).await;
+    (
+        String::from_utf8_lossy(&containers.stdout).lines().count(),
+        String::from_utf8_lossy(&networks.stdout).lines().count(),
+    )
+}
+
+/// Test harness: a case leaves no sandboxes behind. Those a stopped ofrd
+/// keeps for a gated task go when the case drops its data dir, and so do
+/// those of an ofrd dropped without stopping, as when its case panics.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_case_leaves_no_containers_behind() {
+    if !docker_available().await {
+        return;
+    }
+    let f = gated();
+    for stopped in [true, false] {
+        let ofrd = Ofrd::start(&[]).await;
+        let data = ofrd.data.clone();
+        let task = submit_to(&ofrd.client, f.path(), Target::default(), "finish: review | | look").await;
+        until(&ofrd.client, &task, 0, is_question).await;
+        if stopped {
+            let dir = ofrd.stop().await;
+            assert_ne!(labelled_leftovers(&data).await, (0, 0), "the sandboxes should stay");
+            drop(dir);
+        } else {
+            drop(ofrd);
+        }
+        assert_eq!(labelled_leftovers(&data).await, (0, 0), "stopped: {stopped}");
+    }
+}
+
 /// Restart recovery (ofr's choice; the spec is silent): a task waiting at a
 /// gate when ofrd stops keeps waiting, with its sandbox, under the factory it
 /// started with. The next ofrd takes the answer and the stage's worker carries
@@ -2629,7 +2743,7 @@ async fn a_task_without_a_journal_ends_in_error() {
         return;
     }
     use ofr_core::Store;
-    let dir = tempfile::tempdir().unwrap();
+    let dir = DataDir::new();
     let data = dir.path().join("data");
     let store = ofr_store_sqlite::SqliteStore::open(&data.join("ofr.db"), &data.join("blobs")).unwrap();
     let now = "2026-12-13T10:00:00Z".parse().unwrap();
@@ -3871,7 +3985,7 @@ async fn an_idle_conversation_sleeps_then_ends() {
     if !docker_available().await {
         return;
     }
-    let ofrd = Ofrd::start_tuned(tempfile::tempdir().unwrap(), &[], STUB_LOGIN, |c| {
+    let ofrd = Ofrd::start_tuned(DataDir::new(), &[], STUB_LOGIN, |c| {
         c.conversation_sleep = Duration::from_secs(2);
         c.conversation_end = Duration::from_secs(8);
     })
@@ -4060,7 +4174,7 @@ async fn tasks_are_exported_as_traces() {
         return;
     }
     let (collector, endpoint) = StubCollector::start().await;
-    let dir = tempfile::tempdir().unwrap();
+    let dir = DataDir::new();
     let data = dir.path().join("data");
     let ofrd = Ofrd::start_tuned(dir, &[], STUB_LOGIN, |c| {
         c.telemetry = Some(telemetry(&data, &endpoint));
@@ -4162,7 +4276,7 @@ async fn an_unreachable_collector_does_not_affect_runs() {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         format!("http://{}/v1/traces", l.local_addr().unwrap())
     };
-    let dir = tempfile::tempdir().unwrap();
+    let dir = DataDir::new();
     let data = dir.path().join("data");
     let ofrd = Ofrd::start_tuned(dir, &[], STUB_LOGIN, |c| {
         c.telemetry = Some(telemetry(&data, &closed));
@@ -4223,7 +4337,7 @@ async fn a_worker_scorer_judges_each_run() {
         return;
     }
     let (collector, endpoint) = StubCollector::start().await;
-    let dir = tempfile::tempdir().unwrap();
+    let dir = DataDir::new();
     let data = dir.path().join("data");
     let scores_url = endpoint.replace("/v1/traces", "/api/public/scores");
     let ofrd = Ofrd::start_tuned(dir, &[], STUB_LOGIN, |c| {

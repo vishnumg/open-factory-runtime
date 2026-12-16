@@ -20,5 +20,8 @@ ofr-types.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.191"
+
 [dev-dependencies]
 jiff.workspace = true

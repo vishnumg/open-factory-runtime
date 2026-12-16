@@ -337,6 +337,14 @@ enum FactoryCommand {
 }
 
 fn main() -> ExitCode {
+    // Rust ignores SIGPIPE, so printing to a closed stdout (`ofr ps | head`)
+    // panics. Restore the default so ofr ends quietly like other Unix tools.
+    #[cfg(unix)]
+    // SAFETY: called first thing in main, before any other threads exist;
+    // SIG_DFL is a valid disposition for SIGPIPE.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
     let cli = Cli::parse();
     let code = match &cli.command {
         Command::Init { dir, name } => init(dir, name.as_deref(), cli.json),

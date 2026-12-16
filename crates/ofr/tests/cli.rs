@@ -98,3 +98,28 @@ fn json_diagnostics() {
     assert_eq!(v["diagnostics"][0]["file"], "workers/second/worker.md");
     assert_eq!(v["diagnostics"][0]["line"], 2);
 }
+
+/// A closed stdout (`ofr ... | head`) ends ofr quietly, by SIGPIPE like other
+/// Unix tools, rather than with a "failed printing to stdout" panic.
+#[cfg(unix)]
+#[test]
+fn closed_stdout_does_not_panic() {
+    use std::os::unix::process::ExitStatusExt;
+    const SIGPIPE: i32 = 13;
+    let (reader, writer) = std::io::pipe().expect("pipe");
+    drop(reader);
+    let o = Command::new(env!("CARGO_BIN_EXE_ofr"))
+        .args(["config", &corpus("valid/spec-docs")])
+        .stdout(writer)
+        .stderr(std::process::Stdio::piped())
+        .output()
+        .expect("ofr runs");
+    let stderr = String::from_utf8_lossy(&o.stderr);
+    assert!(!stderr.contains("panicked"), "{stderr}");
+    assert!(!stderr.contains("Broken pipe"), "{stderr}");
+    assert!(
+        o.status.signal() == Some(SIGPIPE) || o.status.code() == Some(0),
+        "{:?}: {stderr}",
+        o.status
+    );
+}

@@ -43,6 +43,10 @@ pub struct TelemetryConfig {
     pub cursor: PathBuf,
     /// What `GET /v1/system` says about it.
     pub view: ofr_types::TelemetryView,
+    /// Langfuse's score API, such as `http://localhost:3000/api/public/scores`,
+    /// which scorers' results are sent to with the same headers. `None` for a
+    /// plain OTLP collector, which has no scores.
+    pub scores: Option<String>,
 }
 
 /// Tool input and output on spans is cut to this many bytes (ofr's choice).
@@ -91,6 +95,9 @@ pub(crate) async fn run(inner: Arc<Inner>, config: TelemetryConfig) {
             return;
         };
         last = a.seq;
+        if let (Some(url), Some(body)) = (&config.scores, score_body(&a)) {
+            send_score(&client, &config.headers, url, &body).await;
+        }
         if !exports(&a) {
             continue;
         }
@@ -173,6 +180,66 @@ async fn send(client: &reqwest::Client, config: &TelemetryConfig, body: &Value) 
         let status = res.status();
         let text = res.text().await.unwrap_or_default();
         Err(format!("{status}: {}", truncate(&text, 300)))
+    }
+}
+
+/// A Langfuse score for a scorer's result (§5.7): numeric, named after the
+/// scorer, on the task's trace and the judged run's span (the trace itself for
+/// a task scorer), with the label and reasoning as its comment. Its id is
+/// derived from what was judged, so scoring the same unit again replaces it.
+pub fn score_body(a: &Activity) -> Option<Value> {
+    let ActivityKind::ScoreRecorded {
+        scorer,
+        unit,
+        label,
+        score,
+        reasoning,
+        ..
+    } = &a.kind
+    else {
+        return None;
+    };
+    let id = span_id(&[b"score", a.task.0.as_bytes(), scorer.as_bytes(), unit.key().as_bytes()]);
+    let comment = if reasoning.is_empty() {
+        label.clone()
+    } else {
+        format!("{label}: {reasoning}")
+    };
+    let mut body = json!({
+        "id": format!("ofr-{id}"),
+        "traceId": a.task.0.simple().to_string(),
+        "name": scorer,
+        "value": score,
+        "dataType": "NUMERIC",
+        "comment": comment,
+    });
+    if let Some(run) = unit.run() {
+        body["observationId"] = Value::from(run_span_id(run));
+    }
+    Some(body)
+}
+
+async fn send_score(client: &reqwest::Client, headers: &[(String, String)], url: &str, body: &Value) {
+    let mut wait = Duration::from_secs(1);
+    for attempt in 1..=TRIES {
+        let mut req = client.post(url).json(body);
+        for (k, v) in headers {
+            req = req.header(k, v);
+        }
+        let err = match req.send().await {
+            Ok(r) if r.status().is_success() => return,
+            Ok(r) => {
+                let status = r.status();
+                format!("{status}: {}", truncate(&r.text().await.unwrap_or_default(), 300))
+            }
+            Err(e) => e.to_string(),
+        };
+        if attempt == TRIES {
+            tracing::warn!(error = %err, url, "score dropped: Langfuse did not accept it");
+        } else {
+            tokio::time::sleep(wait).await;
+            wait *= 2;
+        }
     }
 }
 

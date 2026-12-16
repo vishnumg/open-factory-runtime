@@ -166,7 +166,7 @@ async fn walk(
             }
         };
 
-        emit(
+        let seq = emit(
             inner,
             ctx,
             Some(driver.run.id),
@@ -176,6 +176,11 @@ async fn walk(
                 outputs: outputs.clone(),
             },
         );
+        let (did, target) = match children.get(&stage.worker) {
+            Some(child) if kind != Kind::Inline => (child.run.id, child.diff_target()),
+            _ => (driver.run.id, driver.diff_target()),
+        };
+        crate::scoring::stage_finished(inner, ctx, &current, did, target, seq).await;
         if finish.to == END {
             return Ok(finish.outputs.or(outputs).unwrap_or_default());
         }

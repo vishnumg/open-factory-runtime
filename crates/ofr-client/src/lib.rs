@@ -450,6 +450,40 @@ impl Client {
             .await
     }
 
+    /// `POST /v1/tasks/{id}/scores`: judge the task now with its factory's scorers.
+    pub async fn score(&self, task: &str, request: &ofr_types::ScoreRequest) -> Result<Vec<ofr_types::ScoreView>> {
+        self.call(
+            Method::POST,
+            &format!("/v1/tasks/{}/scores", encode(task)),
+            Self::json(request),
+        )
+        .await
+    }
+
+    /// `GET /v1/tasks/{id}/scores`: the task's scores, newest first.
+    pub async fn task_scores(&self, task: &str) -> Result<Vec<ofr_types::ScoreView>> {
+        self.call(Method::GET, &format!("/v1/tasks/{}/scores", encode(task)), None)
+            .await
+    }
+
+    /// `GET /v1/factories/{f}/scores`: the factory's latest scores, newest first.
+    pub async fn factory_scores(
+        &self,
+        factory: &str,
+        scorer: Option<&str>,
+        failing: bool,
+        limit: usize,
+    ) -> Result<Vec<ofr_types::ScoreView>> {
+        let mut path = format!("/v1/factories/{}/scores?limit={limit}", encode(factory));
+        if let Some(s) = scorer {
+            path.push_str(&format!("&scorer={}", encode(s)));
+        }
+        if failing {
+            path.push_str("&failing=true");
+        }
+        self.call(Method::GET, &path, None).await
+    }
+
     /// `POST /v1/tasks/{id}/messages`: a person's next message to the foreman
     /// of a conversation.
     pub async fn send_message(&self, task: &str, message: &ofr_types::SendMessage) -> Result<TaskView> {

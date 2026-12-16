@@ -63,13 +63,13 @@ enum Command {
         #[arg(default_value = ".")]
         dir: PathBuf,
     },
-    /// Print the resolved factory: every worker's, stage's and worker-targeted
-    /// automation's run spec, with where each value came from.
+    /// Print the resolved factory: every worker's, stage's, worker-targeted
+    /// automation's and scorer's run spec, with where each value came from.
     Config {
         /// The factory root, the directory containing factory.yaml.
         #[arg(default_value = ".")]
         dir: PathBuf,
-        /// Only these workers, stages or automations.
+        /// Only these workers, stages, automations or scorers.
         names: Vec<String>,
     },
     /// Start a task: a manual trigger with a target and a prompt. Streams the
@@ -149,6 +149,35 @@ enum Command {
         /// Who ends it, as recorded. Default: your user name.
         #[arg(long, value_name = "NAME")]
         by: Option<String>,
+    },
+    /// Judge a task with the factory's scorers now, whatever their sampling
+    /// rates (§5.7). A new score of a unit replaces the earlier one.
+    Score {
+        /// The task id, or a unique prefix of it.
+        task: String,
+        /// Only this run of the task, by id or a unique prefix.
+        #[arg(long)]
+        run: Option<String>,
+        /// Only this scorer, by its name.
+        #[arg(long)]
+        scorer: Option<String>,
+    },
+    /// Scores, newest first: a task's with --task, else a factory's.
+    Scores {
+        /// Only this task's scores, by id or a unique prefix.
+        #[arg(long, conflicts_with_all = ["dir", "factory"])]
+        task: Option<String>,
+        #[command(flatten)]
+        which: Which,
+        /// Only this scorer's, by its name.
+        #[arg(long)]
+        scorer: Option<String>,
+        /// Only results below the scorer's passing score.
+        #[arg(long)]
+        failing: bool,
+        /// How many to show.
+        #[arg(short = 'n', long, default_value_t = 50)]
+        limit: usize,
     },
     /// Stop a task and every run in it.
     Cancel {
@@ -308,6 +337,27 @@ fn main() -> ExitCode {
                     Command::Ps { all, factory, limit } => daemon::ps(&ctx, *all, factory.as_deref(), *limit).await,
                     Command::Attach { task } => daemon::attach(&ctx, task).await,
                     Command::Cancel { task } => daemon::cancel(&ctx, task).await,
+                    Command::Score { task, run, scorer } => {
+                        daemon::score(&ctx, task, run.as_deref(), scorer.as_deref()).await
+                    }
+                    Command::Scores {
+                        task,
+                        which,
+                        scorer,
+                        failing,
+                        limit,
+                    } => {
+                        daemon::scores(
+                            &ctx,
+                            task.as_deref(),
+                            which.factory.as_deref(),
+                            which.dir.as_deref(),
+                            scorer.as_deref(),
+                            *failing,
+                            *limit,
+                        )
+                        .await
+                    }
                     Command::Say { task, text, by } => daemon::say(&ctx, task, text, by.as_deref()).await,
                     Command::End { task, by } => daemon::end(&ctx, task, by.as_deref()).await,
                     Command::Answer {
@@ -534,18 +584,20 @@ fn config(dir: &Path, names: &[String], json: bool) -> u8 {
                 !resolved.workers.contains_key(*n)
                     && !resolved.stages.contains_key(*n)
                     && !resolved.automations.contains_key(*n)
+                    && !resolved.scorers.contains_key(*n)
             })
             .map(String::as_str)
             .collect();
         if !unknown.is_empty() {
             return fail(
                 json,
-                &format!("no worker, stage or automation named {}", unknown.join(", ")),
+                &format!("no worker, stage, automation or scorer named {}", unknown.join(", ")),
             );
         }
         resolved.workers.retain(|k, _| names.contains(k));
         resolved.stages.retain(|k, _| names.contains(k));
         resolved.automations.retain(|k, _| names.contains(k));
+        resolved.scorers.retain(|k, _| names.contains(k));
     }
     let mut value = serde_json::to_value(&resolved).expect("run specs serialize");
     if json {
@@ -556,7 +608,7 @@ fn config(dir: &Path, names: &[String], json: bool) -> u8 {
     let mut lines = Vec::new();
     let header = json!({"name": value["name"], "schemaVersion": value["schemaVersion"]});
     yaml_out::render(&header, &Default::default(), "", 0, &mut lines);
-    for section in ["workers", "stages", "automations"] {
+    for section in ["workers", "stages", "automations", "scorers"] {
         let Some(map) = value.get_mut(section).and_then(Value::as_object_mut) else {
             continue;
         };

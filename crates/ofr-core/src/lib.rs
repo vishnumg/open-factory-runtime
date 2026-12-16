@@ -18,6 +18,9 @@
 //! A task the foreman runs, started by hand or in a thread, is a conversation:
 //! after each of the foreman's turns it waits for your next message (see `chat`).
 //!
+//! Scorers judge runs, stage visits and whole tasks in judge runs of their
+//! own (see `scoring`, §5.7).
+//!
 //! Every task can be exported as an OpenTelemetry trace (see `telemetry`).
 //!
 //! Each task keeps a journal, so a restarted ofrd picks up tasks that were
@@ -36,6 +39,7 @@ pub mod ingress;
 mod journal;
 mod runtime;
 mod scope;
+mod scoring;
 pub mod telemetry;
 pub mod triggers;
 

@@ -176,6 +176,11 @@ pub(crate) struct TaskCtx {
     pub inbox: Mutex<Vec<(String, Option<String>)>>,
     /// Set when a person ends the conversation, with who did.
     pub end_requested: Mutex<Option<Option<String>>>,
+    /// Set for a scorer's judge run: the labels `submit_score` takes. A judge
+    /// keeps no journal and never changes its task's row (see `scoring`).
+    pub judge: Option<Vec<String>>,
+    /// Files written into every run's sandbox before its session starts.
+    pub files: Vec<(String, Vec<u8>)>,
 }
 
 impl TaskCtx {
@@ -212,7 +217,7 @@ impl TaskCtx {
 
 /// Append a step to the task's journal. Replayed steps are not recorded again.
 pub(crate) fn record(inner: &Inner, ctx: &TaskCtx, run: RunId, step: &Step) {
-    if ctx.replaying() {
+    if ctx.replaying() || ctx.judge.is_some() {
         return;
     }
     let value = serde_json::to_value(step).unwrap_or(Value::Null);
@@ -363,6 +368,7 @@ impl Runtime {
         for id in unfinished {
             rt.recover(id);
         }
+        crate::scoring::sweep(&rt.inner);
         rt.inner.recovered.store(true, Ordering::SeqCst);
         rt.inner.prune_copies();
         tokio::spawn(crate::automations::schedule_loop(rt.inner.clone()));
@@ -1139,7 +1145,25 @@ fn new_ctx(
         conversation,
         inbox: Mutex::new(vec![]),
         end_requested: Mutex::new(None),
+        judge: None,
+        files: vec![],
     })
+}
+
+/// The context of a scorer's judge run for `id`: its own sandboxes, secrets
+/// and cancellation, no journal, no thread, and the evidence in `files`.
+pub(crate) fn judge_ctx(
+    inner: &Inner,
+    id: TaskId,
+    factory: Arc<LoadedFactory>,
+    labels: Vec<String>,
+    files: Vec<(String, Vec<u8>)>,
+) -> Arc<TaskCtx> {
+    let ctx = new_ctx(inner, id, factory, vec![], None, None, None, false);
+    let mut ctx = Arc::into_inner(ctx).expect("a new context has one owner");
+    ctx.judge = Some(labels);
+    ctx.files = files;
+    Arc::new(ctx)
 }
 
 /// Whether a task is a conversation with the foreman: the foreman runs it, and
@@ -1178,7 +1202,11 @@ fn spawn_flow(inner: &Arc<Inner>, ctx: Arc<TaskCtx>, root: RunView, entry: Optio
         // Runs the flow did not reach, such as children a cut-off turn had
         // spawned, end with the task.
         if let Ok(Some(task)) = inner.adapters.store.task(ctx.id) {
-            for mut run in task.runs.into_iter().filter(|r| !r.state.is_final()) {
+            for mut run in task
+                .runs
+                .into_iter()
+                .filter(|r| !r.state.is_final() && r.scorer.is_none())
+            {
                 run.state = RunState::Error;
                 run.reason = Some(INTERRUPTED.into());
                 run.finished_at = Some(Timestamp::now());
@@ -1190,6 +1218,7 @@ fn spawn_flow(inner: &Arc<Inner>, ctx: Arc<TaskCtx>, root: RunView, entry: Optio
             task.finished_at = finished.finished_at;
             let _ = inner.adapters.store.put_task(&task);
         }
+        crate::scoring::task_ended(&inner, &ctx, &finished);
         ctx.cancel.cancel();
         if let Some(o) = &ctx.outbox {
             let key = (
@@ -1330,7 +1359,7 @@ where
     tokio_stream::wrappers::ReceiverStream::new(rx)
 }
 
-async fn release_sandboxes(inner: &Inner, ctx: &TaskCtx) {
+pub(crate) async fn release_sandboxes(inner: &Inner, ctx: &TaskCtx) {
     let sandboxes: Vec<_> = std::mem::take(&mut *ctx.sandboxes.lock().unwrap());
     let mut left: Vec<String> = std::mem::take(&mut *ctx.journal_sandboxes.lock().unwrap());
     for s in sandboxes {
@@ -1348,10 +1377,10 @@ async fn release_sandboxes(inner: &Inner, ctx: &TaskCtx) {
 }
 
 /// Record an activity item, then broadcast it. Secret values are redacted.
-pub(crate) fn emit(inner: &Inner, ctx: &TaskCtx, run: Option<RunId>, kind: ActivityKind) {
+pub(crate) fn emit(inner: &Inner, ctx: &TaskCtx, run: Option<RunId>, kind: ActivityKind) -> Option<u64> {
     // A replayed step was recorded and broadcast the first time.
     if ctx.replaying() {
-        return;
+        return None;
     }
     let kind = redact(kind, &ctx.secret_values.read().unwrap());
     let mut a = Activity {
@@ -1366,15 +1395,17 @@ pub(crate) fn emit(inner: &Inner, ctx: &TaskCtx, run: Option<RunId>, kind: Activ
     let _guard = inner.activity_lock.lock().unwrap();
     if let Err(e) = inner.adapters.store.append_activity(&mut a) {
         tracing::error!(error = %format!("{e:#}"), "could not record activity");
-        return;
+        return None;
     }
     if let Some(o) = &ctx.outbox {
         o.on(&a.kind);
     }
+    let seq = a.seq;
     let _ = inner.bus.send(a);
+    Some(seq)
 }
 
-fn emit_state(inner: &Inner, ctx: &TaskCtx, run: &RunView) {
+pub(crate) fn emit_state(inner: &Inner, ctx: &TaskCtx, run: &RunView) {
     emit(
         inner,
         ctx,
@@ -1458,6 +1489,7 @@ pub(crate) fn new_run(task: TaskId, parent: Option<RunId>, worker: &str, stage: 
         result: None,
         cost_usd: None,
         stage: stage.map(String::from),
+        scorer: None,
     }
 }
 
@@ -1482,7 +1514,7 @@ pub(crate) fn put_state(inner: &Inner, ctx: &TaskCtx, run: &RunView) {
 /// The task's row shows its root run's state, BLOCKED while any of its runs
 /// waits for a person, and its blueprint position.
 pub(crate) fn refresh_task(inner: &Inner, ctx: &TaskCtx) {
-    if ctx.replaying() {
+    if ctx.replaying() || ctx.judge.is_some() {
         return;
     }
     let store = &inner.adapters.store;
@@ -1875,6 +1907,11 @@ pub(crate) async fn close_run(
             session.close().await;
         }
     }
+    // What the run changed in its repositories, for scorers to judge (§5.7).
+    if !interrupted && ctx.judge.is_none() && !ctx.factory.factory.scorers.is_empty() {
+        let diffs = run_diffs(inner, ctx, live.diff_target()).await;
+        crate::scoring::save_diffs(inner, live.run.id, &diffs);
+    }
     let run = &mut live.run;
     match outcome {
         Ok(()) => run.state = RunState::Succeeded,
@@ -1890,7 +1927,67 @@ pub(crate) async fn close_run(
     }
     run.finished_at = Some(Timestamp::now());
     put_state(inner, ctx, run);
+    crate::scoring::run_ended(inner, ctx, &live.run);
     live.run
+}
+
+/// The diff of each repository checked out in a run's sandbox, from the
+/// commit it was checked out at to what is there now, untracked files
+/// included, as `(directory name, diff)`. Empty when the sandbox is gone.
+pub(crate) async fn run_diffs(inner: &Inner, ctx: &TaskCtx, target: Option<DiffTarget>) -> Vec<(String, String)> {
+    let Some(home) = target else { return vec![] };
+    let sandbox = ctx
+        .sandboxes
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|s| s.id() == home.sandbox)
+        .cloned();
+    let Some(sandbox) = sandbox else { return vec![] };
+    let mut out = vec![];
+    for (path, commit) in crate::scoring::checkouts(inner, ctx.id, home.run) {
+        // A scratch index, so the agent's own index is left as it was.
+        let script = format!(
+            "export GIT_INDEX_FILE=\"$(mktemp -u)\"; git read-tree HEAD >/dev/null 2>&1 && git add -A . >/dev/null 2>&1 && \
+             git diff --cached --no-color --no-ext-diff {commit} 2>/dev/null; rm -f \"$GIT_INDEX_FILE\"",
+            commit = shell_word(&commit)
+        );
+        let options = ExecOptions {
+            user: Some(home.user.clone()),
+            workdir: Some(path.clone()),
+            env: vec![],
+        };
+        match sandbox.exec(&["sh".into(), "-c".into(), script], &options).await {
+            Ok(o) => {
+                let name = path.rsplit('/').next().unwrap_or(&path).to_string();
+                out.push((name, o.output));
+            }
+            Err(e) => tracing::warn!(run = %home.run, error = %format!("{e:#}"), "could not read a run's diff"),
+        }
+    }
+    out
+}
+
+/// Where a run's repositories are, for `run_diffs`.
+pub(crate) struct DiffTarget {
+    run: RunId,
+    sandbox: String,
+    user: String,
+}
+
+impl Live {
+    pub(crate) fn diff_target(&self) -> Option<DiffTarget> {
+        self.home.as_ref().map(|h| DiffTarget {
+            run: self.run.id,
+            sandbox: h.sandbox.clone(),
+            user: h.user.name.clone(),
+        })
+    }
+}
+
+/// `s` as one word for `sh`.
+fn shell_word(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
 }
 
 /// Put questions to a person and wait until every one is answered. The run is
@@ -2249,7 +2346,9 @@ async fn prepare(
 ) -> Result<(Box<dyn Session>, Step), Stop> {
     let a = &inner.adapters;
     let run_id = run.id;
-    let say = |kind: ActivityKind| emit(inner, ctx, Some(run_id), kind);
+    let say = |kind: ActivityKind| {
+        emit(inner, ctx, Some(run_id), kind);
+    };
     let notice = |message: String| say(ActivityKind::Notice { message });
 
     // What this phase cannot provide yet fails closed, or is said out loud.
@@ -2378,6 +2477,12 @@ async fn prepare(
             .await
             .map_err(|e| Stop::error(format!("could not write the event payload: {e:#}")))?;
     }
+    for (path, body) in &ctx.files {
+        sandbox
+            .write_file(path, body, 0o644, Some(&user.name))
+            .await
+            .map_err(|e| Stop::error(format!("could not write {path}: {e:#}")))?;
+    }
 
     // Repositories, before setup commands, so setup can use them (Warp's order).
     let paths = checkout(
@@ -2457,6 +2562,7 @@ async fn start_session(
             worker: run.worker.clone(),
             blueprint: ctx.factory.factory.manifest().blueprint.is_some(),
             conversation: ctx.conversation && run.parent.is_none(),
+            labels: ctx.judge.clone(),
             point,
         },
     );

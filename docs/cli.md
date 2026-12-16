@@ -52,10 +52,10 @@ MUST rules are reported as errors and SHOULD rules as warnings.
 ### `ofr config [DIR] [NAME...]`
 
 Prints the resolved factory, in the manner of `docker compose config`. For every
-worker, blueprint stage and worker-targeted automation, it shows the run spec
-produced by the §4 inheritance chain. Each value carries a `# file:line` comment
-naming where it was set. Pass worker, stage or automation names to print only
-those.
+worker, blueprint stage, worker-targeted automation and scorer, it shows the run
+spec produced by the §4 inheritance chains. Each value carries a `# file:line`
+comment naming where it was set. Pass worker, stage, automation or scorer names
+to print only those.
 
 ```yaml
 workers:
@@ -121,6 +121,16 @@ Ends a conversation with the foreman. The task ends SUCCEEDED.
 ### `ofr cancel TASK`
 
 Stops a task and every run in it.
+
+## Scores
+
+| Command | Description |
+| --- | --- |
+| `ofr score TASK [--run RUN] [--scorer NAME]` | Judges a task with the factory's scorers now, whatever their sampling rates: its finished runs, stage visits and, once it has ended, the whole task. A new score of a unit replaces the earlier one. |
+| `ofr scores --task TASK` | Lists a task's scores. |
+| `ofr scores [--scorer NAME] [--failing] [-n N]` | Lists a factory's latest scores, newest first; `--failing` only those below the passing score. Takes `-f DIR` or `--factory NAME`. Default 50. |
+
+See [Evaluation](evaluation.md).
 
 ## Factories
 

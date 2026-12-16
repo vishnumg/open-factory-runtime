@@ -130,6 +130,9 @@ pub struct ResolvedFactory {
     /// An automation that targets a stage carries no overrides, so it is not here.
     #[serde(skip_serializing_if = "IndexMap::is_empty")]
     pub automations: IndexMap<String, RunSpec>,
+    /// Scorers, by name: the judge runs' settings (§4 scorer chain, §5.7).
+    #[serde(skip_serializing_if = "IndexMap::is_empty")]
+    pub scorers: IndexMap<String, RunSpec>,
 }
 
 const MANIFEST: &str = "factory.yaml";
@@ -156,12 +159,18 @@ impl Factory {
             .keys()
             .filter_map(|n| Some((n.clone(), self.automation_run_spec(n)?)))
             .collect();
+        let scorers = self
+            .scorers
+            .values()
+            .map(|s| (s.file.name.clone(), self.scorer_run_spec(&s.slug)))
+            .collect();
         ResolvedFactory {
             name: m.name.clone(),
             schema_version: m.schema_version.clone(),
             workers,
             stages,
             automations,
+            scorers,
         }
     }
 
@@ -336,6 +345,94 @@ impl Factory {
             cloud_providers: m.cloud_providers.clone(),
             skills,
             prompt: w.prompt.clone(),
+            origins: sort_origins(o),
+        }
+    }
+
+    /// The run spec of a scorer's judge run, by the scorer's slug: the scorer
+    /// chain `scorerDefaults` → scorer (§4), so `model` never comes from
+    /// `workerDefaults`. The judge reads evidence ofr writes into its sandbox,
+    /// so it gets no repositories, network policy, cloud identity or skills.
+    /// Top-level `mcpServers` apply to every agent, so they are the level
+    /// above `scorerDefaults` (ofr's choice, as for workers).
+    pub fn scorer_run_spec(&self, slug: &str) -> RunSpec {
+        let m = self.manifest();
+        let s = &self.scorers[slug];
+        let sf = format!("scorers/{slug}/scorer.md");
+        let d = m.scorer_defaults.clone().unwrap_or_default();
+        let mut o = IndexMap::new();
+
+        let mut h = ResolvedHarness {
+            kind: DEFAULT_HARNESS.into(),
+            model: String::new(),
+            reasoning_level: None,
+            auth: None,
+        };
+        let field = |m: &Option<String>| m.clone().map(Field::Value).unwrap_or_default();
+        self.apply_harness(&mut h, &mut o, MANIFEST, "/scorerDefaults", &field(&d.model), None);
+        self.apply_harness(&mut h, &mut o, &sf, "", &field(&s.file.model), None);
+
+        let mut runner = None;
+        if let Some(r) = d.runner.value() {
+            runner = Some(r.clone());
+            o.insert("runner".into(), self.origin(MANIFEST, "/scorerDefaults/runner"));
+        }
+        if let Some(r) = s.file.runner.value() {
+            runner = Some(r.clone());
+            o.insert("runner".into(), self.origin(&sf, "/runner"));
+        }
+        let runner = runner.and_then(|n| {
+            self.runners.get(&n).map(|spec| ResolvedRunner {
+                name: n.clone(),
+                spec: spec.clone(),
+            })
+        });
+
+        let mut secrets = Vec::new();
+        if let Some(v) = &d.secrets {
+            secrets = v.clone();
+            o.insert("secrets".into(), self.origin(MANIFEST, "/scorerDefaults/secrets"));
+        }
+        if let Some(v) = &s.file.secrets {
+            secrets = v.clone();
+            o.insert("secrets".into(), self.origin(&sf, "/secrets"));
+        }
+
+        let mut chosen: Option<(&McpServers, &str, String)> = None;
+        if let Some(v) = &m.mcp_servers {
+            chosen = Some((v, MANIFEST, "/mcpServers".into()));
+        }
+        if let Some(v) = &d.mcp_servers {
+            chosen = Some((v, MANIFEST, "/scorerDefaults/mcpServers".into()));
+        }
+        if let Some(v) = &s.file.mcp_servers {
+            chosen = Some((v, sf.as_str(), "/mcpServers".into()));
+        }
+        let mut mcp = McpServers::new();
+        if let Some((servers, file, ptr)) = chosen {
+            for (k, v) in servers {
+                mcp.insert(k.clone(), v.clone());
+                o.insert(
+                    format!("mcpServers.{k}"),
+                    self.origin(file, &format!("{ptr}/{}", escape(k))),
+                );
+            }
+        }
+
+        o.insert("prompt".into(), sf.clone());
+        RunSpec {
+            worker: s.file.name.clone(),
+            worker_role: WorkerRole::Custom,
+            stage: None,
+            harness: h,
+            runner,
+            network_policy: None,
+            secrets,
+            mcp_servers: mcp,
+            repositories: vec![],
+            cloud_providers: None,
+            skills: vec![],
+            prompt: s.rubric.clone(),
             origins: sort_origins(o),
         }
     }

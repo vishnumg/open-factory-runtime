@@ -12,6 +12,7 @@ use crate::Config;
 
 /// Langfuse's traces path under its OTLP endpoint.
 const LANGFUSE_TRACES: &str = "/api/public/otel/v1/traces";
+const LANGFUSE_SCORES: &str = "/api/public/scores";
 
 /// The trace exporter's settings, from the config and ofrd's environment
 /// (`env` reads a variable). `None` when traces are off.
@@ -46,6 +47,7 @@ pub fn config(
         headers.push(("x-langfuse-ingestion-version".to_string(), "4".to_string()));
         return Ok(Some(TelemetryConfig {
             endpoint: format!("{url}{LANGFUSE_TRACES}"),
+            scores: Some(format!("{url}{LANGFUSE_SCORES}")),
             headers,
             cursor,
             view: TelemetryView::Langfuse { url },
@@ -72,6 +74,7 @@ pub fn config(
             endpoint: endpoint.clone(),
         },
         endpoint,
+        scores: None,
         headers,
         cursor,
     }))

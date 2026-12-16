@@ -1065,6 +1065,32 @@ impl Printer {
                     None => self.bold(&who),
                 }
             }
+            ActivityKind::ScoreRecorded {
+                scorer,
+                unit,
+                label,
+                score,
+                passed,
+                reasoning,
+            } => {
+                let verdict = if *passed { "passed" } else { "failed" };
+                let mut s = format!(
+                    "{} {label} {}",
+                    self.bold(&format!("score {scorer} for {unit}:")),
+                    self.dim(&format!("({score}, {verdict})"))
+                );
+                if !reasoning.is_empty() {
+                    s.push('\n');
+                    s.push_str(reasoning.trim());
+                }
+                s
+            }
+            ActivityKind::ScoringFailed { scorer, unit, error } => {
+                format!(
+                    "{} {error}",
+                    self.bold(&format!("scorer {scorer} could not judge {unit}:"))
+                )
+            }
             ActivityKind::Answered { gate, answer, by, .. } => format!(
                 "answered{}{}: {}",
                 gate.as_ref().map(|g| format!(" gate {g}")).unwrap_or_default(),
@@ -1129,6 +1155,99 @@ impl Printer {
             }
         }
     }
+}
+
+/// `ofr score`: judge a task, or one of its runs, now.
+pub async fn score(ctx: &Ctx, id: &str, run: Option<&str>, scorer: Option<&str>) -> u8 {
+    let client = match connect(ctx).await {
+        Ok(c) => c,
+        Err(e) => return ctx.fail(&e),
+    };
+    let body = ofr_types::ScoreRequest {
+        run: run.map(String::from),
+        scorer: scorer.map(String::from),
+    };
+    match client.score(id, &body).await {
+        Ok(list) if ctx.json => {
+            println!("{}", serde_json::to_string(&list).unwrap());
+            OK
+        }
+        Ok(list) => {
+            for s in &list {
+                println!("judging {} with {}", s.unit, s.scorer);
+            }
+            if let Some(s) = list.first() {
+                println!("see the results with `ofr scores --task {}`", s.task.short());
+            }
+            OK
+        }
+        Err(e) => ctx.api_fail(&e),
+    }
+}
+
+/// `ofr scores`: a task's scores, or a factory's latest.
+pub async fn scores(
+    ctx: &Ctx,
+    task: Option<&str>,
+    factory: Option<&str>,
+    dir: Option<&Path>,
+    scorer: Option<&str>,
+    failing: bool,
+    limit: usize,
+) -> u8 {
+    let result = match task {
+        Some(t) => match connect(ctx).await {
+            Ok(client) => client.task_scores(t).await.map(|mut l| {
+                l.retain(|s| scorer.is_none_or(|n| s.scorer == n) && (!failing || s.passed == Some(false)));
+                l
+            }),
+            Err(e) => return ctx.fail(&e),
+        },
+        None => {
+            let (client, name) = match client_and_factory(ctx, factory, dir).await {
+                Ok(x) => x,
+                Err(code) => return code,
+            };
+            client.factory_scores(&name, scorer, failing, limit).await
+        }
+    };
+    match result {
+        Ok(list) if ctx.json => {
+            println!("{}", serde_json::to_string(&list).unwrap());
+            OK
+        }
+        Ok(list) => {
+            if list.is_empty() {
+                println!("no scores");
+            }
+            for s in &list {
+                println!("{}", score_line(s));
+            }
+            OK
+        }
+        Err(e) => ctx.api_fail(&e),
+    }
+}
+
+/// One line of `ofr scores`: task, when, scorer, what it judged, and the
+/// verdict, tab-separated.
+fn score_line(s: &ofr_types::ScoreView) -> String {
+    let when = s.created_at.strftime("%Y-%m-%d %H:%M:%S");
+    let verdict = match s.status {
+        ofr_types::ScoreStatus::Pending => "judging".to_string(),
+        ofr_types::ScoreStatus::Error => format!("error: {}", clip_line(s.error.as_deref().unwrap_or(""), 80)),
+        ofr_types::ScoreStatus::Done => format!(
+            "{} {} ({}){}",
+            if s.passed == Some(true) { "PASS" } else { "FAIL" },
+            s.label.as_deref().unwrap_or(""),
+            s.score.map(|x| x.to_string()).unwrap_or_default(),
+            s.reasoning
+                .as_deref()
+                .map(|r| format!(": {}", clip_line(r, 80)))
+                .unwrap_or_default()
+        ),
+    };
+    format!("{}\t{when}\t{}\t{}\t{verdict}", s.task.short(), s.scorer, s.unit)
 }
 
 fn clip_line(s: &str, max: usize) -> String {

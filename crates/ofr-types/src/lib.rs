@@ -652,6 +652,110 @@ pub struct RunView {
     /// a child run was given, or the stage its scope is at. Absent without a blueprint.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stage: Option<String>,
+    /// Set on a scorer run (§5.7): the scorer's `name`. A scorer run belongs
+    /// to the task it judges, under the run it judges, and never changes the
+    /// task's state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scorer: Option<String>,
+}
+
+/// What one score judged (§5.7): a run of a targeted worker, one visit to a
+/// targeted stage, or the whole task.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", tag = "kind")]
+pub enum ScoreUnit {
+    /// A run of a worker a scorer's `workers` names.
+    Run { run: RunId },
+    /// One visit to a stage a scorer's `stages` names: the activity from the
+    /// stage's start to its finish, recorded at `finished` (an activity seq).
+    Stage { stage: String, run: RunId, finished: u64 },
+    /// The whole task tree (`scopeMode: task`), leaving out scorer runs.
+    Task,
+}
+
+impl ScoreUnit {
+    /// A stable key, unique within a task.
+    pub fn key(&self) -> String {
+        match self {
+            Self::Run { run } => format!("run:{run}"),
+            Self::Stage { stage, finished, .. } => format!("stage:{stage}:{finished}"),
+            Self::Task => "task".into(),
+        }
+    }
+
+    /// The run the score sits under: the judged run, the stage's run, or `None` for the task.
+    pub fn run(&self) -> Option<RunId> {
+        match self {
+            Self::Run { run } | Self::Stage { run, .. } => Some(*run),
+            Self::Task => None,
+        }
+    }
+}
+
+impl fmt::Display for ScoreUnit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Run { run } => write!(f, "run {}", run.short()),
+            Self::Stage { stage, .. } => write!(f, "stage {stage}"),
+            Self::Task => f.write_str("the task"),
+        }
+    }
+}
+
+/// Where a score stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ScoreStatus {
+    /// The judge is working.
+    Pending,
+    /// The judge returned a label.
+    Done,
+    /// The judge returned nothing: a scoring error, never a failing verdict.
+    Error,
+}
+
+/// One scorer's result for one unit of one task (§5.7). A new result from the
+/// same scorer for the same unit replaces the earlier one.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScoreView {
+    pub task: TaskId,
+    pub factory: String,
+    /// The scorer's `name`.
+    pub scorer: String,
+    pub unit: ScoreUnit,
+    pub status: ScoreStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub score: Option<f64>,
+    /// `score >= passingScore`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<String>,
+    /// Why there is no result, for a scoring error.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// The judge's run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scorer_run: Option<RunId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_usd: Option<f64>,
+    pub created_at: Timestamp,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<Timestamp>,
+}
+
+/// `POST /v1/tasks/{id}/scores`: score a task now, whatever the sampling rate.
+/// With `run`, only that run's units; with `scorer`, only that scorer.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScoreRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scorer: Option<String>,
 }
 
 /// What a question asks for.
@@ -881,6 +985,23 @@ pub enum ActivityKind {
         by: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         summary: Option<String>,
+    },
+    /// A scorer judged part of the task (§5.7). The judge's own activity is
+    /// under its scorer run.
+    ScoreRecorded {
+        scorer: String,
+        unit: ScoreUnit,
+        label: String,
+        score: f64,
+        passed: bool,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        reasoning: String,
+    },
+    /// A scorer's judge returned no result: a scoring error, not a failing verdict.
+    ScoringFailed {
+        scorer: String,
+        unit: ScoreUnit,
+        error: String,
     },
     /// The harness session finished a turn with this result.
     Result {

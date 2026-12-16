@@ -1,0 +1,218 @@
+#!/usr/bin/env bash
+# ofrd-service: run ofrd as a systemd user service, with its secrets in an env
+# file, so ofrd starts at login, comes back if it crashes, and restarts with one
+# command after a secret or ofrd.toml changes. A deployment helper, not part of
+# ofr: ofrd itself only reads secrets from its environment.
+#
+#   scripts/ofrd-service install [--ofrd PATH] [--config PATH]
+#   ofrd-service start | stop | restart | status | logs
+#   ofrd-service secret set NAME [VALUE]
+#   ofrd-service secret rm NAME
+#   ofrd-service secret ls
+#   ofrd-service run
+#   ofrd-service uninstall
+#
+# install    writes ~/.config/systemd/user/ofrd.service, creates the secrets
+#            file (mode 0600) if it is missing, links this script and
+#            ofr-tunnel into ~/.local/bin, and starts ofrd. PATH is kept as it is
+#            now, so ofrd finds docker and claude the way your shell does.
+#            --ofrd defaults to `ofrd` on PATH, else target/release/ofrd next to
+#            this script; --config passes `--config PATH` to ofrd.
+# restart    restarts ofrd and waits until it answers. Waiting tasks survive.
+# logs       follows ofrd's log (journalctl).
+# secret set writes NAME=VALUE to the secrets file. Without VALUE it asks for
+#            it without echoing (or reads it from stdin), so the value stays out
+#            of your shell history. Restart ofrd afterwards.
+# secret ls  prints the names in the secrets file, never the values.
+# run        starts ofrd in the foreground with the secrets file loaded, for
+#            hosts without systemd (or under another supervisor).
+#
+# OFRD_ENV_FILE overrides the secrets file ($XDG_CONFIG_HOME/ofr/ofrd.env).
+# See docs/ofrd.md#running-ofrd-as-a-service.
+set -euo pipefail
+
+config_home="${XDG_CONFIG_HOME:-$HOME/.config}"
+env_file="${OFRD_ENV_FILE:-$config_home/ofr/ofrd.env}"
+unit_dir="$config_home/systemd/user"
+unit="$unit_dir/ofrd.service"
+bin_link="$HOME/.local/bin/ofrd-service"
+
+die() { echo "ofrd-service: $*" >&2; exit 1; }
+
+need_systemd() {
+  command -v systemctl >/dev/null 2>&1 || die "systemctl not found. Without systemd, run ofrd with: ofrd-service run"
+}
+
+valid_name() { [[ "$1" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || die "not a valid variable name: $1"; }
+
+ensure_env_file() {
+  mkdir -p "$(dirname "$env_file")"
+  if [ ! -f "$env_file" ]; then
+    (umask 077 && printf '# Secrets ofrd reads, one NAME='"'"'value'"'"' per line. Managed by ofrd-service.\n' > "$env_file")
+  fi
+  chmod 600 "$env_file"
+}
+
+# The env file without NAME's line.
+without() { grep -vE "^[[:space:]]*(export[[:space:]]+)?$1=" "$env_file" || true; }
+
+secret_set() {
+  local name="${1:-}" value
+  [ -n "$name" ] || die "usage: ofrd-service secret set NAME [VALUE]"
+  valid_name "$name"
+  if [ $# -ge 2 ]; then
+    value="$2"
+  elif [ -t 0 ]; then
+    read -r -s -p "Value for $name: " value; echo >&2
+  else
+    IFS= read -r value || true
+  fi
+  [ -n "$value" ] || die "empty value; nothing written"
+  case "$value" in
+    *"'"* | *\\* | *$'\n'*) die "the value has a quote, backslash or newline, which the env file can't hold" ;;
+  esac
+  ensure_env_file
+  { without "$name"; printf "%s='%s'\n" "$name" "$value"; } > "$env_file.new"
+  chmod 600 "$env_file.new" && mv "$env_file.new" "$env_file"
+  echo "Set $name in $env_file. Restart ofrd to use it: ofrd-service restart"
+}
+
+secret_rm() {
+  local name="${1:-}"
+  [ -n "$name" ] || die "usage: ofrd-service secret rm NAME"
+  valid_name "$name"
+  [ -f "$env_file" ] || die "no secrets file at $env_file"
+  without "$name" > "$env_file.new"
+  chmod 600 "$env_file.new" && mv "$env_file.new" "$env_file"
+  echo "Removed $name from $env_file. Restart ofrd to drop it: ofrd-service restart"
+}
+
+secret_ls() {
+  [ -f "$env_file" ] || { echo "No secrets file yet ($env_file)."; return 0; }
+  sed -n -E 's/^[[:space:]]*(export[[:space:]]+)?([A-Za-z_][A-Za-z0-9_]*)=.*/\2/p' "$env_file"
+}
+
+find_ofrd() {
+  if command -v ofrd >/dev/null 2>&1; then command -v ofrd; return; fi
+  local here; here="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+  [ -x "$here/../target/release/ofrd" ] && { readlink -f "$here/../target/release/ofrd"; return; }
+  die "ofrd not found; build it (cargo build --release) or pass --ofrd PATH"
+}
+
+install() {
+  need_systemd
+  local ofrd="" config=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --ofrd) ofrd="${2:?--ofrd needs a path}"; shift 2 ;;
+      --config) config="${2:?--config needs a path}"; shift 2 ;;
+      *) die "unknown option: $1" ;;
+    esac
+  done
+  [ -n "$ofrd" ] || ofrd="$(find_ofrd)"
+  ofrd="$(readlink -f "$ofrd")"
+  [ -x "$ofrd" ] || die "not executable: $ofrd"
+  local args=""
+  [ -z "$config" ] || args=" --config $(readlink -f "$config")"
+  "$ofrd" check-config${args} >/dev/null || die "ofrd check-config failed; fix ofrd.toml first"
+
+  if pgrep -u "$(id -u)" -x ofrd >/dev/null && ! systemctl --user is-active --quiet ofrd 2>/dev/null; then
+    die "ofrd is already running outside the service (pid $(pgrep -u "$(id -u)" -x ofrd | head -n1)). Stop it first, then run install again."
+  fi
+
+  ensure_env_file
+  mkdir -p "$unit_dir" "$(dirname "$bin_link")"
+  cat > "$unit" <<EOF
+# Written by ofrd-service install. Secrets: $env_file
+[Unit]
+Description=ofr daemon (Open Factory Runtime)
+After=network-online.target
+
+[Service]
+ExecStart=$ofrd$args
+Environment=PATH=$PATH
+EnvironmentFile=-$env_file
+Restart=on-failure
+RestartSec=2
+# Waiting tasks survive a restart; a turn cut off mid-way ends in ERROR.
+TimeoutStopSec=30
+
+[Install]
+WantedBy=default.target
+EOF
+  local here; here="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
+  ln -sf "$here/ofrd-service" "$bin_link"
+  [ ! -x "$here/ofr-tunnel" ] || ln -sf "$here/ofr-tunnel" "$(dirname "$bin_link")/ofr-tunnel"
+  systemctl --user daemon-reload
+  systemctl --user enable --now ofrd.service >/dev/null
+  wait_up || die "ofrd did not come up; see: ofrd-service logs"
+  echo "ofrd runs as a user service ($unit)."
+  echo "Secrets file: $env_file (add one with: ofrd-service secret set NAME)"
+  case ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) echo "Add ~/.local/bin to PATH to call ofrd-service from anywhere." ;; esac
+  if command -v loginctl >/dev/null 2>&1 && [ "$(loginctl show-user "$(id -un)" -p Linger --value 2>/dev/null)" != yes ]; then
+    echo "ofrd starts when you log in. To keep it running while you're logged out: loginctl enable-linger"
+  fi
+}
+
+# The ofr CLI next to the installed ofrd, else on PATH.
+ofr_bin() {
+  local exe; exe="$(sed -n 's/^ExecStart=\([^ ]*\).*/\1/p' "$unit" 2>/dev/null)"
+  if [ -n "$exe" ] && [ -x "$(dirname "$exe")/ofr" ]; then echo "$(dirname "$exe")/ofr"; else command -v ofr || true; fi
+}
+
+# Wait until the service is active and ofrd answers its API (ofr ps).
+wait_up() {
+  local ofr; ofr="$(ofr_bin)"
+  for _ in $(seq 60); do
+    systemctl --user is-failed --quiet ofrd && return 1
+    if systemctl --user is-active --quiet ofrd && { [ -z "$ofr" ] || "$ofr" ps >/dev/null 2>&1; }; then
+      return 0
+    fi
+    sleep 0.5
+  done
+  if systemctl --user is-active --quiet ofrd; then
+    echo "ofrd-service: ofrd is running but \`ofr ps\` gets no answer yet; check: ofrd-service logs" >&2
+    return 0
+  fi
+  return 1
+}
+
+run_foreground() {
+  local ofrd; ofrd="$(find_ofrd)"
+  if [ -f "$env_file" ]; then
+    set -a
+    # shellcheck disable=SC1090
+    . "$env_file"
+    set +a
+  fi
+  exec "$ofrd" "$@"
+}
+
+cmd="${1:-}"; shift || true
+case "$cmd" in
+  install) install "$@" ;;
+  uninstall)
+    need_systemd
+    systemctl --user disable --now ofrd.service 2>/dev/null || true
+    rm -f "$unit" "$bin_link" "$(dirname "$bin_link")/ofr-tunnel"
+    systemctl --user daemon-reload
+    echo "Removed the ofrd service. The secrets file stays at $env_file."
+    ;;
+  start) need_systemd; systemctl --user start ofrd; wait_up && echo "ofrd is running." || die "ofrd did not come up; see: ofrd-service logs" ;;
+  stop) need_systemd; systemctl --user stop ofrd; echo "ofrd stopped." ;;
+  restart) need_systemd; systemctl --user restart ofrd; wait_up && echo "ofrd restarted." || die "ofrd did not come up; see: ofrd-service logs" ;;
+  status) need_systemd; systemctl --user status ofrd --no-pager ;;
+  logs) need_systemd; exec journalctl --user -u ofrd -f "$@" ;;
+  secret)
+    sub="${1:-}"; shift || true
+    case "$sub" in
+      set) secret_set "$@" ;;
+      rm) secret_rm "$@" ;;
+      ls) secret_ls ;;
+      *) die "usage: ofrd-service secret set|rm|ls" ;;
+    esac
+    ;;
+  run) run_foreground "$@" ;;
+  "" | -h | --help | help) sed -n '2,/^set -euo/p' "${BASH_SOURCE[0]}" | sed '$d; s/^# \{0,1\}//' ;;
+  *) die "unknown command: $cmd (see ofrd-service --help)" ;;
+esac

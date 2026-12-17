@@ -31,6 +31,7 @@ ofr-harness-claude-cli.workspace = true
 ofr-runner-docker.workspace = true
 ofr-secrets-env.workspace = true
 ofr-store-sqlite.workspace = true
+rusqlite.workspace = true
 ofr-types.workspace = true
 ofrd.workspace = true
 tempfile.workspace = true

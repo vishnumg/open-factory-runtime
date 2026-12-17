@@ -75,7 +75,12 @@ The judge finds the evidence in `/ofr/evidence/`:
 `ofrd` reads the diffs from the sandbox when a run ends, before the sandbox is
 removed, and when a stage finishes, and keeps a run's last diffs in
 `<data_dir>/blobs/runs/<run>/diffs/`. It reads them only for factories that
-have scorers.
+have scorers. A stage's run keeps its diffs from when the stage finished if a
+worker scorer targets its worker. Diffs already kept are replaced only by a
+read of the sandbox: when the sandbox cannot be read, they stay. After a
+restart, a run whose sandbox no turn resumed has that sandbox attached again,
+without its egress proxy, to read its diffs when it ends. All of this is ofr's
+choice; the spec does not say when diffs are read.
 
 ### Results
 

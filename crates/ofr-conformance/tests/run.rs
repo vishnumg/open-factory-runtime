@@ -4046,7 +4046,7 @@ async fn an_idle_conversation_stops_its_finished_runs_sandboxes() {
     if !docker_available().await {
         return;
     }
-    let ofrd = Ofrd::start_tuned(tempfile::tempdir().unwrap(), &[], STUB_LOGIN, |c| {
+    let ofrd = Ofrd::start_tuned(DataDir::new(), &[], STUB_LOGIN, |c| {
         c.conversation_sleep = Duration::from_secs(2);
         c.conversation_end = Duration::from_secs(600);
     })
@@ -4101,7 +4101,7 @@ async fn an_idle_conversation_stops_a_failed_runs_sandbox() {
     if !docker_available().await {
         return;
     }
-    let ofrd = Ofrd::start_tuned(tempfile::tempdir().unwrap(), &[], STUB_LOGIN, |c| {
+    let ofrd = Ofrd::start_tuned(DataDir::new(), &[], STUB_LOGIN, |c| {
         c.conversation_sleep = Duration::from_secs(2);
         c.conversation_end = Duration::from_secs(600);
     })
@@ -4804,6 +4804,116 @@ async fn stage_and_task_scorers_judge_with_diffs() {
     );
     assert!(!transcript.contains("Build quality"), "{transcript}");
     ofrd.stop().await;
+}
+
+/// §5.7, restart recovery: a stage's child run that finished its work before
+/// ofrd restarted, while the task waited at a later gate, keeps its diff. Its
+/// worker scorer judges with it once the gate is answered and the run closes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_scorer_judges_with_diffs_after_a_restart() {
+    if !docker_available().await {
+        return;
+    }
+    let (ofrd, task, implement) = changed_before_a_restart(
+        "scorers/impl/scorer.md",
+        scorer(
+            "name: Implementation quality\nworkers: [helper]",
+            "file: /ofr/evidence/diffs/app.diff\nscore: good | fine",
+        ),
+    )
+    .await;
+    let list = scores(&ofrd.client, &task, 1).await;
+    let s = list.iter().find(|s| s.scorer == "Implementation quality").unwrap();
+    assert_eq!(s.unit, ofr_types::ScoreUnit::Run { run: implement }, "{s:#?}");
+    assert_eq!(s.status, ofr_types::ScoreStatus::Done, "{s:#?}");
+    let mine = run_activity(&ofrd.client, &task, s.scorer_run.unwrap()).await;
+    let said = messages(&mine);
+    assert!(said[0].contains("+changed"), "{said:#?}");
+    let diff = ofrd
+        .data
+        .join("blobs/runs")
+        .join(implement.to_string())
+        .join("diffs/app.diff");
+    assert!(std::fs::read_to_string(diff).unwrap().contains("+changed"));
+    ofrd.stop().await;
+}
+
+/// Restart recovery: without a worker scorer, the diff of a stage's child run
+/// that no turn resumed after the restart is read from its sandbox, attached
+/// again for it, when the run closes; and the sandbox is still removed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_child_runs_diff_is_read_after_a_restart() {
+    if !docker_available().await {
+        return;
+    }
+    let (ofrd, task, implement) = changed_before_a_restart(
+        "scorers/task/scorer.md",
+        scorer("name: Whole task\nscopeMode: task", "score: good | fine"),
+    )
+    .await;
+    scores(&ofrd.client, &task, 1).await;
+    let diff = ofrd
+        .data
+        .join("blobs/runs")
+        .join(implement.to_string())
+        .join("diffs/app.diff");
+    assert!(std::fs::read_to_string(diff).unwrap().contains("+changed"));
+    let label = format!("label=ofr.task={}", task.id);
+    assert!(containers_gone(&label).await, "the sandboxes were not removed");
+    ofrd.stop().await;
+}
+
+/// A task whose `implement` stage, a child run of `helper`, changes README.md,
+/// then waits at the `review` gate while ofrd restarts; the gate is answered
+/// and the task finishes. Returns the restarted ofrd, the task and the
+/// implement run.
+async fn changed_before_a_restart(path: &str, scorer: String) -> (Ofrd, TaskView, ofr_types::RunId) {
+    let image = git_image().await;
+    let ofrd = Ofrd::start(&[]).await;
+    let f = factory(&[
+        (
+            "factory.yaml",
+            "schemaVersion: \"0.1\"\nname: case\ncodeForges: [stub]\nrepositories:\n  - owner: acme\n    name: app\n\
+                 workerDefaults:\n  model: stub-model\n  runner: box\nscorerDefaults:\n  runner: plain\n\
+                 blueprint:\n  worker: foreman\n  start:\n    to: implement\n  stages:\n    implement:\n      worker: helper\n\
+                 \x20     outputs: The change.\n      prompt: |\n        say: finish: review | changed it | review it\n      to: review\n\
+                 \x20   review:\n      worker: rev\n      prompt: |\n        history\n      gates:\n        approval:\n\
+                 \x20         prompt: Approve?\n          outputs: \"'yes'\"\n      to: end\n"
+                .to_string(),
+        ),
+        (
+            "runners/box.yaml",
+            format!(
+                "platform:\n  os: linux\n  linux:\n    dockerImage: {image}\n\
+                 setupCommands:\n  - echo changed >> README.md\n"
+            ),
+        ),
+        ("runners/plain.yaml", runner("")),
+        ("workers/foreman/worker.md", worker("workerRole: foreman", "Foreman.")),
+        ("workers/helper/worker.md", worker("description: helps", "Helper.")),
+        ("workers/rev/worker.md", worker("description: reviews", "Reviewer.")),
+        (path, scorer),
+    ]);
+    let task = submit_to(
+        &ofrd.client,
+        f.path(),
+        Target::default(),
+        "finish: implement | | change it",
+    )
+    .await;
+    let id = task.id.to_string();
+    until(&ofrd.client, &task, 0, is_question).await;
+    let dir = ofrd.stop().await;
+
+    let ofrd = Ofrd::start_in(dir, &[], STUB_LOGIN).await;
+    let c = &ofrd.client;
+    c.answer_gate(&id, "review", "approval", &answer("say: finish: end | shipped"))
+        .await
+        .unwrap();
+    let (done, activity) = finish(c, &task).await;
+    assert_eq!(done.state, RunState::Succeeded, "{activity:#?}");
+    let implement = done.runs.iter().find(|r| r.worker == "helper").unwrap().id;
+    (ofrd, done, implement)
 }
 
 /// §5.7, ofr's choice: a judge that was working when ofrd stopped is not

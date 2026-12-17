@@ -82,7 +82,7 @@ impl DockerRunner {
                 ..Default::default()
             })
             .await
-            .map_err(|e| format!("could not create the run's network {name}: {e}"))?;
+            .map_err(|e| network_error(name, &e.to_string()))?;
         self.gateway(name).await
     }
 
@@ -530,6 +530,22 @@ impl Runner for DockerRunner {
     }
 }
 
+/// Why a policy run's network could not be created. Each policy run takes one
+/// subnet from Docker's address pools, which by default hold only 31, so a
+/// machine with many networks runs out: say so, and how to free some.
+fn network_error(name: &str, docker: &str) -> String {
+    if docker.contains("fully subnetted") {
+        format!(
+            "could not create the run's network {name}: Docker has no free subnets left \
+             (each run with a networkPolicy needs one). Remove unused networks with \
+             `docker network prune`, or give Docker more with `default-address-pools` \
+             in its daemon.json. Docker said: {docker}"
+        )
+    } else {
+        format!("could not create the run's network {name}: {docker}")
+    }
+}
+
 /// The variables that send a policy run's HTTP(S) traffic to its proxy. Most
 /// tools read them: Claude Code, git, curl, apt, npm, cargo, pip and Go, and
 /// Node's own fetch with `NODE_USE_ENV_PROXY`.
@@ -806,5 +822,25 @@ impl Sandbox for DockerSandbox {
             tracing::warn!(network = %n, error = %e, "could not remove a run's network");
         }
         removed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn running_out_of_subnets_says_how_to_free_some() {
+        let e = network_error(
+            "ofr-abc",
+            "Docker responded with status code 400: all predefined address pools have been fully subnetted",
+        );
+        assert!(e.contains("Docker has no free subnets left"), "{e}");
+        assert!(e.contains("docker network prune"), "{e}");
+        assert!(e.ends_with("fully subnetted"), "{e}");
+        assert_eq!(
+            network_error("ofr-abc", "boom"),
+            "could not create the run's network ofr-abc: boom"
+        );
     }
 }

@@ -1016,6 +1016,11 @@ async fn network_policy_limits_egress() {
     let task = submit(&ofrd.client, f.path(), None, &script).await;
     let (task, activity) = finish(&ofrd.client, &task).await;
     assert_eq!(task.state, RunState::Succeeded, "{activity:#?}");
+    // The foreman goes on when its helper fails to start, such as when Docker
+    // has no subnet left for the helper's network: say why, not just that the
+    // helper's fetch is missing.
+    let helper = task.runs.iter().find(|r| r.worker == "helper").unwrap();
+    assert_eq!(helper.state, RunState::Succeeded, "helper: {:?}", helper.reason);
     let said = messages(&activity);
     let refused = |host: &str| format!("403 ofr: egress to {host} is blocked by networkPolicy");
     assert!(
@@ -1033,9 +1038,8 @@ async fn network_policy_limits_egress() {
     // The helper's own policy replaced the factory's.
     assert!(said.contains(&format!("fetch {allowed}: 200")), "{said:#?}");
     let foreman = task.runs[0].id;
-    let helper = task.runs.iter().find(|r| r.worker == "helper").unwrap().id;
     assert_eq!(blocked_hosts(&activity, foreman), ["127.0.0.1", "blocked.example"]);
-    assert!(blocked_hosts(&activity, helper).is_empty());
+    assert!(blocked_hosts(&activity, helper.id).is_empty());
     assert!(
         networks_gone(&format!("label=ofr.task={}", task.id)).await,
         "the runs' networks were not removed"

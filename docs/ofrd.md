@@ -38,6 +38,8 @@ api_cors_origins = ["http://localhost:5173"]
 conversation_sleep_minutes = 30
 conversation_end_days = 7
 
+policy_subnets = "10.213.0.0/16"
+
 [forges.github]
 token_secret = "GITHUB_TOKEN"
 
@@ -72,6 +74,12 @@ project_id = "cm..."
 | `conversation_end_days` | `7` | Days an idle conversation waits before it ends `SUCCEEDED` |
 
 Both must be at least 1.
+
+### Sandboxes
+
+| Key | Default | Description |
+| --- | --- | --- |
+| `policy_subnets` | `10.213.0.0/16` | The IPv4 range each run with a `networkPolicy` takes a /29 subnet from, skipping subnets already used by a Docker network or a host route. A /16 holds 8,192 runs. Pick a range your LAN and VPN do not use. |
 
 ### Forges
 

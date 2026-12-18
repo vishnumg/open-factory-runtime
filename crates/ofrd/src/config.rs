@@ -118,6 +118,9 @@ pub struct Config {
     pub conversation_sleep_minutes: Option<u64>,
     /// Days a conversation waits for your message before it ends SUCCEEDED. Default: 7.
     pub conversation_end_days: Option<u64>,
+    /// The IPv4 range each run with a networkPolicy takes a /29 subnet
+    /// from, skipping subnets already in use. Default: `10.213.0.0/16`.
+    pub policy_subnets: Option<String>,
     /// Where traces go. Off when absent, unless the standard
     /// `OTEL_EXPORTER_OTLP_*` variables are set.
     pub langfuse: Option<Langfuse>,
@@ -195,6 +198,9 @@ impl Config {
             && (s.vcpus == 0 || s.memory_gb == 0)
         {
             return Err(anyhow!("default_shape needs at least 1 vCPU and 1 GB"));
+        }
+        if let Some(r) = &config.policy_subnets {
+            ofr_runner_docker::subnets::range(r).map_err(|e| anyhow!("policy_subnets: {e}"))?;
         }
         if config.conversation_sleep_minutes == Some(0) || config.conversation_end_days == Some(0) {
             return Err(anyhow!(
@@ -343,6 +349,7 @@ ingress_listen = "127.0.0.1:8088"
 ingress_url = "https://ofr.example.com"
 conversation_sleep_minutes = 10
 conversation_end_days = 2
+policy_subnets = "10.99.0.0/20"
 
 [forges.github]
 token_secret = "OFR_CLONE_TOKEN"
@@ -376,6 +383,11 @@ path = "/{factory}"
         );
         assert_eq!(Config::default().ingress_base_url(), None);
         assert!(Config::parse("ingress_url = \"https://x\"").is_err());
+        assert_eq!(c.policy_subnets.as_deref(), Some("10.99.0.0/20"));
+        let e = Config::parse("policy_subnets = \"10.99.0.1/20\"")
+            .unwrap_err()
+            .to_string();
+        assert!(e.starts_with("policy_subnets: "), "{e}");
     }
 
     #[test]

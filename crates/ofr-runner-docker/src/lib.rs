@@ -13,6 +13,7 @@
 
 mod proxy;
 mod registry;
+pub mod subnets;
 
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
@@ -24,7 +25,7 @@ use async_trait::async_trait;
 use bollard::Docker;
 use bollard::container::LogOutput;
 use bollard::exec::{StartExecOptions, StartExecResults};
-use bollard::models::{ContainerCreateBody, ExecConfig, HostConfig, NetworkCreateRequest};
+use bollard::models::{ContainerCreateBody, ExecConfig, HostConfig, Ipam, IpamConfig, NetworkCreateRequest};
 use bollard::query_parameters::{
     CreateContainerOptions, CreateImageOptions, ListContainersOptions, ListNetworksOptions, RemoveContainerOptions,
     UploadToContainerOptions,
@@ -37,6 +38,8 @@ use ofr_core::{
 };
 use ofr_ofs::model::Os;
 use tokio::sync::OnceCell;
+
+use crate::subnets::Subnet;
 
 /// The label every ofr container carries, with the owning daemon's id as its value.
 pub const DAEMON_LABEL: &str = "ofr.daemon";
@@ -58,6 +61,11 @@ pub struct DockerRunner {
     docker: Docker,
     daemon: String,
     listeners: Listeners,
+    /// Where policy runs' subnets come from.
+    subnets: Subnet,
+    /// Held while a policy run's subnet is picked and its network created, so
+    /// two runs starting together do not pick the same one.
+    allocating: tokio::sync::Mutex<()>,
 }
 
 impl DockerRunner {
@@ -69,21 +77,64 @@ impl DockerRunner {
             docker,
             daemon: daemon.to_string(),
             listeners: Listeners::default(),
+            subnets: subnets::range(subnets::DEFAULT_RANGE).expect("the default range is valid"),
+            allocating: tokio::sync::Mutex::new(()),
         })
     }
 
-    /// Create a policy run's network, with no route out, and return its gateway.
+    /// Take policy runs' subnets from `range` instead of the default.
+    pub fn with_subnets(mut self, range: Subnet) -> Self {
+        self.subnets = range;
+        self
+    }
+
+    /// Create a policy run's network, with no route out, on a /29 of its own
+    /// from the range, and return its gateway.
     async fn create_network(&self, name: &str, labels: &HashMap<String, String>) -> Result<IpAddr, String> {
-        self.docker
-            .create_network(NetworkCreateRequest {
-                name: name.to_string(),
-                internal: Some(true),
-                labels: Some(labels.clone()),
-                ..Default::default()
-            })
+        let _picking = self.allocating.lock().await;
+        let mut taken = self
+            .subnets_in_use()
             .await
-            .map_err(|e| network_error(name, &e.to_string()))?;
-        self.gateway(name).await
+            .map_err(|e| format!("could not create the run's network {name}: listing Docker's networks: {e}"))?;
+        taken.extend(subnets::host_routes());
+        for subnet in self.subnets.free(&taken) {
+            let created = self
+                .docker
+                .create_network(NetworkCreateRequest {
+                    name: name.to_string(),
+                    internal: Some(true),
+                    labels: Some(labels.clone()),
+                    ipam: Some(Ipam {
+                        config: Some(vec![IpamConfig {
+                            subnet: Some(subnet.to_string()),
+                            gateway: Some(subnet.gateway().to_string()),
+                            ..Default::default()
+                        }]),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                })
+                .await;
+            match created {
+                Ok(_) => return Ok(IpAddr::V4(subnet.gateway())),
+                // Taken since the list, by something other than this ofrd: try the next.
+                Err(e) if e.to_string().contains("overlaps") => continue,
+                Err(e) => return Err(format!("could not create the run's network {name}: {e}")),
+            }
+        }
+        Err(no_subnet_left(name, self.subnets))
+    }
+
+    /// The IPv4 subnets of every Docker network, ofr's or not.
+    async fn subnets_in_use(&self) -> Result<Vec<Subnet>, bollard::errors::Error> {
+        let networks = self.docker.list_networks(None::<ListNetworksOptions>).await?;
+        Ok(networks
+            .into_iter()
+            .filter_map(|n| n.ipam.and_then(|i| i.config))
+            .flatten()
+            .filter_map(|c| c.subnet)
+            .filter_map(|s| s.parse::<Subnet>().ok())
+            .collect())
     }
 
     async fn gateway(&self, network: &str) -> Result<IpAddr, String> {
@@ -479,50 +530,57 @@ impl Runner for DockerRunner {
     async fn cleanup(&self, keep: &[String]) -> anyhow::Result<()> {
         let options = ListContainersOptions {
             all: true,
-            filters: Some(HashMap::from([(
-                "label".to_string(),
-                vec![format!("{DAEMON_LABEL}={}", self.daemon)],
-            )])),
+            filters: Some(HashMap::from([("label".to_string(), vec![DAEMON_LABEL.to_string()])])),
             ..Default::default()
         };
         let mut kept_networks = HashSet::new();
         for c in self.docker.list_containers(Some(options)).await? {
-            if let Some(id) = &c.id
-                && keep.contains(id)
-                && let Some(n) = c.labels.as_ref().and_then(|l| l.get(NETWORK_LABEL))
-            {
-                kept_networks.insert(n.clone());
+            let (Some(id), Some(labels)) = (c.id, c.labels) else {
+                continue;
+            };
+            let owner = labels.get(DAEMON_LABEL).map(String::as_str).unwrap_or_default();
+            if keep.contains(&id) {
+                if let Some(n) = labels.get(NETWORK_LABEL) {
+                    kept_networks.insert(n.clone());
+                }
+                continue;
             }
-            if let Some(id) = c.id
-                && !keep.contains(&id)
-            {
+            if owner == self.daemon {
                 tracing::info!(container = %id, "removing a container an earlier ofrd left behind");
-                let _ = self
-                    .docker
-                    .remove_container(
-                        &id,
-                        Some(RemoveContainerOptions {
-                            force: true,
-                            ..Default::default()
-                        }),
-                    )
-                    .await;
+            } else if orphaned(owner) {
+                tracing::info!(container = %id, daemon = owner, "removing a container whose ofrd's data dir is gone");
+            } else {
+                continue;
             }
+            let _ = self
+                .docker
+                .remove_container(
+                    &id,
+                    Some(RemoveContainerOptions {
+                        force: true,
+                        ..Default::default()
+                    }),
+                )
+                .await;
         }
         let networks = self
             .docker
             .list_networks(Some(ListNetworksOptions {
-                filters: Some(HashMap::from([(
-                    "label".to_string(),
-                    vec![format!("{DAEMON_LABEL}={}", self.daemon)],
-                )])),
+                filters: Some(HashMap::from([("label".to_string(), vec![DAEMON_LABEL.to_string()])])),
             }))
             .await?;
         for n in networks {
+            let owner = n
+                .labels
+                .as_ref()
+                .and_then(|l| l.get(DAEMON_LABEL))
+                .cloned()
+                .unwrap_or_default();
             if let Some(name) = n.name
                 && !kept_networks.contains(&name)
+                && (owner == self.daemon || orphaned(&owner))
             {
-                tracing::info!(network = %name, "removing a network an earlier ofrd left behind");
+                tracing::info!(network = %name, daemon = %owner, "removing a network an earlier ofrd left behind");
                 self.remove_network(&name).await;
             }
         }
@@ -530,20 +588,23 @@ impl Runner for DockerRunner {
     }
 }
 
-/// Why a policy run's network could not be created. Each policy run takes one
-/// subnet from Docker's address pools, which by default hold only 31, so a
-/// machine with many networks runs out: say so, and how to free some.
-fn network_error(name: &str, docker: &str) -> String {
-    if docker.contains("fully subnetted") {
-        format!(
-            "could not create the run's network {name}: Docker has no free subnets left \
-             (each run with a networkPolicy needs one). Remove unused networks with \
-             `docker network prune`, or give Docker more with `default-address-pools` \
-             in its daemon.json. Docker said: {docker}"
-        )
-    } else {
-        format!("could not create the run's network {name}: {docker}")
-    }
+/// Whether an ofr container or network belongs to an ofrd whose data dir no
+/// longer exists, such as a test run killed before it could clean up. An
+/// ofrd's id is its data dir, so a missing one has no ofrd to come back.
+fn orphaned(daemon: &str) -> bool {
+    let dir = Path::new(daemon);
+    dir.is_absolute() && matches!(dir.try_exists(), Ok(false))
+}
+
+/// Why a policy run's network could not be created: every /29 in the range
+/// is in use. Say so, and how to free some or widen the range.
+fn no_subnet_left(name: &str, range: Subnet) -> String {
+    format!(
+        "could not create the run's network {name}: all {} subnets in {range} are in use \
+         (each run with a networkPolicy needs one). Remove unused networks with \
+         `docker network prune`, or set a wider `policy_subnets` in ofrd.toml",
+        range.runs()
+    )
 }
 
 /// The variables that send a policy run's HTTP(S) traffic to its proxy. Most
@@ -830,17 +891,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_a_missing_data_dir_makes_an_orphan() {
+        assert!(orphaned("/nonexistent/ofr-test/data"));
+        assert!(!orphaned(env!("CARGO_MANIFEST_DIR")));
+        assert!(!orphaned("relative/data"));
+        assert!(!orphaned(""));
+    }
+
+    #[test]
     fn running_out_of_subnets_says_how_to_free_some() {
-        let e = network_error(
-            "ofr-abc",
-            "Docker responded with status code 400: all predefined address pools have been fully subnetted",
-        );
-        assert!(e.contains("Docker has no free subnets left"), "{e}");
+        let e = no_subnet_left("ofr-abc", subnets::range("10.213.0.0/28").unwrap());
+        assert!(e.contains("all 2 subnets in 10.213.0.0/28 are in use"), "{e}");
         assert!(e.contains("docker network prune"), "{e}");
-        assert!(e.ends_with("fully subnetted"), "{e}");
-        assert_eq!(
-            network_error("ofr-abc", "boom"),
-            "could not create the run's network ofr-abc: boom"
-        );
+        assert!(e.contains("policy_subnets"), "{e}");
     }
 }

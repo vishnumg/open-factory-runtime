@@ -3989,6 +3989,53 @@ async fn a_failed_save_leaves_a_conversation_waiting() {
     ofrd.stop().await;
 }
 
+/// A task whose row is still unfinished keeps its copy of the factory, even
+/// when this ofrd no longer holds it (as when its last state could not be
+/// saved), so the next start can recover it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unfinished_task_keeps_its_factory_copy() {
+    if !docker_available().await {
+        return;
+    }
+    let ofrd = Ofrd::start(&[]).await;
+    let c = &ofrd.client;
+    let f = basic("", "description: helps");
+    let task = submit(c, f.path(), Some("helper"), "say: hi").await;
+    let (done, activity) = finish(c, &task).await;
+    assert_eq!(done.state, RunState::Succeeded, "{activity:#?}");
+    let copies = ofrd.data.join("blobs").join("factories");
+    let count = || std::fs::read_dir(&copies).unwrap().count();
+    // ofrd lets go of the task once its sandboxes are removed.
+    let label = format!("label=ofr.task={}", task.id);
+    for _ in 0..100 {
+        if docker_lines(&["ps", "-aq", "--filter", &label]).is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(count(), 1);
+
+    // The row says the task never finished, as when its end was not saved.
+    let db = rusqlite::Connection::open(ofrd.data.join("ofr.db")).unwrap();
+    db.execute(
+        "UPDATE tasks SET state = 'BLOCKED', finished_at = NULL WHERE id = ?1",
+        [task.id.to_string()],
+    )
+    .unwrap();
+    drop(db);
+    // Changing and adding the factory again makes a new copy; the task's
+    // copy stays, since its row is unfinished.
+    std::fs::write(
+        f.path().join("workers/helper/worker.md"),
+        worker("description: helps", "You are the changed helper."),
+    )
+    .unwrap();
+    c.add_factory(&f.path().to_string_lossy()).await.unwrap();
+    assert_eq!(count(), 2, "the unfinished task's factory copy was removed");
+    ofrd.stop().await;
+}
+
 /// The foreman ends a conversation with `end_task`; End pressed while the
 /// foreman works ends it when the turn does.
 #[tokio::test(flavor = "multi_thread")]

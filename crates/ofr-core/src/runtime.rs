@@ -1393,6 +1393,23 @@ impl Inner {
                 .values()
                 .map(|t| t.factory.factory.root.clone()),
         );
+        // A task this ofrd no longer holds may still be unfinished in the
+        // store, as when its last state could not be saved: the next start
+        // recovers it from its copy. Unsure which are, nothing is removed.
+        let Ok(unfinished) = self.adapters.store.unfinished_tasks() else {
+            return;
+        };
+        for id in unfinished {
+            match self.adapters.store.recovery(id) {
+                Ok(Some(v)) => {
+                    if let Ok(r) = serde_json::from_value::<crate::journal::Recovery>(v) {
+                        used.insert(r.factory);
+                    }
+                }
+                Ok(None) => {}
+                Err(_) => return,
+            }
+        }
         let Ok(entries) = std::fs::read_dir(self.copies_dir()) else {
             return;
         };

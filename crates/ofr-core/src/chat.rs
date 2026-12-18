@@ -19,9 +19,7 @@ use jiff::Timestamp;
 use ofr_types::{ActivityKind, QuestionId, QuestionKind, QuestionView, RunState};
 
 use crate::journal::Step;
-use crate::runtime::{
-    Inner, Live, Stop, TaskCtx, emit, off_course, put_state, record, save_run, send, stop_finished_sandboxes,
-};
+use crate::runtime::{Inner, Live, Stop, TaskCtx, emit, off_course, put_state, record, save_run, send, sleep_idle};
 
 /// Who ends a conversation that nobody wrote to for too long.
 pub(crate) const IDLE: &str = "idle";
@@ -165,20 +163,13 @@ async fn your_turn(inner: &Arc<Inner>, ctx: &Arc<TaskCtx>, live: &mut Live) -> R
             }
             _ = tokio::time::sleep_until(sleep_at), if !slept => {
                 slept = true;
-                // After a restart the session was never resumed: its sandbox
-                // stops, but a sleep from before the restart is not announced again.
-                let awake = live.awake();
-                let own = live.sleep(inner, ctx).await;
-                // The sandboxes of finished runs, such as a blueprint's stages, stop too.
-                let finished = stop_finished_sandboxes(inner, ctx).await;
-                if own.is_some() || finished > 0 {
-                    tracing::info!(task = %ctx.id, sandbox = ?own, finished, "conversation idle; its sandboxes sleep");
-                }
-                if awake {
-                    emit(inner, ctx, Some(live.run.id), ActivityKind::Notice {
-                        message: "nobody has written for a while, so the sandbox sleeps, with the finished runs' sandboxes; your next message wakes it".into(),
-                    });
-                }
+                sleep_idle(
+                    inner,
+                    ctx,
+                    live,
+                    "nobody has written for a while, so the sandbox sleeps, with the finished runs' sandboxes; your next message wakes it",
+                )
+                .await;
             }
             _ = tokio::time::sleep_until(end_at) => {
                 // Unless an answer is already on its way, the conversation ends.

@@ -2521,6 +2521,65 @@ async fn a_gate_is_answerable_after_a_restart() {
     ofrd.stop().await;
 }
 
+/// A task waiting at a gate sleeps when idle, as a conversation does (ofr's
+/// choice): its sandboxes stop but stay, and the answer wakes the stage's
+/// worker in the same session.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_task_waiting_at_a_gate_sleeps_and_the_answer_wakes_it() {
+    if !docker_available().await {
+        return;
+    }
+    let ofrd = Ofrd::start_tuned(DataDir::new(), &[], STUB_LOGIN, |c| {
+        c.conversation_sleep = Duration::from_secs(2);
+    })
+    .await;
+    let c = &ofrd.client;
+    let f = gated();
+    let task = submit_to(c, f.path(), Target::default(), "finish: review | | look").await;
+    let id = task.id.to_string();
+    let label = format!("label=ofr.task={id}");
+    let seen = until(c, &task, 0, is_question).await;
+    let mut running = usize::MAX;
+    for _ in 0..200 {
+        running = containers_running(&label).await;
+        if running == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(running, 0, "the sandboxes should be stopped");
+    let all = docker(&["ps", "-aq", "--filter", &label]).await;
+    assert_eq!(
+        String::from_utf8_lossy(&all.stdout).lines().count(),
+        2,
+        "the sandboxes should be kept"
+    );
+    let slept = until(
+        c,
+        &task,
+        seen.last().unwrap().seq,
+        |a| matches!(&a.kind, ActivityKind::Notice { message } if message.contains("the answer wakes it")),
+    )
+    .await;
+    assert!(!slept.is_empty());
+
+    c.answer_gate(
+        &id,
+        "review",
+        "approval",
+        &answer("history\nsay: finish: end | shipped"),
+    )
+    .await
+    .unwrap();
+    let (done, activity) = finish(c, &task).await;
+    assert_eq!(done.state, RunState::Succeeded, "{activity:#?}");
+    assert_eq!(done.runs[0].result.as_deref(), Some("shipped"));
+    // The woken session remembers its first message: this is its second.
+    assert!(messages(&activity).contains(&"history 2".to_string()), "{activity:#?}");
+    assert!(containers_gone(&label).await, "the sandboxes were not removed");
+    ofrd.stop().await;
+}
+
 /// After a crash and a host restart, which stops every container, a waiting
 /// task's sandbox is started again and its session resumed.
 #[tokio::test(flavor = "multi_thread")]

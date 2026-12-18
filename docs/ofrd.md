@@ -183,7 +183,9 @@ is enough) and the clone token named by `forges.github.token_secret`.
 ### Infisical
 
 1. In Infisical, create a project and an environment (such as `prod`), and a
-   folder per factory if you use `path = "/{factory}"`. Secrets that several
+   folder per factory if you use `path = "/{factory}"`. A factory with no
+   folder simply has no secrets in Infisical, so its runs use the values in
+   `ofrd`'s environment. Secrets that several
    factories share can live in one folder that each factory's folder imports;
    the folder's own secrets win over imported ones.
 2. Create a machine identity with Universal Auth, give it read access to the

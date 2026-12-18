@@ -186,6 +186,19 @@ impl Infisical {
         if res.status() == reqwest::StatusCode::UNAUTHORIZED {
             res = self.list(&path, true).await?;
         }
+        if res.status() == reqwest::StatusCode::NOT_FOUND {
+            let message = failure(res).await;
+            if is_missing_folder(&message) {
+                // A factory without a folder of its own has no secrets in
+                // Infisical, like an unset variable in the environment.
+                return Ok(self.remember(path, HashMap::new()).await);
+            }
+            bail!(
+                "Infisical could not list the secrets in {path} of environment `{}` of project {}: {message}",
+                self.config.environment,
+                self.config.project_id,
+            );
+        }
         if !res.status().is_success() {
             bail!(
                 "Infisical could not list the secrets in {path} of environment `{}` of project {}: {}",
@@ -198,7 +211,12 @@ impl Infisical {
             .json()
             .await
             .context("Infisical's list of secrets is not what ofrd expects")?;
-        let values = Arc::new(values(list, &path)?);
+        let values = values(list, &path)?;
+        Ok(self.remember(path, values).await)
+    }
+
+    async fn remember(&self, path: String, values: HashMap<String, String>) -> Arc<HashMap<String, String>> {
+        let values = Arc::new(values);
         self.folders.lock().await.insert(
             path,
             Folder {
@@ -206,7 +224,7 @@ impl Infisical {
                 values: values.clone(),
             },
         );
-        Ok(values)
+        values
     }
 
     async fn list(&self, path: &str, fresh_token: bool) -> anyhow::Result<reqwest::Response> {
@@ -259,6 +277,13 @@ fn values(list: List, path: &str) -> anyhow::Result<HashMap<String, String>> {
 }
 
 /// What a refused request said, for the error.
+/// Whether Infisical's 404 says the folder does not exist, as opposed to the
+/// project or the environment ("Folder with path '/x' in environment 'prod'
+/// was not found.").
+fn is_missing_folder(message: &str) -> bool {
+    message.contains("Folder with path")
+}
+
 async fn failure(res: reqwest::Response) -> String {
     let status = res.status();
     let message = res
@@ -344,7 +369,16 @@ mod tests {
             "/beta" => Json(json!({"secrets": [secret("TOKEN", "beta-token")]})).into_response(),
             "/hidden" => Json(json!({"secrets": [{"secretKey": "TOKEN", "secretValue": "<hidden-by-infisical>", "secretValueHidden": true}]}))
                 .into_response(),
-            _ => (StatusCode::NOT_FOUND, Json(json!({"message": "Folder not found"}))).into_response(),
+            "/gone-env" => (
+                StatusCode::NOT_FOUND,
+                Json(json!({"message": "Environment with slug 'prod' in project with ID p1 not found"})),
+            )
+                .into_response(),
+            path => (
+                StatusCode::NOT_FOUND,
+                Json(json!({"message": format!("Folder with path '{path}' in environment 'prod' was not found.")})),
+            )
+                .into_response(),
         }
     }
 
@@ -390,6 +424,14 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_factory_without_a_folder_has_no_secrets() {
+        let stub = Arc::new(Stub::default());
+        let i = Infisical::new(config(serve(stub.clone()).await, "secret")).unwrap();
+        assert_eq!(i.get("gamma", "TOKEN").await.unwrap(), None);
+        assert_eq!(i.source("gamma", "TOKEN").await.unwrap(), None);
+    }
+
+    #[tokio::test]
     async fn logs_in_again_when_the_token_is_refused() {
         let stub = Arc::new(Stub::default());
         let i = Infisical::new(config(serve(stub.clone()).await, "secret")).unwrap();
@@ -411,8 +453,8 @@ mod tests {
         );
 
         let i = Infisical::new(config(url, "secret")).unwrap();
-        let e = format!("{:#}", i.get("gamma", "TOKEN").await.unwrap_err());
-        assert!(e.contains("/gamma") && e.contains("Folder not found"), "{e}");
+        let e = format!("{:#}", i.get("gone-env", "TOKEN").await.unwrap_err());
+        assert!(e.contains("/gone-env") && e.contains("Environment with slug"), "{e}");
         let e = format!("{:#}", i.get("hidden", "TOKEN").await.unwrap_err());
         assert!(e.contains("may not read the value"), "{e}");
 

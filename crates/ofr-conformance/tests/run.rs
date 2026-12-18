@@ -2521,6 +2521,40 @@ async fn a_gate_is_answerable_after_a_restart() {
     ofrd.stop().await;
 }
 
+/// ofr's choice: no sandbox starts while Docker's disk is below the floor,
+/// and the refusal says how to see and free what holds it.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_sandbox_starts_below_the_free_disk_floor() {
+    if !docker_available().await {
+        return;
+    }
+    let dir = DataDir::new();
+    let runner = ofr_runner_docker::DockerRunner::connect(&dir.path().to_string_lossy())
+        .unwrap()
+        .with_min_free_disk(u64::MAX);
+    let spec: ofr_ofs::model::RunnerFile =
+        serde_json::from_value(serde_json::json!({"platform": {"linux": {"dockerImage": image()}}})).unwrap();
+    let request = ofr_core::SandboxRequest {
+        task: ofr_types::TaskId::new(),
+        run: ofr_types::RunId::new(),
+        runner: "default".into(),
+        spec,
+        shape: ofr_ofs::model::InstanceShape { vcpus: 1, memory_gb: 1 },
+        env: vec![],
+        mounts: vec![],
+        network: Default::default(),
+        registry_credentials: None,
+    };
+    let e = match ofr_core::Runner::create(&runner, request, &|_| {}).await {
+        Ok(_) => panic!("a sandbox started below the floor"),
+        Err(e) => e,
+    };
+    assert!(e.contains("not starting a sandbox"), "{e}");
+    assert!(e.contains("min_free_disk_gb"), "{e}");
+    assert!(e.contains("ofr ps --size"), "{e}");
+    assert_eq!(labelled_leftovers(dir.path()).await, (0, 0));
+}
+
 /// A task waiting at a gate sleeps when idle, as a conversation does (ofr's
 /// choice): its sandboxes stop but stay, and the answer wakes the stage's
 /// worker in the same session.
@@ -4095,6 +4129,11 @@ async fn an_idle_conversation_sleeps_then_ends() {
     let id = task.id.to_string();
     let label = format!("label=ofr.task={id}");
     let seen = next_turn(c, &task, 0).await;
+    let own = |list: Vec<ofr_types::SandboxView>| list.into_iter().filter(|s| s.task == task.id).collect::<Vec<_>>();
+    let awake = own(c.sandboxes().await.unwrap());
+    assert_eq!(awake.len(), 1, "{awake:#?}");
+    assert_eq!(awake[0].run, task.runs[0].id);
+    assert!(awake[0].size_bytes.is_some(), "{awake:#?}");
     let slept = until(
         c,
         &task,
@@ -4103,6 +4142,8 @@ async fn an_idle_conversation_sleeps_then_ends() {
     )
     .await;
     assert_eq!(containers_running(&label).await, 0, "the sandbox should be stopped");
+    let asleep = own(c.sandboxes().await.unwrap());
+    assert!(asleep.len() == 1 && !asleep[0].running, "{asleep:#?}");
     let all = tokio::process::Command::new("docker")
         .args(["ps", "-aq", "--filter", &label])
         .output()

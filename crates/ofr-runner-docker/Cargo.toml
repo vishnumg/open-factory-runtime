@@ -16,11 +16,12 @@ bytes.workspace = true
 futures.workspace = true
 ofr-core.workspace = true
 ofr-ofs.workspace = true
+ofr-types.workspace = true
+rustix.workspace = true
 serde_json.workspace = true
 tar.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
-ofr-types.workspace = true
 tempfile.workspace = true

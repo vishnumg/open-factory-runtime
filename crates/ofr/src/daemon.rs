@@ -477,7 +477,7 @@ fn delivery_line(d: &DeliveryView) -> String {
     format!("{when}\t{}\t{}\t{}\t{event}\t{what}", d.id, d.source, d.status)
 }
 
-pub async fn ps(ctx: &Ctx, all: bool, factory: Option<&str>, limit: usize) -> u8 {
+pub async fn ps(ctx: &Ctx, all: bool, factory: Option<&str>, limit: usize, size: bool) -> u8 {
     let client = match connect(ctx).await {
         Ok(c) => c,
         Err(e) => return ctx.fail(&e),
@@ -492,28 +492,90 @@ pub async fn ps(ctx: &Ctx, all: bool, factory: Option<&str>, limit: usize) -> u8
         before: None,
         limit: Some(limit),
     };
-    match client.tasks(&query).await {
-        Ok(list) if ctx.json => {
+    let list = match client.tasks(&query).await {
+        Ok(l) => l,
+        Err(e) => return ctx.api_fail(&e),
+    };
+    let sandboxes = if size {
+        match client.sandboxes().await {
+            Ok(s) => s,
+            Err(e) => return ctx.api_fail(&e),
+        }
+    } else {
+        vec![]
+    };
+    if ctx.json {
+        if size {
+            let out = serde_json::json!({"tasks": list, "sandboxes": sandboxes});
+            outln!("{}", out);
+        } else {
             outln!("{}", serde_json::to_string(&list).unwrap());
-            OK
         }
-        Ok(list) => {
-            if list.is_empty() {
-                outln!(
-                    "{}",
-                    if all {
-                        "no tasks"
-                    } else {
-                        "no unfinished tasks; `ofr ps -a` shows all"
-                    }
-                );
+        return OK;
+    }
+    if list.is_empty() {
+        outln!(
+            "{}",
+            if all {
+                "no tasks"
+            } else {
+                "no unfinished tasks; `ofr ps -a` shows all"
             }
-            for t in &list {
-                outln!("{}", task_line(t));
-            }
-            OK
+        );
+    }
+    for t in &list {
+        if size {
+            outln!("{}\t{}", task_line(t), sandbox_column(t.id, &sandboxes));
+        } else {
+            outln!("{}", task_line(t));
         }
-        Err(e) => ctx.api_fail(&e),
+    }
+    if size {
+        let total: u64 = sandboxes.iter().filter_map(|s| s.size_bytes).sum();
+        let shown: std::collections::HashSet<_> = list.iter().map(|t| t.id).collect();
+        let others = sandboxes.iter().filter(|s| !shown.contains(&s.task)).count();
+        let mut line = format!("{} sandboxes hold {}", sandboxes.len(), size_text(total));
+        if others > 0 {
+            line.push_str(&format!(", {others} of them for tasks not listed"));
+        }
+        outln!("{line}");
+    }
+    OK
+}
+
+/// `ofr ps --size`'s last column: the disk a task's sandboxes hold, and how
+/// many are awake.
+fn sandbox_column(task: ofr_types::TaskId, sandboxes: &[ofr_types::SandboxView]) -> String {
+    let own: Vec<_> = sandboxes.iter().filter(|s| s.task == task).collect();
+    if own.is_empty() {
+        return "no sandbox".into();
+    }
+    let bytes: u64 = own.iter().filter_map(|s| s.size_bytes).sum();
+    let awake = own.iter().filter(|s| s.running).count();
+    let state = match (awake, own.len()) {
+        (0, _) => "asleep".to_string(),
+        (a, n) if a == n => "awake".to_string(),
+        (a, n) => format!("{a} of {n} awake"),
+    };
+    format!(
+        "{} in {} ({state})",
+        size_text(bytes),
+        plural(own.len(), "sandbox", "sandboxes")
+    )
+}
+
+fn plural(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
+/// Bytes as `512 MB` or `12.5 GB`.
+fn size_text(bytes: u64) -> String {
+    const MB: f64 = 1024.0 * 1024.0;
+    let mb = bytes as f64 / MB;
+    if mb < 1024.0 {
+        format!("{mb:.0} MB")
+    } else {
+        format!("{:.1} GB", mb / 1024.0)
     }
 }
 
@@ -1288,6 +1350,29 @@ mod tests {
             has_blueprint,
             added_at: jiff::Timestamp::now(),
         }
+    }
+
+    #[test]
+    fn ps_size_sums_a_tasks_sandboxes_and_says_which_sleep() {
+        let task = ofr_types::TaskId::new();
+        let sandbox = |running, gb: u64| ofr_types::SandboxView {
+            id: "c".into(),
+            task,
+            run: ofr_types::RunId::new(),
+            running,
+            size_bytes: Some(gb * 1024 * 1024 * 1024),
+        };
+        assert_eq!(sandbox_column(task, &[]), "no sandbox");
+        assert_eq!(sandbox_column(task, &[sandbox(true, 2)]), "2.0 GB in 1 sandbox (awake)");
+        assert_eq!(
+            sandbox_column(task, &[sandbox(false, 6), sandbox(false, 1)]),
+            "7.0 GB in 2 sandboxes (asleep)"
+        );
+        assert_eq!(
+            sandbox_column(task, &[sandbox(true, 1), sandbox(false, 1)]),
+            "2.0 GB in 2 sandboxes (1 of 2 awake)"
+        );
+        assert_eq!(size_text(300 * 1024 * 1024), "300 MB");
     }
 
     #[test]

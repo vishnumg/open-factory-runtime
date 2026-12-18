@@ -50,6 +50,7 @@ pub fn router(rt: Runtime, system: SystemView) -> Router {
         .route("/v1/benchmark-runs", get(benchmark_runs))
         .route("/v1/benchmark-runs/{id}", get(benchmark_run))
         .route("/v1/benchmark-runs/{id}/cancel", post(cancel_benchmark))
+        .route("/v1/sandboxes", get(sandboxes))
         .route("/v1/tasks", get(tasks))
         .route("/v1/tasks/{id}", get(task).delete(cancel))
         .route("/v1/tasks/{id}/gates/{stage}/{gate}", post(answer_gate))
@@ -253,6 +254,10 @@ struct TasksQuery {
     /// Only tasks created before this one: a task id or a unique prefix.
     before: Option<String>,
     limit: Option<usize>,
+}
+
+async fn sandboxes(State(rt): State<Runtime>) -> ApiResult<Vec<ofr_types::SandboxView>> {
+    Ok(Json(rt.sandboxes().await?))
 }
 
 async fn tasks(State(rt): State<Runtime>, Query(q): Query<TasksQuery>) -> ApiResult<Vec<ofr_types::TaskView>> {

@@ -278,6 +278,11 @@ pub trait Runner: Send + Sync {
     /// Remove sandboxes an earlier ofrd left behind, except those in `keep`,
     /// which tasks being recovered still use.
     async fn cleanup(&self, keep: &[String]) -> anyhow::Result<()>;
+    /// This ofrd's sandboxes and the disk each holds. Runners that cannot
+    /// list them return none.
+    async fn sandboxes(&self) -> anyhow::Result<Vec<ofr_types::SandboxView>> {
+        Ok(vec![])
+    }
 }
 
 /// Options for a process in a sandbox.

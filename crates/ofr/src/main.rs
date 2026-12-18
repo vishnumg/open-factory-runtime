@@ -128,6 +128,11 @@ enum Command {
         /// How many to show.
         #[arg(short = 'n', long, default_value_t = 50)]
         limit: usize,
+        /// Add the disk each task's sandboxes hold, and whether they are
+        /// awake or asleep, like `docker ps --size`. Slower: Docker measures
+        /// every sandbox.
+        #[arg(short, long)]
+        size: bool,
     },
     /// Follow a task's activity, from the start, until it ends.
     Attach {
@@ -403,7 +408,12 @@ fn main() -> ExitCode {
                         };
                         daemon::run(&ctx, args).await
                     }
-                    Command::Ps { all, factory, limit } => daemon::ps(&ctx, *all, factory.as_deref(), *limit).await,
+                    Command::Ps {
+                        all,
+                        factory,
+                        limit,
+                        size,
+                    } => daemon::ps(&ctx, *all, factory.as_deref(), *limit, *size).await,
                     Command::Attach { task } => daemon::attach(&ctx, task).await,
                     Command::Cancel { task } => daemon::cancel(&ctx, task).await,
                     Command::Score { task, run, scorer } => {

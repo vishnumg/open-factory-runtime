@@ -32,6 +32,9 @@ pub async fn runtime(config: &Config) -> anyhow::Result<Runtime> {
     let store = ofr_store_sqlite::SqliteStore::open(&data.join("ofr.db"), &data.join("blobs"))?;
     let daemon_id = data.to_string_lossy().into_owned();
     let mut runner = ofr_runner_docker::DockerRunner::connect(&daemon_id)?;
+    if let Some(gb) = config.min_free_disk_gb {
+        runner = runner.with_min_free_disk(gb.saturating_mul(1024 * 1024 * 1024));
+    }
     if let Some(r) = &config.policy_subnets {
         runner = runner.with_subnets(ofr_runner_docker::subnets::range(r).map_err(|e| anyhow!("policy_subnets: {e}"))?);
     }

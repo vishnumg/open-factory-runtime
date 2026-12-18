@@ -66,6 +66,8 @@ pub struct DockerRunner {
     /// Held while a policy run's subnet is picked and its network created, so
     /// two runs starting together do not pick the same one.
     allocating: tokio::sync::Mutex<()>,
+    /// The free disk, in bytes, below which no new sandbox starts.
+    min_free_disk: u64,
 }
 
 impl DockerRunner {
@@ -79,7 +81,59 @@ impl DockerRunner {
             listeners: Listeners::default(),
             subnets: subnets::range(subnets::DEFAULT_RANGE).expect("the default range is valid"),
             allocating: tokio::sync::Mutex::new(()),
+            min_free_disk: DEFAULT_MIN_FREE_DISK,
         })
+    }
+
+    /// Refuse to start a sandbox while Docker's disk has less than `bytes`
+    /// free; 0 turns the check off.
+    pub fn with_min_free_disk(mut self, bytes: u64) -> Self {
+        self.min_free_disk = bytes;
+        self
+    }
+
+    /// Refuse a new sandbox when Docker's disk is below the floor, naming the
+    /// sandboxes that hold the most. A disk that cannot be read is let pass.
+    async fn check_free_disk(&self) -> Result<(), String> {
+        if self.min_free_disk == 0 {
+            return Ok(());
+        }
+        let root = match self.docker.info().await {
+            Ok(i) => i.docker_root_dir.unwrap_or_else(|| "/var/lib/docker".into()),
+            Err(e) => {
+                tracing::warn!(error = %e, "could not ask Docker where it keeps its data; not checking free disk");
+                return Ok(());
+            }
+        };
+        let Some(free) = free_bytes(Path::new(&root)) else {
+            return Ok(());
+        };
+        if free >= self.min_free_disk {
+            return Ok(());
+        }
+        let biggest = match self.sandboxes().await {
+            Ok(list) => {
+                let mut list = list;
+                list.sort_by_key(|s| std::cmp::Reverse(s.size_bytes));
+                list.iter()
+                    .take(3)
+                    .filter_map(|s| s.size_bytes.map(|b| format!("task {} ({})", s.task.short(), gb(b))))
+                    .collect::<Vec<_>>()
+            }
+            Err(_) => vec![],
+        };
+        Err(format!(
+            "not starting a sandbox: Docker's disk ({root}) has {} free, below the {} floor (`min_free_disk_gb` \
+             in ofrd.toml).{} See every sandbox's size with `ofr ps --size`, and end or cancel tasks you no \
+             longer need to remove theirs",
+            gb(free),
+            gb(self.min_free_disk),
+            if biggest.is_empty() {
+                String::new()
+            } else {
+                format!(" The largest sandboxes belong to {}.", biggest.join(", "))
+            }
+        ))
     }
 
     /// Take policy runs' subnets from `range` instead of the default.
@@ -329,6 +383,7 @@ impl Runner for DockerRunner {
             })?),
             None => None,
         };
+        self.check_free_disk().await?;
         self.ensure_image(&image, credentials, notice).await?;
 
         let mut labels = HashMap::from([
@@ -527,6 +582,32 @@ impl Runner for DockerRunner {
         }
     }
 
+    async fn sandboxes(&self) -> anyhow::Result<Vec<ofr_types::SandboxView>> {
+        let options = ListContainersOptions {
+            all: true,
+            size: true,
+            filters: Some(HashMap::from([(
+                "label".to_string(),
+                vec![format!("{DAEMON_LABEL}={}", self.daemon)],
+            )])),
+            ..Default::default()
+        };
+        let list = self.docker.list_containers(Some(options)).await?;
+        Ok(list
+            .into_iter()
+            .filter_map(|c| {
+                let labels = c.labels.unwrap_or_default();
+                Some(ofr_types::SandboxView {
+                    id: c.id?,
+                    task: labels.get("ofr.task")?.parse().ok()?,
+                    run: labels.get("ofr.run")?.parse().ok()?,
+                    running: c.state == Some(bollard::models::ContainerSummaryStateEnum::RUNNING),
+                    size_bytes: c.size_rw.and_then(|b| u64::try_from(b).ok()),
+                })
+            })
+            .collect())
+    }
+
     async fn cleanup(&self, keep: &[String]) -> anyhow::Result<()> {
         let options = ListContainersOptions {
             all: true,
@@ -586,6 +667,28 @@ impl Runner for DockerRunner {
         }
         Ok(())
     }
+}
+
+/// The floor ofrd keeps free on Docker's disk when ofrd.toml names none: 10 GB.
+pub const DEFAULT_MIN_FREE_DISK: u64 = 10 * GB;
+
+const GB: u64 = 1024 * 1024 * 1024;
+
+/// Bytes as gigabytes with one decimal, such as `12.5 GB`.
+pub fn gb(bytes: u64) -> String {
+    format!("{:.1} GB", bytes as f64 / GB as f64)
+}
+
+/// The bytes free to unprivileged users on the filesystem holding `path`.
+/// Docker's data dir is usually readable only by root, so the nearest
+/// ancestor ofrd can read stands in for it: the same filesystem, unless the
+/// data dir is a mount of its own. `None` when nothing can be read.
+fn free_bytes(path: &Path) -> Option<u64> {
+    path.ancestors().find_map(|p| {
+        rustix::fs::statvfs(p)
+            .ok()
+            .map(|s| s.f_bavail.saturating_mul(s.f_frsize))
+    })
 }
 
 /// Whether an ofr container or network belongs to an ofrd whose data dir no
@@ -889,6 +992,13 @@ impl Sandbox for DockerSandbox {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn free_disk_is_read_from_the_nearest_readable_ancestor() {
+        assert!(free_bytes(Path::new("/nonexistent/docker")).is_some_and(|b| b > 0));
+        assert_eq!(gb(DEFAULT_MIN_FREE_DISK), "10.0 GB");
+        assert_eq!(gb(3 * GB / 2), "1.5 GB");
+    }
 
     #[test]
     fn only_a_missing_data_dir_makes_an_orphan() {

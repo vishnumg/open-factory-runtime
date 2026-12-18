@@ -121,6 +121,9 @@ pub struct Config {
     /// The IPv4 range each run with a networkPolicy takes a /29 subnet
     /// from, skipping subnets already in use. Default: `10.213.0.0/16`.
     pub policy_subnets: Option<String>,
+    /// Gigabytes to keep free on Docker's disk: below it, no new sandbox
+    /// starts. Default: 10; 0 turns the check off.
+    pub min_free_disk_gb: Option<u64>,
     /// Where traces go. Off when absent, unless the standard
     /// `OTEL_EXPORTER_OTLP_*` variables are set.
     pub langfuse: Option<Langfuse>,
@@ -350,6 +353,7 @@ ingress_url = "https://ofr.example.com"
 conversation_sleep_minutes = 10
 conversation_end_days = 2
 policy_subnets = "10.99.0.0/20"
+min_free_disk_gb = 0
 
 [forges.github]
 token_secret = "OFR_CLONE_TOKEN"
@@ -384,6 +388,7 @@ path = "/{factory}"
         assert_eq!(Config::default().ingress_base_url(), None);
         assert!(Config::parse("ingress_url = \"https://x\"").is_err());
         assert_eq!(c.policy_subnets.as_deref(), Some("10.99.0.0/20"));
+        assert_eq!(c.min_free_disk_gb, Some(0));
         let e = Config::parse("policy_subnets = \"10.99.0.1/20\"")
             .unwrap_err()
             .to_string();

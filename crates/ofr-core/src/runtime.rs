@@ -979,6 +979,19 @@ impl Runtime {
     }
 
     /// Tasks that match `filter`, newest first, with their runs and questions.
+    /// Every sandbox of this ofrd, with the disk each holds, largest first.
+    pub async fn sandboxes(&self) -> Result<Vec<ofr_types::SandboxView>, RuntimeError> {
+        let mut list = self
+            .inner
+            .adapters
+            .runner
+            .sandboxes()
+            .await
+            .map_err(RuntimeError::Internal)?;
+        list.sort_by_key(|s| std::cmp::Reverse(s.size_bytes));
+        Ok(list)
+    }
+
     pub fn tasks(&self, filter: &TaskFilter) -> Result<Vec<TaskView>, RuntimeError> {
         if let Some(f) = &filter.factory {
             self.factory(f)?;

@@ -1586,6 +1586,7 @@ dependencies = [
  "ofr-store-sqlite",
  "ofr-types",
  "ofrd",
+ "rusqlite",
  "serde_json",
  "sha2",
  "tempfile",

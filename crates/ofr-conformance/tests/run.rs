@@ -3953,6 +3953,42 @@ async fn a_foreman_task_is_a_conversation() {
     ofrd.stop().await;
 }
 
+/// A message or End that ofrd cannot save, as on a full disk, fails and
+/// leaves the conversation waiting: it is not ended or cancelled by it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_save_leaves_a_conversation_waiting() {
+    if !docker_available().await {
+        return;
+    }
+    let ofrd = Ofrd::start(&[]).await;
+    let c = &ofrd.client;
+    let f = basic("", "description: helps");
+    let task = submit(c, f.path(), None, "say: hello").await;
+    let id = task.id.to_string();
+    let after = next_turn(c, &task, 0).await.last().unwrap().seq;
+
+    // Another connection holds the write lock, so ofrd's writes fail once
+    // its busy timeout passes.
+    let lock = rusqlite::Connection::open(ofrd.data.join("ofr.db")).unwrap();
+    lock.execute_batch("BEGIN EXCLUSIVE").unwrap();
+    assert!(c.end_task(&id, &EndTask::default()).await.is_err());
+    assert!(c.send_message(&id, &say("say: again")).await.is_err());
+    lock.execute_batch("ROLLBACK").unwrap();
+    drop(lock);
+
+    let waiting = c.task(&id).await.unwrap();
+    assert_eq!(waiting.state, RunState::Blocked);
+    assert!(waiting.questions.iter().any(|q| q.is_open()));
+    // It still takes a message, and End.
+    c.send_message(&id, &say("say: back")).await.unwrap();
+    let seen = next_turn(c, &task, after).await;
+    assert!(messages(&seen).contains(&"back".to_string()), "{seen:#?}");
+    c.end_task(&id, &EndTask::default()).await.unwrap();
+    let (done, activity) = finish(c, &task).await;
+    assert_eq!(done.state, RunState::Succeeded, "{activity:#?}");
+    ofrd.stop().await;
+}
+
 /// The foreman ends a conversation with `end_task`; End pressed while the
 /// foreman works ends it when the turn does.
 #[tokio::test(flavor = "multi_thread")]

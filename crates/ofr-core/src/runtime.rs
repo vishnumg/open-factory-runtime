@@ -788,7 +788,7 @@ impl Runtime {
             .iter()
             .find(|q| q.is_open() && q.kind != QuestionKind::Reply && q.stage == stage && q.gate.as_deref() == gate)
             .cloned();
-        let Some(mut q) = open else {
+        let Some(q) = open else {
             // 404 for what the blueprint lacks, 409 for what is not waiting.
             if let Ok(loaded) = self.loaded(&task.factory)
                 && let Some(bp) = loaded.factory.manifest().blueprint.as_ref()
@@ -818,10 +818,16 @@ impl Runtime {
                 id.short()
             )));
         };
-        q.answer = Some(answer.answer.trim().to_string());
-        q.answered_by = answer.by.filter(|b| !b.trim().is_empty());
-        q.answered_at = Some(Timestamp::now());
-        self.inner.adapters.store.put_question(&q)?;
+        let mut answered = q.clone();
+        answered.answer = Some(answer.answer.trim().to_string());
+        answered.answered_by = answer.by.filter(|b| !b.trim().is_empty());
+        answered.answered_at = Some(Timestamp::now());
+        // A failed save leaves the question waiting, not dropped.
+        if let Err(e) = self.inner.adapters.store.put_question(&answered) {
+            ctx.waiters.lock().unwrap().insert(q.id, waiter);
+            return Err(e.into());
+        }
+        let q = answered;
         emit(
             &self.inner,
             &ctx,
@@ -863,7 +869,11 @@ impl Runtime {
                 q.answer = Some(text.clone());
                 q.answered_by = by.clone();
                 q.answered_at = Some(Timestamp::now());
-                self.inner.adapters.store.put_question(&q)?;
+                // A failed save leaves the conversation waiting, not cancelled.
+                if let Err(e) = self.inner.adapters.store.put_question(&q) {
+                    ctx.waiters.lock().unwrap().insert(q.id, waiter);
+                    return Err(e.into());
+                }
                 emit(
                     &self.inner,
                     &ctx,
@@ -907,7 +917,12 @@ impl Runtime {
                 q.answer = Some(String::new());
                 q.answered_by = Some(by);
                 q.answered_at = Some(Timestamp::now());
-                self.inner.adapters.store.put_question(&q)?;
+                // A failed save leaves the conversation waiting, not cancelled.
+                if let Err(e) = self.inner.adapters.store.put_question(&q) {
+                    *ctx.end_requested.lock().unwrap() = None;
+                    ctx.waiters.lock().unwrap().insert(q.id, waiter);
+                    return Err(e.into());
+                }
                 let _ = waiter.send(q);
             }
             _ => *ctx.end_requested.lock().unwrap() = Some(Some(by)),

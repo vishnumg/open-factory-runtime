@@ -54,9 +54,11 @@ per host per run. It is a warning and does not change the run's state:
 [implementer] egress blocked: static.rust-lang.org (not in the run's networkPolicy)
 ```
 
-The program that made the request gets HTTP `403` with the line
-`ofr: egress to <host> is blocked by networkPolicy`. Add the host to
-`allowedHosts` and run the task again.
+The program that made the request gets HTTP `403` from the proxy. For HTTPS,
+which goes through a `CONNECT` tunnel, most tools show only that the tunnel was
+refused (curl: `CONNECT tunnel failed, response 403`). For plain HTTP the
+response body also says `ofr: egress to <host> is blocked by networkPolicy`.
+Add the host to `allowedHosts` and run the task again.
 
 ## How it is enforced
 

@@ -110,6 +110,11 @@ ofr answer 3f9c0a1b2d4e "approved"
 Add `--stage` and `--gate` when several gates are open. The answer records who
 gave it: your user name, or `--by NAME`, such as `--by "claude for vishnu"`.
 
+A task waiting for an answer sleeps like an idle conversation: after
+`conversation_sleep_minutes` (default 30) its sandboxes stop, the blueprint's
+driver included, and keep their files. The answer starts them again, and each
+worker resumes its session.
+
 When no edge's condition holds, the worker asks a question instead of guessing,
 and the run is `BLOCKED` until `ofr answer` replies.
 

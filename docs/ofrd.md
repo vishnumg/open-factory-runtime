@@ -38,6 +38,9 @@ api_cors_origins = ["http://localhost:5173"]
 conversation_sleep_minutes = 30
 conversation_end_days = 7
 
+policy_subnets = "10.213.0.0/16"
+min_free_disk_gb = 10
+
 [forges.github]
 token_secret = "GITHUB_TOKEN"
 
@@ -68,10 +71,26 @@ project_id = "cm..."
 
 | Key | Default | Description |
 | --- | --- | --- |
-| `conversation_sleep_minutes` | `30` | Minutes an idle conversation waits before its sandbox is stopped (kept, and started again by the next message), with the sandboxes of the task's finished runs |
+| `conversation_sleep_minutes` | `30` | Minutes an idle conversation, or a task waiting at a gate, waits before its sandboxes are stopped (kept, and started again by the next message or the answer) |
 | `conversation_end_days` | `7` | Days an idle conversation waits before it ends `SUCCEEDED` |
 
 Both must be at least 1.
+
+### Sandboxes
+
+| Key | Default | Description |
+| --- | --- | --- |
+| `policy_subnets` | `10.213.0.0/16` | The IPv4 range each run with a `networkPolicy` takes a /29 subnet from, skipping subnets already used by a Docker network or a host route. A /16 holds 8,192 runs. Pick a range your LAN and VPN do not use. |
+| `min_free_disk_gb` | `10` | Gigabytes to keep free on Docker's disk. Below it, no new sandbox starts and the run ends `ERROR`, naming the tasks whose sandboxes hold the most. `0` turns the check off. |
+
+A sleeping sandbox is stopped but keeps its files, such as a build's output,
+until its task ends. `ofr ps --size` shows the disk each task's sandboxes hold.
+While a task waits for a person, at a gate or in a conversation, its sandboxes
+sleep after `conversation_sleep_minutes`.
+
+On start, ofrd removes sandboxes and networks an earlier ofrd left behind,
+including those of any ofrd whose data dir no longer exists, such as a killed
+test run's.
 
 ### Forges
 

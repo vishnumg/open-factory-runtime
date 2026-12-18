@@ -62,7 +62,9 @@ The program that made the request gets HTTP `403` with the line
 
 The local Docker runner gives each policy run a Docker network of its own,
 created with Docker's `internal` flag, so the container has no route off the
-host. `ofrd` listens on that network's gateway with two things:
+host. Each network gets a /29 subnet from `policy_subnets` in ofrd.toml
+(default `10.213.0.0/16`, room for 8,192 runs), not one of Docker's default
+pools, which hold only 31. `ofrd` listens on that network's gateway with two things:
 
 - An HTTP proxy that checks each requested host against the policy. It tunnels
   HTTPS with `CONNECT` without decrypting it, forwards plain HTTP, and resolves

@@ -165,6 +165,11 @@ pub(crate) struct TaskCtx {
     journal_sandboxes: Mutex<Vec<String>>,
     /// Sandboxes of runs that have finished, which an idle conversation stops.
     finished_sandboxes: Mutex<Vec<String>>,
+    /// Sandboxes of open runs between turns that the task stopped while it
+    /// waited for a person, such as a blueprint's driver while a stage's
+    /// worker waits at a gate. A run's next turn starts its sandbox again.
+    /// Held while they are stopped, so no turn wakes one halfway.
+    asleep: tokio::sync::Mutex<HashSet<String>>,
     /// The sandbox of each run being opened, once created, so a run whose
     /// opening fails still has its sandbox stopped as finished.
     opening: Mutex<HashMap<RunId, String>>,
@@ -974,6 +979,19 @@ impl Runtime {
     }
 
     /// Tasks that match `filter`, newest first, with their runs and questions.
+    /// Every sandbox of this ofrd, with the disk each holds, largest first.
+    pub async fn sandboxes(&self) -> Result<Vec<ofr_types::SandboxView>, RuntimeError> {
+        let mut list = self
+            .inner
+            .adapters
+            .runner
+            .sandboxes()
+            .await
+            .map_err(RuntimeError::Internal)?;
+        list.sort_by_key(|s| std::cmp::Reverse(s.size_bytes));
+        Ok(list)
+    }
+
     pub fn tasks(&self, filter: &TaskFilter) -> Result<Vec<TaskView>, RuntimeError> {
         if let Some(f) = &filter.factory {
             self.factory(f)?;
@@ -1187,6 +1205,7 @@ fn new_ctx(
         replay: Mutex::new(None),
         journal_sandboxes: Mutex::new(vec![]),
         finished_sandboxes: Mutex::new(vec![]),
+        asleep: tokio::sync::Mutex::new(HashSet::new()),
         opening: Mutex::new(HashMap::new()),
         active: AtomicUsize::new(0),
         flow: Mutex::new(None),
@@ -1698,6 +1717,18 @@ impl Live {
     /// After a restart, before the session is resumed, its sandbox may still
     /// be running: it is stopped too.
     pub(crate) async fn sleep(&mut self, inner: &Inner, ctx: &TaskCtx) -> Option<String> {
+        let home = self.park(inner, ctx).await?;
+        if let Err(e) = inner.adapters.runner.stop(&home).await {
+            tracing::warn!(task = %ctx.id, error = %format!("{e:#}"), "could not stop a sandbox");
+        }
+        Some(home)
+    }
+
+    /// End the session, keeping it to resume on the next turn, and treat the
+    /// sandbox as one from the journal, so it is attached again (and started,
+    /// if stopped) before it is used. Returns the sandbox's id, or `None`
+    /// when the run has no session to resume.
+    async fn park(&mut self, inner: &Inner, ctx: &TaskCtx) -> Option<String> {
         let home = self.home.clone()?;
         match self.session.take() {
             Some(session) => {
@@ -1711,13 +1742,83 @@ impl Live {
             None if self.resume.is_some() => {}
             None => return None,
         }
-        if let Err(e) = inner.adapters.runner.stop(&home.sandbox).await {
-            tracing::warn!(task = %ctx.id, error = %format!("{e:#}"), "could not stop a sandbox");
-        }
         let id = home.sandbox.clone();
         self.resume = Some(home);
         Some(id)
     }
+
+    /// If the task stopped this run's sandbox while it waited for a person,
+    /// set the run up to resume: its next turn starts the sandbox again.
+    pub(crate) async fn wake(&mut self, inner: &Inner, ctx: &TaskCtx) {
+        let Some(home) = self.home.as_ref().map(|h| h.sandbox.clone()) else {
+            return;
+        };
+        let mut asleep = ctx.asleep.lock().await;
+        if asleep.remove(&home) {
+            self.park(inner, ctx).await;
+        }
+    }
+}
+
+/// A run waiting for a person has been idle long enough: its sandbox
+/// sleeps, with the sandboxes of the task's finished runs, and `notice` says
+/// so. After a restart the session was never resumed: its sandbox stops, but
+/// a sleep from before the restart is not announced again.
+pub(crate) async fn sleep_idle(inner: &Inner, ctx: &TaskCtx, live: &mut Live, notice: &str) {
+    let awake = live.awake();
+    let own = live.sleep(inner, ctx).await;
+    // The sandboxes of finished runs, such as a blueprint's stages, stop too.
+    let finished = stop_finished_sandboxes(inner, ctx).await;
+    // So do those of open runs between turns, such as the driver of the
+    // blueprint whose stage waits, unless a turn somewhere is under way.
+    let others = stop_waiting_sandboxes(inner, ctx).await;
+    if own.is_some() || finished > 0 || others > 0 {
+        tracing::info!(task = %ctx.id, sandbox = ?own, finished, others, "waiting for a person; its sandboxes sleep");
+    }
+    if awake {
+        emit(
+            inner,
+            ctx,
+            Some(live.run.id),
+            ActivityKind::Notice {
+                message: notice.to_string(),
+            },
+        );
+    }
+}
+
+/// Stop the sandboxes of the task's other open runs, which are between
+/// turns while the task waits for a person, and note them so each run's
+/// next turn starts its own again. Nothing is stopped while any turn or
+/// sandbox preparation is under way. Returns how many were stopped.
+async fn stop_waiting_sandboxes(inner: &Inner, ctx: &TaskCtx) -> usize {
+    let mut asleep = ctx.asleep.lock().await;
+    if ctx.active.load(Ordering::SeqCst) > 0 {
+        return 0;
+    }
+    let ids: Vec<String> = ctx
+        .sandboxes
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|s| s.id().to_string())
+        .filter(|id| !asleep.contains(id))
+        .collect();
+    let stops = ids.iter().map(|id| inner.adapters.runner.stop(id));
+    let results = futures::future::join_all(stops).await;
+    let mut stopped = 0;
+    for (id, r) in ids.into_iter().zip(results) {
+        match r {
+            Ok(()) => {
+                asleep.insert(id);
+                stopped += 1;
+            }
+            Err(e) => {
+                tracing::warn!(task = %ctx.id, sandbox = %id, error = %format!("{e:#}"), "could not stop a waiting run's sandbox")
+            }
+        }
+    }
+    stopped
 }
 
 /// Stop the sandboxes of the task's runs that have finished, as when a
@@ -1988,6 +2089,7 @@ pub(crate) async fn send(
 
 /// One turn in the run's session, resuming the session first after a restart.
 async fn turn(inner: &Arc<Inner>, ctx: &Arc<TaskCtx>, live: &mut Live, message: &str) -> Result<HarnessOutcome, Stop> {
+    live.wake(inner, ctx).await;
     if live.session.is_none()
         && let Some(r) = live.resume.take()
     {
@@ -2006,6 +2108,8 @@ pub(crate) async fn close_run(
     mut live: Live,
     outcome: Result<(), Stop>,
 ) -> RunView {
+    // Stopped while the task waited: read as one from the journal.
+    live.wake(inner, ctx).await;
     // Its sandbox is no longer needed until the task ends; an idle
     // conversation stops it. After a restart, so is a replayed run's.
     if let Some(home) = &live.home {
@@ -2221,14 +2325,31 @@ pub(crate) async fn ask(
     put_state(inner, ctx, &live.run);
     // Waiting for a person: whatever follows is live.
     ctx.go_live();
-    let answers = tokio::select! {
-        r = futures::future::join_all(waiting) => r,
-        _ = ctx.cancel.cancelled() => {
-            let mut w = ctx.waiters.lock().unwrap();
-            for q in &questions {
-                w.remove(&q.id);
+    // Like a conversation, a run waiting for answers sleeps when idle; the
+    // turn that takes the answers wakes it.
+    let mut waiting = futures::future::join_all(waiting);
+    let sleep_at = tokio::time::Instant::now() + inner.config.conversation_sleep;
+    let mut slept = false;
+    let answers = loop {
+        tokio::select! {
+            r = &mut waiting => break r,
+            _ = ctx.cancel.cancelled() => {
+                let mut w = ctx.waiters.lock().unwrap();
+                for q in &questions {
+                    w.remove(&q.id);
+                }
+                return Err(Stop::cancelled());
             }
-            return Err(Stop::cancelled());
+            _ = tokio::time::sleep_until(sleep_at), if !slept => {
+                slept = true;
+                sleep_idle(
+                    inner,
+                    ctx,
+                    live,
+                    "nobody has answered for a while, so the sandbox sleeps, with the finished runs' sandboxes; the answer wakes it",
+                )
+                .await;
+            }
         }
     };
     let mut got: Vec<QuestionView> = answers.into_iter().filter_map(Result::ok).collect();

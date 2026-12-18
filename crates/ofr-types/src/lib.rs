@@ -324,6 +324,22 @@ pub struct IdentityView {
     pub gcp_audience: Option<String>,
 }
 
+/// `GET /v1/sandboxes`: one run's sandbox and the disk it holds, like
+/// `docker ps --size`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SandboxView {
+    /// The runner's id for it, such as a container id.
+    pub id: String,
+    pub task: TaskId,
+    pub run: RunId,
+    /// Whether it is running; a sleeping sandbox is stopped but kept.
+    pub running: bool,
+    /// The disk its writable layer holds, in bytes, when the runner can say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_bytes: Option<u64>,
+}
+
 /// `GET /v1/system`: how this ofrd is reached from outside, for setup screens.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

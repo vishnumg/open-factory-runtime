@@ -94,11 +94,13 @@ run spec stays as the factory resolves it. An undeclared repository is refused.
 
 See [Running tasks](running-tasks.md) for blueprints, gates and conversations.
 
-### `ofr ps [-a] [--factory NAME] [-n N]`
+### `ofr ps [-a] [--factory NAME] [-n N] [-s]`
 
 Lists unfinished tasks (queued, in progress or blocked), newest first. `-a` lists
 every task, `--factory` limits the list to one factory, and `-n` sets how many to
-show (default 50).
+show (default 50). `-s` (`--size`) adds the disk each task's sandboxes hold and
+whether they are awake or asleep, then a total, like `docker ps --size`; it is
+slower because Docker measures every sandbox.
 
 ### `ofr attach TASK`
 

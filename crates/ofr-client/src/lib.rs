@@ -395,6 +395,11 @@ impl Client {
             .await
     }
 
+    /// `GET /v1/sandboxes`: every sandbox and the disk it holds, largest first.
+    pub async fn sandboxes(&self) -> Result<Vec<ofr_types::SandboxView>> {
+        self.call(Method::GET, "/v1/sandboxes", None).await
+    }
+
     /// `POST /v1/factories/{f}/tasks`: a manual trigger.
     pub async fn submit(&self, factory: &str, request: &SubmitTask) -> Result<TaskView> {
         self.call(

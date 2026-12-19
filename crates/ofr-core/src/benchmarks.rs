@@ -595,7 +595,9 @@ fn view(inner: &Inner, r: &Record) -> BenchmarkRunView {
 
 /// One configuration's row (Warp's rules): averages over finished trials, a
 /// missing score is not a zero, total cost includes failed trials and judging,
-/// and a scoring error is counted apart from a fail.
+/// and a scoring error is counted apart from a fail. Cost and time average
+/// only trials that succeeded: a trial that failed at once (a refused model,
+/// say) would otherwise look cheapest and fastest.
 fn summarize(configuration: &str, trials: Vec<&TrialView>) -> ConfigurationSummary {
     let finished: Vec<&&TrialView> = trials.iter().filter(|t| t.state.is_final()).collect();
     let judged: Vec<bool> = trials.iter().filter_map(|t| t.correct).collect();
@@ -628,12 +630,14 @@ fn summarize(configuration: &str, trials: Vec<&TrialView>) -> ConfigurationSumma
             }
         }
     }
-    let costs: Vec<f64> = finished.iter().filter_map(|t| t.cost_usd).collect();
-    let times: Vec<u64> = finished.iter().filter_map(|t| t.duration_ms).collect();
+    let succeeded: Vec<&&TrialView> = trials.iter().filter(|t| t.state == RunState::Succeeded).collect();
+    let costs: Vec<f64> = succeeded.iter().filter_map(|t| t.cost_usd).collect();
+    let times: Vec<u64> = succeeded.iter().filter_map(|t| t.duration_ms).collect();
     ConfigurationSummary {
         configuration: configuration.to_string(),
         trials: trials.len(),
         finished: finished.len(),
+        succeeded: succeeded.len(),
         correct: judged.iter().filter(|c| **c).count(),
         judged: judged.len(),
         scoring_errors,
@@ -644,5 +648,39 @@ fn summarize(configuration: &str, trials: Vec<&TrialView>) -> ConfigurationSumma
             .iter()
             .map(|t| t.cost_usd.unwrap_or(0.0) + t.judge_cost_usd.unwrap_or(0.0))
             .sum(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn trial(state: RunState, cost: f64, ms: u64) -> TrialView {
+        TrialView {
+            configuration: "c".into(),
+            task_slug: "t".into(),
+            title: "T".into(),
+            task: None,
+            state,
+            correct: None,
+            scores: vec![],
+            cost_usd: Some(cost),
+            judge_cost_usd: Some(0.01),
+            duration_ms: Some(ms),
+        }
+    }
+
+    #[test]
+    fn a_failed_trial_counts_in_total_cost_but_not_in_averages() {
+        let ok = trial(RunState::Succeeded, 0.02, 24_000);
+        let refused = trial(RunState::Failed, 0.0, 1_000);
+        let s = summarize("c", vec![&ok, &refused]);
+        assert_eq!((s.finished, s.succeeded), (2, 1));
+        assert_eq!(s.avg_cost_usd, Some(0.02));
+        assert_eq!(s.avg_duration_ms, Some(24_000));
+        assert!((s.total_cost_usd - 0.04).abs() < 1e-9);
+        // Only failed trials: no averages, so it is never cheapest or fastest.
+        let s = summarize("c", vec![&refused]);
+        assert_eq!((s.avg_cost_usd, s.avg_duration_ms), (None, None));
     }
 }

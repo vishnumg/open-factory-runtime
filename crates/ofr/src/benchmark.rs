@@ -344,6 +344,13 @@ fn warnings(run: &BenchmarkRunView) -> Vec<String> {
                 s.configuration, s.trials
             ));
         }
+        let unsuccessful = s.finished.saturating_sub(s.succeeded);
+        if unsuccessful > 0 {
+            out.push(format!(
+                "{}: {unsuccessful} of {} trials did not succeed; average cost and time leave them out",
+                s.configuration, s.trials
+            ));
+        }
         let unjudged = s.finished.saturating_sub(s.judged + s.scoring_errors);
         if run.state.is_final() && unjudged > 0 {
             out.push(format!(
@@ -361,8 +368,14 @@ fn warnings(run: &BenchmarkRunView) -> Vec<String> {
     out
 }
 
+/// Dollars to the cent, or to four places below a cent, so a cheap trial
+/// does not read as free.
 fn usd(x: f64) -> String {
-    format!("${x:.2}")
+    if x > 0.0 && x < 0.005 {
+        format!("${x:.4}")
+    } else {
+        format!("${x:.2}")
+    }
 }
 
 fn duration(ms: u64) -> String {
@@ -410,6 +423,7 @@ mod tests {
             configuration: name.into(),
             trials: judged,
             finished: judged,
+            succeeded: judged,
             correct,
             judged,
             scoring_errors: 0,
@@ -431,6 +445,9 @@ mod tests {
                 "fastest: haiku (30s a trial)".into(),
             ]
         );
+        assert_eq!(usd(0.0025), "$0.0025");
+        assert_eq!(usd(0.0), "$0.00");
+        assert_eq!(usd(1.5), "$1.50");
         // One configuration has nothing to compare against, and a tie
         // across all of them singles none out.
         assert!(highlights(&s[..1]).is_empty());

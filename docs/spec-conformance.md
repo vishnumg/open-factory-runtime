@@ -293,7 +293,8 @@ See [Evaluation](evaluation.md#benchmarks).
   stands and stays `BLOCKED`. Trials are never conversations.
 - **At most 2 trials at once** by default (`--parallel`). No repetitions; no
   automatic retries.
-- **Summaries follow Warp**: finished trials only, a missing score is not a
+- **Summaries follow Warp**: finished trials only (average cost and time:
+  succeeded trials only, ofr's choice), a missing score is not a
   zero, total cost includes failed trials and judging, scoring errors are
   counted apart.
 

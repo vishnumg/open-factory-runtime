@@ -123,11 +123,11 @@ configurations:
   - name: opus
     workers:
       - worker: implement
-        model: claude-opus-4-5
+        model: claude-opus-5-5
   - name: sonnet
     workers:
       - worker: implement
-        model: claude-sonnet-4-5
+        model: claude-sonnet-5-5
 tasks: [fix-typo]
 ```
 
@@ -207,7 +207,9 @@ fastest: sonnet (2m02s a trial)
 ```
 
 The summary follows Warp's rules: averages use finished trials only; a missing
-score is not a zero; total cost includes failed trials and judging; a scoring
+score is not a zero; average cost and time take only trials that succeeded, so
+a trial that failed at once (a model the login cannot use, say) never looks
+cheapest or fastest; total cost includes failed trials and judging; a scoring
 error is counted apart from a fail. `show` warns about trials that did not
 finish or have no correctness result. With `--trials` it also lists every
 trial with its task id.

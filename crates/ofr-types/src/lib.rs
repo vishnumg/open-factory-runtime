@@ -581,6 +581,10 @@ pub struct ConfigurationSummary {
     pub trials: usize,
     /// Trials whose task has ended.
     pub finished: usize,
+    /// Trials whose task ended SUCCEEDED: the only ones average cost and
+    /// time are taken over.
+    #[serde(default)]
+    pub succeeded: usize,
     /// Trials judged correct, and judged at all.
     pub correct: usize,
     pub judged: usize,

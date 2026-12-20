@@ -23,7 +23,8 @@ pub const GITHUB_WEBHOOK_SECRET: &str = "GITHUB_WEBHOOK_SECRET";
 
 /// The secret that verifies Slack's event deliveries (its app's signing
 /// secret), and the bot token ofr posts and looks names up with (ofr's
-/// choice). A factory with `slack` triggers declares both in `secrets`.
+/// choice). One Slack app serves every factory on an ofrd, so both are
+/// ofrd's own secrets ([`crate::OFRD_SECRETS`]), never a factory's.
 pub const SLACK_SIGNING_SECRET: &str = "SLACK_SIGNING_SECRET";
 pub const SLACK_BOT_TOKEN: &str = "SLACK_BOT_TOKEN";
 
@@ -373,21 +374,6 @@ pub fn check(f: &Factory) -> Vec<Diagnostic> {
                         .help(format!("add `integrations: [{{type: {p}}}]` to factory.yaml")),
                     );
                 }
-                for secret in [SLACK_SIGNING_SECRET, SLACK_BOT_TOKEN] {
-                    if !declared.iter().any(|s| s == secret) {
-                        out.push(
-                            f.error_at(
-                                &file,
-                                &at("/provider"),
-                                RULE,
-                                format!(
-                                    "ofr talks to Slack with the secret `{secret}`, which factory.yaml does not declare"
-                                ),
-                            )
-                            .help(format!("add `{secret}` to `secrets` in factory.yaml")),
-                        );
-                    }
-                }
             }
             if let Some(s) = &t.schedule
                 && let Err(m) = Cron::parse(&s.cron)
@@ -588,6 +574,69 @@ fn same_event(name: &str, ev: &Event) -> bool {
             (name, kind),
             ("message_im", Some("im")) | ("message_mpim", Some("mpim"))
         )
+}
+
+/// The channels a Slack trigger listens in, for telling whether two
+/// factories claim the same events (one app serves every factory).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Channels {
+    /// Every channel the app is in, or every one but some: either way it
+    /// may meet any other trigger.
+    Every,
+    /// Only these channel ids.
+    Only(std::collections::BTreeSet<String>),
+}
+
+/// What a Slack trigger (with its alias keys already looked up) claims: its
+/// kind of event and its channels. A mention is a channel message too (Slack
+/// sends both), so `app_mention` and `message_posted` are one kind, as are
+/// the direct-message events. `None`
+/// when it is not a Slack trigger, or names a channel that could not be
+/// looked up, so it never matches.
+pub fn slack_claim(t: &ofr_ofs::model::Trigger) -> Option<(&'static str, Channels)> {
+    if t.provider != "slack" {
+        return None;
+    }
+    let def = event_def(&t.provider, &t.event)?;
+    let event = match def.name {
+        "app_mention" | "message_posted" => "channel messages",
+        "message_dm" | "message_im" | "message_mpim" => "direct messages",
+        "reaction_added" => "reactions",
+        "member_joined_channel" => "members joining",
+        _ => return None,
+    };
+    let filter = t.filter.as_ref();
+    if filter.is_some_and(|f| f.contains_key("channels")) {
+        return None;
+    }
+    let ids = |v: Option<&Value>| -> Vec<String> {
+        v.and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|x| norm(x, false))
+            .collect()
+    };
+    let channels = match filter.and_then(|f| f.get("channel_ids")) {
+        None | Some(Value::Null) => Channels::Every,
+        Some(Value::Array(a)) if a.is_empty() => Channels::Every,
+        Some(v @ Value::Array(_)) => Channels::Only(ids(Some(v)).into_iter().collect()),
+        Some(Value::Object(o)) => match ids(o.get("in")) {
+            inc if inc.is_empty() => Channels::Every,
+            inc => Channels::Only(inc.into_iter().collect()),
+        },
+        Some(_) => return None,
+    };
+    Some((event, channels))
+}
+
+/// Whether two claims can both match one event.
+pub fn claims_overlap(a: &(&'static str, Channels), b: &(&'static str, Channels)) -> bool {
+    a.0 == b.0
+        && match (&a.1, &b.1) {
+            (Channels::Only(x), Channels::Only(y)) => !x.is_disjoint(y),
+            (Channels::Only(x), Channels::Every) | (Channels::Every, Channels::Only(x)) => !x.is_empty(),
+            (Channels::Every, Channels::Every) => true,
+        }
 }
 
 /// An emoji's name without colons or a skin tone: `:+1::skin-tone-2:` is `+1`.
@@ -1048,6 +1097,39 @@ mod tests {
     use super::*;
     use ofr_ofs::model::Trigger;
     use serde_json::json;
+
+    #[test]
+    fn slack_claims_overlap_by_kind_and_channel() {
+        let claim = |e, f| slack_claim(&trigger("slack", e, f)).unwrap();
+        let ofr = claim("app_mention", json!({"channel_ids": ["C1"]}));
+        assert!(claims_overlap(
+            &ofr,
+            &claim("message_posted", json!({"channel_ids": {"in": ["C1", "C2"]}}))
+        ));
+        assert!(claims_overlap(&ofr, &claim("app_mention", json!({}))), "every channel");
+        assert!(
+            claims_overlap(&ofr, &claim("app_mention", json!({"channel_ids": {"not_in": ["C1"]}}))),
+            "not_in is every channel but some"
+        );
+        assert!(!claims_overlap(
+            &ofr,
+            &claim("app_mention", json!({"channel_ids": ["C2"]}))
+        ));
+        assert!(!claims_overlap(
+            &ofr,
+            &claim("reaction_added", json!({"channel_ids": ["C1"]}))
+        ));
+        assert!(claims_overlap(
+            &claim("message_im", json!({})),
+            &claim("message_dm", json!({}))
+        ));
+        assert_eq!(
+            slack_claim(&trigger("slack", "app_mention", json!({"channels": ["nope"]}))),
+            None,
+            "a name not looked up never matches"
+        );
+        assert_eq!(slack_claim(&trigger("github", "push", json!({}))), None);
+    }
 
     fn trigger(provider: &str, event: &str, filter: Value) -> Trigger {
         Trigger {

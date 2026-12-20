@@ -55,8 +55,14 @@ pub struct Config {
 }
 
 impl Config {
-    /// The folder that holds `factory`'s secrets.
+    /// The folder that holds `factory`'s secrets. ofrd's own secrets (the
+    /// empty factory name, `ofr_core::OFRD_SECRETS`) are in the root, `/`,
+    /// when the path names the factory; otherwise every factory and ofrd
+    /// share the one folder.
     pub fn folder(&self, factory: &str) -> String {
+        if factory.is_empty() && self.path.contains(FACTORY_PLACEHOLDER) {
+            return "/".into();
+        }
         self.path.replace(FACTORY_PLACEHOLDER, factory)
     }
 }
@@ -322,6 +328,21 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
+
+    #[test]
+    fn ofrds_own_secrets_are_in_the_root_when_factories_have_folders() {
+        let config = |path: &str| Config {
+            url: DEFAULT_URL.into(),
+            project_id: "p".into(),
+            environment: "prod".into(),
+            path: path.into(),
+            client_id: "id".into(),
+            client_secret: "secret".into(),
+        };
+        assert_eq!(config("/{factory}").folder("ofr-dev"), "/ofr-dev");
+        assert_eq!(config("/{factory}").folder(""), "/");
+        assert_eq!(config("/shared").folder(""), "/shared");
+    }
 
     #[derive(Default)]
     struct Stub {

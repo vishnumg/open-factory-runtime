@@ -295,8 +295,11 @@ pub(crate) struct Inner {
     pub schedule_wake: tokio::sync::Notify,
     /// Serializes a delivery's duplicate check with its record.
     pub ingress_lock: tokio::sync::Mutex<()>,
-    /// Live tasks by the thread they started in: factory, channel, thread.
-    pub threads: Mutex<HashMap<(String, String, String), Vec<TaskId>>>,
+    /// Live tasks by the thread they started in: channel, thread. One Slack
+    /// app serves every factory, so a thread belongs to tasks of any factory.
+    pub threads: Mutex<HashMap<(String, String), Vec<TaskId>>>,
+    /// What ofrd has heard from the Slack app since it started.
+    pub(crate) slack_seen: Mutex<crate::automations::SlackSeen>,
     pub(crate) tasks: Mutex<HashMap<TaskId, Arc<TaskCtx>>>,
     /// Serializes record-then-broadcast so sequence order is broadcast order.
     activity_lock: Mutex<()>,
@@ -377,6 +380,7 @@ impl Runtime {
             schedule_wake: tokio::sync::Notify::new(),
             ingress_lock: tokio::sync::Mutex::new(()),
             threads: Mutex::new(HashMap::new()),
+            slack_seen: Mutex::default(),
             tasks: Mutex::new(HashMap::new()),
             activity_lock: Mutex::new(()),
             bus,
@@ -508,6 +512,18 @@ impl Runtime {
                 "a factory named `{}` is already added from {}",
                 manifest.name, existing.view.path
             )));
+        }
+        let conflicts = slack_conflicts(&manifest.name, &factory, &triggers, &factories);
+        if !conflicts.is_empty() {
+            drop(factories);
+            let _ = std::fs::remove_dir_all(&copy);
+            return Err(RuntimeError::Refused {
+                message: format!(
+                    "the factory at {} listens in Slack where another factory already does; one Slack app serves every factory, so each channel's events go to one factory",
+                    root.display()
+                ),
+                diagnostics: conflicts,
+            });
         }
         let added_at = added_at
             .or_else(|| factories.get(&manifest.name).map(|f| f.view.added_at))
@@ -1176,17 +1192,12 @@ fn new_ctx(
             &inner.adapters.integrations,
             inner.adapters.secrets.clone(),
             inner.adapters.store.clone(),
-            factory.view.name.clone(),
             id,
             t,
         )
     });
     if let Some(o) = &outbox {
-        let key = (
-            factory.view.name.clone(),
-            o.thread.channel.clone(),
-            o.thread.thread.clone(),
-        );
+        let key = (o.thread.channel.clone(), o.thread.thread.clone());
         inner.threads.lock().unwrap().entry(key).or_default().push(id);
     }
     Arc::new(TaskCtx {
@@ -1299,11 +1310,7 @@ fn spawn_flow(inner: &Arc<Inner>, ctx: Arc<TaskCtx>, root: RunView, entry: Optio
         crate::scoring::task_ended(&inner, &ctx, &finished);
         ctx.cancel.cancel();
         if let Some(o) = &ctx.outbox {
-            let key = (
-                ctx.factory.view.name.clone(),
-                o.thread.channel.clone(),
-                o.thread.thread.clone(),
-            );
+            let key = (o.thread.channel.clone(), o.thread.thread.clone());
             let mut threads = inner.threads.lock().unwrap();
             if let Some(ids) = threads.get_mut(&key) {
                 ids.retain(|id| *id != ctx.id);
@@ -3082,6 +3089,53 @@ fn expand(s: &str, secrets: &HashMap<String, String>) -> Result<String, String> 
     }
     out.push_str(rest);
     Ok(out)
+}
+
+/// Where a factory's enabled Slack triggers claim the same events as another
+/// factory's, one message per clash. One Slack app serves every factory, so
+/// an event in a channel must go to one factory only (ofr's choice).
+fn slack_conflicts(
+    name: &str,
+    factory: &ofr_ofs::Factory,
+    triggers: &HashMap<String, Vec<ofr_ofs::model::Trigger>>,
+    others: &HashMap<String, Arc<LoadedFactory>>,
+) -> Vec<String> {
+    fn claims<'a>(
+        f: &'a ofr_ofs::Factory,
+        triggers: &'a HashMap<String, Vec<ofr_ofs::model::Trigger>>,
+    ) -> impl Iterator<
+        Item = (
+            &'a String,
+            &'a ofr_ofs::model::Trigger,
+            (&'static str, crate::triggers::Channels),
+        ),
+    > {
+        f.automations
+            .iter()
+            .filter(|(_, a)| a.file.enabled)
+            .flat_map(move |(n, _)| triggers.get(n).into_iter().flatten().map(move |t| (n, t)))
+            .filter_map(|(n, t)| crate::triggers::slack_claim(t).map(|c| (n, t, c)))
+    }
+    let where_ = |c: &crate::triggers::Channels| match c {
+        crate::triggers::Channels::Every => "every channel".to_string(),
+        crate::triggers::Channels::Only(ids) => ids.iter().cloned().collect::<Vec<_>>().join(", "),
+    };
+    let mut out = vec![];
+    for (other_name, other) in others.iter().filter(|(n, _)| n.as_str() != name) {
+        for (mine, _, c) in claims(factory, triggers) {
+            for (theirs, _, d) in claims(&other.factory, &other.triggers) {
+                if crate::triggers::claims_overlap(&c, &d) {
+                    out.push(format!(
+                        "automations/{mine}: Slack {} in {} clash with factory `{other_name}`'s automation `{theirs}` ({}); give each factory its own channels",
+                        c.0,
+                        where_(&c.1),
+                        where_(&d.1),
+                    ));
+                }
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]

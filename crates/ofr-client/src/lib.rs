@@ -396,6 +396,11 @@ impl Client {
     }
 
     /// `GET /v1/sandboxes`: every sandbox and the disk it holds, largest first.
+    /// `GET /v1/slack`: the Slack app every factory shares.
+    pub async fn slack(&self) -> Result<ofr_types::SlackView> {
+        self.call(Method::GET, "/v1/slack", None).await
+    }
+
     pub async fn sandboxes(&self) -> Result<Vec<ofr_types::SandboxView>> {
         self.call(Method::GET, "/v1/sandboxes", None).await
     }

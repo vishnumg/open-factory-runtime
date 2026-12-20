@@ -165,11 +165,14 @@ a Slack thread, by a reply in that thread.
 
 ## Slack
 
-- Slack events are verified with the factory's `SLACK_SIGNING_SECRET` before
-  anything reads them.
-- `SLACK_BOT_TOKEN` is used only by `ofrd`, to post in a task's thread, react,
-  read the thread for the payload and resolve names. It is never given to a run
-  unless the factory also passes it to an agent.
+- One Slack app serves every factory. Its events are verified with `ofrd`'s
+  `SLACK_SIGNING_SECRET` before anything reads them.
+- `SLACK_BOT_TOKEN` is `ofrd`'s own secret, used only by `ofrd`, to post in a
+  task's thread, react, read the thread for the payload and resolve names. It is
+  never given to a run unless a factory also declares it and passes it to an agent.
+- The app can read every channel it is in, for every factory. A factory's
+  automations decide which events start its tasks, and two factories cannot
+  claim the same events in one channel.
 - Thread messages in the payload are untrusted, like any other payload.
 - Anyone who can post in a task's thread can answer its gates; the Slack user id is
   recorded. Keep factories with consequential gates in channels whose members you

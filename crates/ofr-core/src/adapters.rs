@@ -137,6 +137,12 @@ impl ActivityFilter {
     }
 }
 
+/// The factory name under which a [`Secrets`] store holds ofrd's own
+/// secrets, the ones no factory owns, such as the Slack app's credentials
+/// (one app serves every factory, ofr's choice). The empty name: a store that
+/// keeps a folder per factory reads these from its root.
+pub const OFRD_SECRETS: &str = "";
+
 /// Secret values by name, read for one factory's runs. Factory files hold
 /// names only (§5.1). ofr only reads secrets: their values are set and kept in
 /// the store the adapter reads, such as ofrd's environment or a secret manager,

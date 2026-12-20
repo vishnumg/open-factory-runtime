@@ -190,10 +190,16 @@ and §5.6 are silent:
 The spec names `integrations` and leaves Slack's events to the runtime (§5.4);
 ofr follows Warp's Slack integration where the spec is silent:
 
-- Slack's Events API reaches the ingress at `/hooks/<factory>/integrations/slack`,
-  which answers 404 unless `factory.yaml` has `integrations: [{type: slack}]`.
+- One Slack app serves every factory (ofr's choice: the spec is silent, and
+  Warp's app per factory relies on Warp creating apps for you). Its Events API
+  reaches the ingress at `/hooks/slack`, and events are offered to the factories
+  whose `factory.yaml` has `integrations: [{type: slack}]`.
+- A reply in a task's thread goes to that task. Other events go to the
+  automations that match; two factories cannot claim the same events in one
+  channel, so the channel decides the factory. Events that reach no task and
+  match no automation are dropped.
 - `slack` is one more signature scheme (Slack's `v0`, timestamps within five
-  minutes), verified with the factory's `SLACK_SIGNING_SECRET`. Slack's retries
+  minutes), verified with `ofrd`'s own `SLACK_SIGNING_SECRET`. Slack's retries
   share an `event_id`, which is the delivery's identity. Slack's URL check is
   answered.
 - Mentions start work only through automations; there is no hidden default.

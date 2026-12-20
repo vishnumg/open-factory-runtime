@@ -129,8 +129,12 @@ provider identity federation used by worker runs"); these choices follow Warp:
 - Skills go to the agent user's `~/.claude/skills`, so a checkout is left
   untouched.
 - `--repo` and `SubmitTask.repos` implement §5.1's "requested at launch": they
-  prepare declared repositories, such as `deferred` ones, for every run of the
-  task. An undeclared repository is refused.
+  prepare repositories for every run of the task. §5.1 requires only
+  `requiredRepos` to be declared, so ofr also accepts a repository factory.yaml
+  does not declare, on one of its `codeForges` (the forge prefix may be left out
+  when there is one). A general factory can then keep `repositories: []` and let
+  each task name its project; the forge's token bounds what a run can reach. A
+  repository on a forge `codeForges` does not list is refused.
 
 ## Blueprints
 

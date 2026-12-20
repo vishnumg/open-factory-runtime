@@ -426,15 +426,16 @@ pub struct FactoryConfig {
 }
 
 /// `POST /v1/factories/{f}/tasks`: a manual trigger, a target and a prompt,
-/// plus any deferred repositories requested at launch (§5.1).
+/// plus any repositories requested at launch (§5.1).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SubmitTask {
     #[serde(flatten)]
     pub target: Target,
     pub prompt: String,
-    /// Repositories declared in factory.yaml to prepare for every run of the
-    /// task, in addition to its run spec's, in the shape of `requiredRepos`.
+    /// Repositories to prepare for every run of the task, in addition to its
+    /// run spec's, in the shape of `requiredRepos`: declared ones, or any on
+    /// one of the factory's `codeForges`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub repos: Vec<RepoRequest>,
 }

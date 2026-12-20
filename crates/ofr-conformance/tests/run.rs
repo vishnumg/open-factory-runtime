@@ -1417,12 +1417,44 @@ async fn repositories_are_checked_out_before_setup() {
     assert_eq!(task.state, RunState::Succeeded, "{activity:#?}");
     assert_eq!(checkouts(&activity).len(), 2);
     assert!(messages(&activity).contains(&"docs readme\n".to_string()));
-    // One factory.yaml does not declare is refused before the task starts.
+    // One on a forge factory.yaml does not list is refused before the task starts.
     let refused = ofrd
         .client
-        .submit(&f2.name, &launch(vec!["acme/other".parse().unwrap()]))
+        .submit(&f2.name, &launch(vec!["github:acme/other".parse().unwrap()]))
         .await;
-    assert!(format!("{:?}", refused.unwrap_err()).contains("not declared in factory.yaml"));
+    assert!(format!("{:?}", refused.unwrap_err()).contains("does not list"));
+
+    // A general factory declares none: a task names its repository at launch.
+    let general = factory(&[
+        (
+            "factory.yaml",
+            "schemaVersion: \"0.1\"\nname: general\ncodeForges: [stub]\nrepositories: []\n\
+             workerDefaults:\n  model: stub-model\n  runner: box\n"
+                .to_string(),
+        ),
+        (
+            "runners/box.yaml",
+            format!("platform:\n  os: linux\n  linux:\n    dockerImage: {image}\n"),
+        ),
+        ("workers/foreman/worker.md", worker("workerRole: foreman", "Foreman.")),
+        ("workers/helper/worker.md", worker("description: helps", "Helper.")),
+    ]);
+    let g = ofrd
+        .client
+        .add_factory(&general.path().to_string_lossy())
+        .await
+        .unwrap();
+    let task = ofrd
+        .client
+        .submit(&g.name, &launch(vec!["acme/docs".parse().unwrap()]))
+        .await
+        .unwrap();
+    let (task, activity) = finish(&ofrd.client, &task).await;
+    assert_eq!(task.state, RunState::Succeeded, "{activity:#?}");
+    assert_eq!(
+        checkouts(&activity),
+        [("acme/docs".to_string(), "/workspace/docs".to_string())]
+    );
 
     // The checkout belongs to the agent, who can commit in it.
     let task = submit(&ofrd.client, f.path(), Some("helper"), "file: /workspace/app/.git/HEAD").await;

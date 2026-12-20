@@ -200,9 +200,13 @@ impl Factory {
         }
     }
 
-    /// A repository requested at launch (§5.1), checked the way `requiredRepos`
-    /// entries are: it must be declared in factory.yaml, and `code_forge` must
-    /// be given when the same owner/name is on several forges.
+    /// A repository requested at launch (§5.1). A declared one resolves as
+    /// `requiredRepos` entries do: `code_forge` must be given when the same
+    /// owner/name is on several forges. §5.1 requires only `requiredRepos` to be
+    /// declared, so an undeclared one is accepted on one of the factory's
+    /// `codeForges` (ofr's choice): a general factory need not list the
+    /// repositories its tasks work on, and the forge's token bounds what a run
+    /// can reach. `code_forge` may be left out when `codeForges` has one entry.
     pub fn launch_repo(&self, owner: &str, name: &str, code_forge: Option<&str>) -> Result<ResolvedRepo, String> {
         let m = self.manifest();
         let matches: Vec<&Repository> = m
@@ -220,9 +224,35 @@ impl Factory {
                 name: r.name.clone(),
                 code_forge: effective_forge(m, r),
             }),
-            [] => Err(format!(
-                "repository `{owner}/{name}` is not declared in factory.yaml (§5.1)"
-            )),
+            [] => {
+                let forge = match (code_forge, m.code_forges.as_slice()) {
+                    (_, []) => {
+                        return Err(format!(
+                            "repository `{owner}/{name}` cannot be prepared: factory.yaml lists no codeForges (§5.1)"
+                        ));
+                    }
+                    (Some(f), forges) if forges.iter().any(|x| x == f) => f.to_string(),
+                    (Some(f), forges) => {
+                        return Err(format!(
+                            "repository `{f}:{owner}/{name}` is on a code forge factory.yaml does not list; codeForges: {}",
+                            forges.join(", ")
+                        ));
+                    }
+                    (None, [f]) => f.clone(),
+                    (None, forges) => {
+                        return Err(format!(
+                            "name the code forge of `{owner}/{name}`, such as `{}:{owner}/{name}`; codeForges: {}",
+                            forges[0],
+                            forges.join(", ")
+                        ));
+                    }
+                };
+                Ok(ResolvedRepo {
+                    owner: owner.to_string(),
+                    name: name.to_string(),
+                    code_forge: Some(forge),
+                })
+            }
             _ => Err(format!(
                 "repository `{owner}/{name}` is on several forges; name one, such as `github:{owner}/{name}` (§5.1)"
             )),
@@ -788,5 +818,76 @@ mod tests {
         assert_eq!(parse_model("codex:gpt-5"), (Some("codex"), "gpt-5"));
         assert_eq!(parse_model("custom:my-model"), (None, "custom:my-model"));
         assert_eq!(parse_model("codex:"), (None, "codex:"));
+    }
+
+    fn factory_with(forges: &str, repos: &str) -> Factory {
+        let dir = std::env::temp_dir().join(format!(
+            "ofr-launch-repo-{}-{}",
+            std::process::id(),
+            forges.len() * 100 + repos.len()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("workers/foreman")).unwrap();
+        std::fs::write(
+            dir.join("factory.yaml"),
+            format!(
+                "schemaVersion: \"0.1\"\nname: t\ncodeForges: {forges}\nrepositories: {repos}\n\
+                 workerDefaults:\n  model: claude-sonnet-5-5\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("workers/foreman/worker.md"),
+            "---\nworkerRole: foreman\ndescription: f\n---\nForeman.\n",
+        )
+        .unwrap();
+        let report = crate::load(&dir).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        report.factory.unwrap_or_else(|| panic!("{:?}", report.diagnostics))
+    }
+
+    fn repo(owner: &str, name: &str, forge: &str) -> ResolvedRepo {
+        ResolvedRepo {
+            owner: owner.into(),
+            name: name.into(),
+            code_forge: Some(forge.into()),
+        }
+    }
+
+    #[test]
+    fn launch_repos_need_not_be_declared() {
+        // A general factory lists no repositories; a task names its own.
+        let f = factory_with("[github]", "[]");
+        assert_eq!(f.launch_repo("acme", "app", None), Ok(repo("acme", "app", "github")));
+        assert_eq!(
+            f.launch_repo("acme", "app", Some("github")),
+            Ok(repo("acme", "app", "github"))
+        );
+        let e = f.launch_repo("acme", "app", Some("gitlab")).unwrap_err();
+        assert!(e.contains("does not list"), "{e}");
+
+        // With several forges, an undeclared one must name its forge.
+        let f = factory_with("[github, gitlab]", "[]");
+        let e = f.launch_repo("acme", "app", None).unwrap_err();
+        assert!(e.contains("name the code forge"), "{e}");
+        assert_eq!(
+            f.launch_repo("acme", "app", Some("gitlab")),
+            Ok(repo("acme", "app", "gitlab"))
+        );
+
+        // A declared one still resolves to its own forge.
+        let f = factory_with(
+            "[github, gitlab]",
+            "[{owner: acme, name: app, codeForge: gitlab, deferred: true}]",
+        );
+        assert_eq!(f.launch_repo("acme", "app", None), Ok(repo("acme", "app", "gitlab")));
+
+        // No forge at all: nothing can be prepared.
+        let f = factory_with("[]", "[]");
+        assert!(
+            f.launch_repo("acme", "app", None)
+                .unwrap_err()
+                .contains("no codeForges")
+        );
     }
 }

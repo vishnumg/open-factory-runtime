@@ -622,7 +622,8 @@ impl Runtime {
         if request.prompt.trim().is_empty() {
             return Err(RuntimeError::Invalid("the prompt is empty".into()));
         }
-        // Repositories requested at launch must be declared in factory.yaml (§5.1).
+        // Repositories requested at launch (§5.1): declared ones, or any on one of
+        // the factory's codeForges.
         let mut launch_repos = Vec::new();
         for r in &request.repos {
             let repo = f

@@ -764,7 +764,7 @@ pub struct DeliveryView {
     /// ofr's id for the delivery.
     pub id: String,
     pub factory: String,
-    /// Where it arrived: `webhooks/<name>`, `forges/github` or `integrations/slack`.
+    /// Where it arrived: `webhooks/<name>`, `forges/github` or `slack`.
     pub source: String,
     pub received_at: Timestamp,
     /// The sender's delivery id, or a hash of the body; duplicates share it.
@@ -783,6 +783,54 @@ pub struct DeliveryView {
     /// The tasks it started, one per matching automation.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub started: Vec<StartedTask>,
+}
+
+/// `GET /v1/slack`: the one Slack app every factory on this ofrd shares
+/// (ofr's choice), and which factory listens where.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SlackView {
+    /// Where Slack sends events, relative to the ingress URL: `/hooks/slack`.
+    pub path: String,
+    /// The app's signing secret and bot token: ofrd's own secrets.
+    pub secrets: Vec<SecretStatus>,
+    /// When ofrd last answered Slack's URL check, since it started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url_checked_at: Option<Timestamp>,
+    /// When ofrd last took a verified event, since it started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_event_at: Option<Timestamp>,
+    /// The last delivery ofrd refused, and why, since it started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_refusal: Option<SlackRefusal>,
+    /// Every enabled Slack trigger, by factory and automation.
+    pub listeners: Vec<SlackListener>,
+}
+
+/// A Slack delivery ofrd refused.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SlackRefusal {
+    pub at: Timestamp,
+    pub status: u16,
+    pub reason: String,
+}
+
+/// One factory's Slack trigger: what starts its tasks, and where.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SlackListener {
+    pub factory: String,
+    pub automation: String,
+    /// The trigger's event, such as `app_mention`.
+    pub event: String,
+    /// The channels it names (`channels` and `channel_ids`, as written);
+    /// empty when it listens in every channel the app is in.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub channels: Vec<String>,
+    /// Channels it leaves out (`channel_ids: {not_in: [...]}`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub except: Vec<String>,
 }
 
 /// A task an event started.

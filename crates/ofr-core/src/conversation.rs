@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use ofr_types::{ActivityKind, Answer, QuestionKind, RunState, SendMessage, TaskId, ThreadRef};
 use tokio::sync::mpsc;
 
-use crate::adapters::{Integration, Secrets, Store};
+use crate::adapters::{Integration, OFRD_SECRETS, Secrets, Store};
 use crate::runtime::Runtime;
 use crate::triggers::{self, Reply};
 
@@ -51,7 +51,6 @@ impl Outbox {
         integrations: &HashMap<String, Arc<dyn Integration>>,
         secrets: Arc<dyn Secrets>,
         store: Arc<dyn Store>,
-        factory: String,
         task: TaskId,
         thread: ThreadRef,
     ) -> Option<Self> {
@@ -61,7 +60,7 @@ impl Outbox {
         let at = thread.clone();
         tokio::spawn(async move {
             while let Some(out) = rx.recv().await {
-                let Some(token) = crate::adapters::secret_or_none(secrets.as_ref(), &factory, secret).await else {
+                let Some(token) = crate::adapters::secret_or_none(secrets.as_ref(), OFRD_SECRETS, secret).await else {
                     tracing::warn!(task = %task, secret, "cannot post to the task's thread: the secret has no value");
                     continue;
                 };
@@ -212,10 +211,11 @@ fn without_mentions(text: &str) -> &str {
 impl Runtime {
     /// Take a reply in a thread as the answer to an open question of a task
     /// that started there, or else as the next message of a conversation
-    /// there. `None` when no task in the thread takes it, so the reply is an
-    /// ordinary event; otherwise what happened.
-    pub(crate) fn answer_from_thread(&self, factory: &str, thread: &ThreadRef, reply: &Reply) -> Option<String> {
-        let key = (factory.to_string(), thread.channel.clone(), thread.thread.clone());
+    /// there, whichever factory the task is in. `None` when no task in the
+    /// thread takes it, so the reply is an ordinary event; otherwise the
+    /// task's factory and what happened.
+    pub(crate) fn answer_from_thread(&self, thread: &ThreadRef, reply: &Reply) -> Option<(String, String)> {
+        let key = (thread.channel.clone(), thread.thread.clone());
         let ids = self
             .inner
             .threads
@@ -224,6 +224,15 @@ impl Runtime {
             .get(&key)
             .cloned()
             .unwrap_or_default();
+        let factory = ids
+            .iter()
+            .find_map(|id| self.inner.task_ctx(*id))
+            .map(|ctx| ctx.factory.view.name.clone())?;
+        let note = self.answer_tasks(ids, reply)?;
+        Some((factory, note))
+    }
+
+    fn answer_tasks(&self, ids: Vec<TaskId>, reply: &Reply) -> Option<String> {
         let mut open = vec![];
         let mut outbox = None;
         let mut chat = None;

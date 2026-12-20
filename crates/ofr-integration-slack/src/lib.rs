@@ -1,6 +1,6 @@
 //! ofr-integration-slack: the `slack` integration, over Slack's Web API.
 //!
-//! Slack's events reach ofrd through its ingress (`/hooks/<factory>/integrations/slack`),
+//! Slack's events reach ofrd through its ingress (`/hooks/slack`, one app for every factory),
 //! where core verifies and maps them. This adapter is the other direction: it
 //! posts in the thread a task started in, reacts to messages, reads a
 //! thread's messages for the event payload, and looks up the channel and user

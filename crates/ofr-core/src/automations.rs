@@ -9,9 +9,10 @@ use ofr_types::{
     AutomationView, DeliveryOutcome, DeliveryView, FireAutomation, StartedTask, Target, TaskView, TriggerSummary,
     TriggerView,
 };
+use ofr_types::{SecretRole, SecretStatus, SlackListener, SlackRefusal, SlackView};
 use serde_json::{Value, json};
 
-use crate::adapters::Lookup;
+use crate::adapters::{Lookup, OFRD_SECRETS};
 use crate::ingress::{self, Headers, MAX_BODY};
 use crate::runtime::{EVENT_PAYLOAD, Inner, LoadedFactory, Runtime, RuntimeError, Start};
 use crate::triggers::{self, Cron, Event, GITHUB_WEBHOOK_SECRET, SLACK_BOT_TOKEN, SLACK_SIGNING_SECRET};
@@ -26,6 +27,14 @@ pub struct ScheduleState {
     pub next: Timestamp,
 }
 
+/// What ofrd has heard from the Slack app since it started.
+#[derive(Default)]
+pub(crate) struct SlackSeen {
+    pub url_checked_at: Option<Timestamp>,
+    pub last_event_at: Option<Timestamp>,
+    pub last_refusal: Option<SlackRefusal>,
+}
+
 /// Where deliveries arrive.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Source {
@@ -34,7 +43,8 @@ pub enum Source {
     /// GitHub's webhook deliveries, for `provider: github` triggers.
     GitHub,
     /// Slack's Events API, for `provider: slack` triggers and replies in the
-    /// threads tasks started in.
+    /// threads tasks started in. One app serves every factory, so it has one
+    /// path, `/hooks/slack`, and no factory of its own.
     Slack,
 }
 
@@ -43,13 +53,14 @@ impl Source {
         match self {
             Self::Webhook(n) => format!("webhooks/{n}"),
             Self::GitHub => "forges/github".into(),
-            Self::Slack => "integrations/slack".into(),
+            Self::Slack => "slack".into(),
         }
     }
 }
 
 /// One delivery to the ingress, as ofrd's HTTP listener received it.
 pub struct IngressRequest {
+    /// The factory in the path; empty for Slack, whose one app serves all.
     pub factory: String,
     pub source: Source,
     /// The token in the URL, for `authMode: url-token`.
@@ -68,8 +79,14 @@ pub struct IngressResponse {
 
 /// The ingress path for a source, relative to ofrd's ingress listener.
 pub fn ingress_path(factory: &str, source: &Source) -> String {
-    format!("/hooks/{factory}/{}", source.label())
+    match source {
+        Source::Slack => SLACK_PATH.into(),
+        _ => format!("/hooks/{factory}/{}", source.label()),
+    }
 }
+
+/// Where Slack sends events: one path for the one app every factory shares.
+pub const SLACK_PATH: &str = "/hooks/slack";
 
 fn target_of(a: &ofr_ofs::Automation) -> Target {
     Target {
@@ -245,6 +262,9 @@ impl Runtime {
     /// duplicates, match it against the factory's automations and record it.
     /// Unknown and disabled webhooks answer 404 and are not recorded.
     pub async fn receive(&self, req: IngressRequest) -> IngressResponse {
+        if req.source == Source::Slack {
+            return self.receive_slack(req).await;
+        }
         let not_found = IngressResponse {
             status: 404,
             body: json!({"error": "no such webhook"}),
@@ -273,15 +293,9 @@ impl Runtime {
                 }
                 (GITHUB_WEBHOOK_SECRET.to_string(), Some("github".to_string()), None)
             }
-            Source::Slack => {
-                if !f.manifest().integrations.iter().any(|i| i.kind == "slack") {
-                    return not_found;
-                }
-                (SLACK_SIGNING_SECRET.to_string(), Some("slack".to_string()), None)
-            }
+            Source::Slack => return not_found,
         };
-        // Slack wants 200 (and retries anything slower than three seconds).
-        let ok = if req.source == Source::Slack { 200 } else { 202 };
+        let ok = 202;
         let mut d = DeliveryView {
             id: uuid::Uuid::new_v4().simple().to_string()[..12].to_string(),
             factory: req.factory.clone(),
@@ -328,7 +342,7 @@ impl Runtime {
                 &req.body,
             ),
             (Source::GitHub, _) => ingress::verify("github", &secret, &headers, &req.body),
-            (Source::Slack, _) => ingress::verify("slack", &secret, &headers, &req.body),
+            (Source::Slack, _) => return not_found,
         };
         if let Err(why) = auth {
             return refuse(d, 401, why);
@@ -337,17 +351,6 @@ impl Runtime {
             Ok(v) => v,
             Err(e) => return refuse(d, 400, format!("the body is not JSON: {e}")),
         };
-        // Slack checks the URL with a signed challenge before it sends events.
-        if req.source == Source::Slack && payload["type"].as_str() == Some("url_verification") {
-            d.outcome = DeliveryOutcome::Accepted;
-            d.status = 200;
-            d.note = Some("Slack's URL check".into());
-            self.record(&d);
-            return IngressResponse {
-                status: 200,
-                body: json!({"challenge": payload["challenge"]}),
-            };
-        }
         let _one_at_a_time = self.inner.ingress_lock.lock().await;
         let seen = self
             .inner
@@ -384,29 +387,7 @@ impl Runtime {
                 payload,
                 thread: None,
             }),
-            Source::Slack => {
-                let se = triggers::slack_event(&payload);
-                d.provider = Some("slack".into());
-                d.event = se.event.as_ref().map(|e| e.event.clone());
-                if se.own {
-                    d.note = Some("the app's own post or reaction".into());
-                    return accepted(&d);
-                }
-                // A reply in a thread where a task waits for an answer is that answer.
-                if let (Some(reply), Some(thread)) = (&se.reply, se.event.as_ref().and_then(|e| e.thread.as_ref()))
-                    && let Some(note) = self.answer_from_thread(&req.factory, thread, reply)
-                {
-                    d.note = Some(note);
-                    return accepted(&d);
-                }
-                if se.event.is_none() {
-                    d.note = se.note.clone();
-                }
-                match se.event {
-                    Some(ev) => Some(self.with_thread(&loaded, ev).await),
-                    None => None,
-                }
-            }
+            Source::Slack => None,
             Source::GitHub => {
                 let kind = headers.get("x-github-event").unwrap_or_default().to_string();
                 let ev = triggers::github_event(&kind, &payload);
@@ -438,6 +419,207 @@ impl Runtime {
         accepted(&d)
     }
 
+    /// Take one delivery from the Slack app every factory shares: verify it
+    /// with ofrd's signing secret, give a reply in a task's thread to that
+    /// task, and offer anything else to each factory with the Slack
+    /// integration. Only a delivery that reached a task or matched an
+    /// automation is recorded, in that task's or automation's factory;
+    /// the rest of the channel's chatter is dropped without a trace.
+    async fn receive_slack(&self, req: IngressRequest) -> IngressResponse {
+        let headers = Headers(&req.headers);
+        let refuse = |status: u16, why: String| {
+            tracing::warn!(status, reason = %why, "refused a Slack delivery");
+            self.inner.slack_seen.lock().unwrap().last_refusal = Some(SlackRefusal {
+                at: Timestamp::now(),
+                status,
+                reason: why.clone(),
+            });
+            IngressResponse {
+                status,
+                body: json!({"error": why}),
+            }
+        };
+        if req.body.len() > MAX_BODY {
+            return refuse(413, format!("the body is larger than {} KB", MAX_BODY / 1024));
+        }
+        // Authentication comes before anything reads the body (Warp's order).
+        let secret = match self
+            .inner
+            .adapters
+            .secrets
+            .get(OFRD_SECRETS, SLACK_SIGNING_SECRET)
+            .await
+        {
+            Ok(Some(secret)) => secret,
+            Ok(None) => {
+                return refuse(
+                    401,
+                    format!("ofrd has no value for the secret `{SLACK_SIGNING_SECRET}`"),
+                );
+            }
+            Err(e) => {
+                tracing::warn!(error = %format!("{e:#}"), "could not read Slack's signing secret");
+                return refuse(503, format!("ofrd could not read the secret `{SLACK_SIGNING_SECRET}`"));
+            }
+        };
+        if let Err(why) = ingress::verify("slack", &secret, &headers, &req.body) {
+            return refuse(401, why);
+        }
+        let payload: Value = match serde_json::from_slice(&req.body) {
+            Ok(v) => v,
+            Err(e) => return refuse(400, format!("the body is not JSON: {e}")),
+        };
+        // Slack checks the URL with a signed challenge before it sends events.
+        if payload["type"].as_str() == Some("url_verification") {
+            self.inner.slack_seen.lock().unwrap().url_checked_at = Some(Timestamp::now());
+            return IngressResponse {
+                status: 200,
+                body: json!({"challenge": payload["challenge"]}),
+            };
+        }
+        self.inner.slack_seen.lock().unwrap().last_event_at = Some(Timestamp::now());
+        // Slack wants 200, and retries anything slower than three seconds.
+        // The body lists the deliveries ofrd recorded, none for chatter.
+        let recorded = |ids: Vec<String>| IngressResponse {
+            status: 200,
+            body: json!({"deliveryIds": ids}),
+        };
+        let source = Source::Slack.label();
+        let key = ingress::delivery_key(None, Some("slack"), &headers, &req.body);
+        let _one_at_a_time = self.inner.ingress_lock.lock().await;
+        let factories: Vec<Arc<LoadedFactory>> = {
+            let all = self.inner.factories.read().unwrap();
+            let mut v: Vec<_> = all
+                .values()
+                .filter(|f| f.factory.manifest().integrations.iter().any(|i| i.kind == "slack"))
+                .cloned()
+                .collect();
+            v.sort_by(|a, b| a.view.name.cmp(&b.view.name));
+            v
+        };
+        let store = &self.inner.adapters.store;
+        if let Some(first) = factories
+            .iter()
+            .find_map(|f| store.accepted_delivery(&f.view.name, &source, &key).ok().flatten())
+        {
+            return IngressResponse {
+                status: 200,
+                body: json!({"deliveryId": first, "duplicate": true}),
+            };
+        }
+        let se = triggers::slack_event(&payload);
+        if se.own {
+            return recorded(vec![]);
+        }
+        let delivery = |factory: &str, ev: Option<&Event>| DeliveryView {
+            id: uuid::Uuid::new_v4().simple().to_string()[..12].to_string(),
+            factory: factory.to_string(),
+            source: source.clone(),
+            received_at: Timestamp::now(),
+            key: key.clone(),
+            outcome: DeliveryOutcome::Accepted,
+            status: 200,
+            provider: Some("slack".into()),
+            event: ev.map(|e| e.event.clone()),
+            note: None,
+            started: vec![],
+        };
+        // A reply in a thread where a task waits is that task's, whichever factory.
+        if let (Some(reply), Some(thread)) = (&se.reply, se.event.as_ref().and_then(|e| e.thread.as_ref()))
+            && let Some((factory, note)) = self.answer_from_thread(thread, reply)
+        {
+            let mut d = delivery(&factory, se.event.as_ref());
+            d.note = Some(note);
+            self.record(&d);
+            return recorded(vec![d.id]);
+        }
+        let Some(ev) = se.event else {
+            return recorded(vec![]);
+        };
+        let mut ids = vec![];
+        for loaded in &factories {
+            let ev = self.with_thread(loaded, ev.clone()).await;
+            let mut d = delivery(&loaded.view.name, Some(&ev));
+            let (started, errors) = self.dispatch(loaded, &ev, &d.id);
+            if started.is_empty() && errors.is_empty() {
+                continue;
+            }
+            if !errors.is_empty() {
+                d.note = Some(format!("could not start: {}", errors.join("; ")));
+            }
+            d.started = started;
+            self.record(&d);
+            ids.push(d.id);
+        }
+        recorded(ids)
+    }
+
+    /// The Slack app every factory shares: its secrets, what ofrd has heard
+    /// from it since it started, and which factory listens where.
+    pub async fn slack(&self) -> SlackView {
+        let mut secrets = vec![];
+        for name in [SLACK_SIGNING_SECRET, SLACK_BOT_TOKEN] {
+            let (source, error) = match self.inner.adapters.secrets.source(OFRD_SECRETS, name).await {
+                Ok(source) => (source, None),
+                Err(e) => (None, Some(format!("{e:#}"))),
+            };
+            secrets.push(SecretStatus {
+                name: name.into(),
+                set: source.is_some(),
+                source,
+                role: SecretRole::Declared,
+                error,
+            });
+        }
+        let mut listeners = vec![];
+        for loaded in self.inner.factories.read().unwrap().values() {
+            for (name, a) in loaded.factory.automations.iter().filter(|(_, a)| a.file.enabled) {
+                for t in a.file.triggers.iter().filter(|t| t.provider == "slack") {
+                    let list = |key: &str, sub: Option<&str>| -> Vec<String> {
+                        let v = t.filter.as_ref().and_then(|f| f.get(key));
+                        let v = match (v, sub) {
+                            (Some(Value::Object(o)), Some(s)) => o.get(s),
+                            (Some(v @ Value::Array(_)), None) => Some(v),
+                            _ => None,
+                        };
+                        v.and_then(Value::as_array)
+                            .into_iter()
+                            .flatten()
+                            .filter_map(Value::as_str)
+                            .map(|c| {
+                                if key == "channels" && !c.starts_with('#') {
+                                    format!("#{c}")
+                                } else {
+                                    c.to_string()
+                                }
+                            })
+                            .collect()
+                    };
+                    let mut channels = list("channels", None);
+                    channels.extend(list("channel_ids", None));
+                    channels.extend(list("channel_ids", Some("in")));
+                    listeners.push(SlackListener {
+                        factory: loaded.view.name.clone(),
+                        automation: name.clone(),
+                        event: t.event.clone(),
+                        channels,
+                        except: list("channel_ids", Some("not_in")),
+                    });
+                }
+            }
+        }
+        listeners.sort_by(|a, b| (&a.factory, &a.automation).cmp(&(&b.factory, &b.automation)));
+        let seen = self.inner.slack_seen.lock().unwrap();
+        SlackView {
+            path: SLACK_PATH.into(),
+            secrets,
+            url_checked_at: seen.url_checked_at,
+            last_event_at: seen.last_event_at,
+            last_refusal: seen.last_refusal.clone(),
+            listeners,
+        }
+    }
+
     /// A Slack event, with its thread's messages in the payload (`thread`)
     /// when an automation could start from it. A reaction gets the reacted
     /// message's text as its `keywords`, and that message's thread.
@@ -453,8 +635,7 @@ impl Runtime {
         };
         let integration = self.inner.adapters.integrations.get(&thread.integration).cloned();
         let token =
-            crate::adapters::secret_or_none(self.inner.adapters.secrets.as_ref(), &loaded.view.name, SLACK_BOT_TOKEN)
-                .await;
+            crate::adapters::secret_or_none(self.inner.adapters.secrets.as_ref(), OFRD_SECRETS, SLACK_BOT_TOKEN).await;
         let (Some(integration), Some(token)) = (integration, token) else {
             return ev;
         };
@@ -518,8 +699,7 @@ impl Runtime {
                 if let (Some(integration), false) = (integration, names.is_empty()) {
                     let token = match triggers::token_secret(&t.provider) {
                         Some(s) => {
-                            crate::adapters::secret_or_none(self.inner.adapters.secrets.as_ref(), &f.manifest().name, s)
-                                .await
+                            crate::adapters::secret_or_none(self.inner.adapters.secrets.as_ref(), OFRD_SECRETS, s).await
                         }
                         None => None,
                     };

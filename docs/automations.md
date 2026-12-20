@@ -87,7 +87,7 @@ public address for it: see [Exposing the ingress](public-ingress.md).
 | --- | --- |
 | Custom webhook | `/hooks/<factory>/webhooks/<name>`, with the token as one more path segment for `authMode: url-token` |
 | GitHub | `/hooks/<factory>/forges/github` |
-| Slack | `/hooks/<factory>/integrations/slack` |
+| Slack | `/hooks/slack`, one app for every factory (see [Slack](slack.md)) |
 
 ### Custom webhooks
 

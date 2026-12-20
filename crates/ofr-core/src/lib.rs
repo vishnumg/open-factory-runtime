@@ -45,7 +45,7 @@ pub mod telemetry;
 pub mod triggers;
 
 pub use adapters::*;
-pub use automations::{IngressRequest, IngressResponse, Source, ingress_path};
+pub use automations::{IngressRequest, IngressResponse, SLACK_PATH, Source, ingress_path};
 pub use control::CONTROL_SERVER_NAME;
 pub use egress::{Egress, EgressPolicy};
 pub use ofr_types::SecretSource;

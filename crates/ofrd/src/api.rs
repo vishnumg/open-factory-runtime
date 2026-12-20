@@ -13,8 +13,8 @@ use axum::{Json, Router};
 use futures::{Stream, StreamExt};
 use ofr_core::{ActivityFilter, Runtime, RuntimeError, ScoreFilter, TaskFilter};
 use ofr_types::{
-    API_VERSION, AddFactory, Answer, ErrorBody, FactoryChanges, FireAutomation, QuestionView, SecretStatus, SubmitTask,
-    SystemView, VersionView,
+    API_VERSION, AddFactory, Answer, ErrorBody, FactoryChanges, FireAutomation, FolderEntry, FolderListing,
+    QuestionView, SecretStatus, SubmitTask, SystemView, VersionView,
 };
 use serde::Deserialize;
 use subtle::ConstantTimeEq;
@@ -50,6 +50,7 @@ pub fn router(rt: Runtime, system: SystemView) -> Router {
         .route("/v1/benchmark-runs", get(benchmark_runs))
         .route("/v1/benchmark-runs/{id}", get(benchmark_run))
         .route("/v1/benchmark-runs/{id}/cancel", post(cancel_benchmark))
+        .route("/v1/folders", get(folders))
         .route("/v1/sandboxes", get(sandboxes))
         .route("/v1/tasks", get(tasks))
         .route("/v1/tasks/{id}", get(task).delete(cancel))
@@ -162,6 +163,58 @@ async fn add_factory(State(rt): State<Runtime>, Json(body): Json<AddFactory>) ->
         Some(init) => rt.new_factory(&body.path, &init.name).await?,
         None => rt.add_factory(&body.path).await?,
     }))
+}
+
+#[derive(Deserialize)]
+struct FolderQuery {
+    path: Option<String>,
+}
+
+/// List the folders of one directory on this machine. Read-only, names only:
+/// a client that holds the token can already add a factory from any path.
+async fn folders(Query(q): Query<FolderQuery>) -> ApiResult<FolderListing> {
+    let path = q.path.filter(|p| !p.trim().is_empty());
+    let listing = tokio::task::spawn_blocking(move || list_folders(path.as_deref()))
+        .await
+        .map_err(|e| RuntimeError::Internal(e.into()))??;
+    Ok(Json(listing))
+}
+
+fn list_folders(path: Option<&str>) -> Result<FolderListing, RuntimeError> {
+    let dir = match path {
+        Some(p) => std::path::PathBuf::from(p),
+        None => std::env::var_os("HOME").map(Into::into).unwrap_or_else(|| "/".into()),
+    };
+    if !dir.is_absolute() {
+        return Err(RuntimeError::Invalid(format!(
+            "{}: the path must be absolute",
+            dir.display()
+        )));
+    }
+    let dir = std::fs::canonicalize(&dir).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => RuntimeError::NotFound(format!("{} does not exist", dir.display())),
+        _ => RuntimeError::Invalid(format!("{}: {e}", dir.display())),
+    })?;
+    let entries = std::fs::read_dir(&dir).map_err(|e| RuntimeError::Invalid(format!("{}: {e}", dir.display())))?;
+    let mut folders: Vec<FolderEntry> = entries
+        .flatten()
+        .filter(|e| e.path().is_dir())
+        .map(|e| {
+            let p = e.path();
+            FolderEntry {
+                name: e.file_name().to_string_lossy().into_owned(),
+                factory: p.join("factory.yaml").is_file(),
+                path: p.to_string_lossy().into_owned(),
+            }
+        })
+        .collect();
+    folders.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(FolderListing {
+        parent: dir.parent().map(|p| p.to_string_lossy().into_owned()),
+        factory: dir.join("factory.yaml").is_file(),
+        path: dir.to_string_lossy().into_owned(),
+        folders,
+    })
 }
 
 async fn factory(State(rt): State<Runtime>, Path(f): Path<String>) -> ApiResult<ofr_types::FactoryView> {
@@ -453,6 +506,41 @@ mod tests {
             req = req.header(header::ORIGIN, o);
         }
         req.body(Body::empty()).unwrap()
+    }
+
+    #[test]
+    fn folders_lists_only_folders_and_marks_factories() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        std::fs::create_dir_all(root.join("b-support")).unwrap();
+        std::fs::write(root.join("b-support/factory.yaml"), "name: support\n").unwrap();
+        std::fs::create_dir_all(root.join("a-empty")).unwrap();
+        std::fs::write(root.join("notes.txt"), "").unwrap();
+
+        let l = list_folders(Some(root.to_str().unwrap())).unwrap();
+        assert_eq!(l.path, root.to_string_lossy());
+        assert_eq!(l.parent.as_deref(), root.parent().map(|p| p.to_str().unwrap()));
+        assert!(!l.factory);
+        let names: Vec<_> = l.folders.iter().map(|f| (f.name.as_str(), f.factory)).collect();
+        assert_eq!(names, [("a-empty", false), ("b-support", true)]);
+
+        let inside = list_folders(Some(&l.folders[1].path)).unwrap();
+        assert!(inside.factory);
+        assert!(inside.folders.is_empty());
+
+        assert!(matches!(
+            list_folders(Some("relative/path")),
+            Err(RuntimeError::Invalid(_))
+        ));
+        let gone = root.join("missing");
+        assert!(matches!(
+            list_folders(Some(gone.to_str().unwrap())),
+            Err(RuntimeError::NotFound(_))
+        ));
+        assert!(matches!(
+            list_folders(Some(root.join("notes.txt").to_str().unwrap())),
+            Err(RuntimeError::Invalid(_))
+        ));
     }
 
     #[tokio::test]

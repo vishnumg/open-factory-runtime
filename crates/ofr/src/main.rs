@@ -111,8 +111,9 @@ enum Command {
         /// Print the task id and return at once.
         #[arg(short, long)]
         detach: bool,
-        /// Also prepare this repository, declared in factory.yaml, for every run
-        /// of the task, such as a deferred one (§5.1). OWNER/NAME or FORGE:OWNER/NAME.
+        /// Also prepare this repository for every run of the task (§5.1): a
+        /// declared one, such as a deferred one, or any repository on one of the
+        /// factory's codeForges. OWNER/NAME or FORGE:OWNER/NAME.
         #[arg(long = "repo", value_name = "REPO")]
         repos: Vec<ofr_types::RepoRequest>,
     },

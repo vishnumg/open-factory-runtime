@@ -88,9 +88,11 @@ Submits a task, as a manual trigger does (§5.4): a target and a prompt.
 task's activity until its run ends. It exits 0 when the run SUCCEEDED and 1
 otherwise. Ctrl-C detaches; the task keeps running in `ofrd`.
 
-`--repo` implements §5.1's "requested at launch": the repository must be declared
-in `factory.yaml` (for example as a `deferred` one). It is not an override; the
-run spec stays as the factory resolves it. An undeclared repository is refused.
+`--repo` implements §5.1's "requested at launch": the repository can be one
+`factory.yaml` declares (for example as a `deferred` one) or any repository on
+one of its `codeForges`, so a general factory need not list its projects. It is
+not an override; the run spec stays as the factory resolves it. A repository on a
+forge the factory does not list is refused.
 
 See [Running tasks](running-tasks.md) for blueprints, gates and conversations.
 

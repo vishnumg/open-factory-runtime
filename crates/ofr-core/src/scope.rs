@@ -129,7 +129,7 @@ async fn walk(
                 save_run(inner, ctx, &child.run);
                 let done = if kind == Kind::Child {
                     let message = blueprint::child_message(factory, &current, stage, scope.worker, inputs.as_deref());
-                    child_stage(inner, ctx, &mut child, &current, gates.clone(), message).await
+                    child_stage(inner, ctx, &mut child, &current, scope.worker, gates.clone(), message).await
                 } else {
                     let nested = Scope::nested(&current, stage)
                         .ok_or_else(|| Stop::failed(format!("stage `{current}` is not a nested scope")))?;
@@ -276,7 +276,7 @@ async fn edge(
         if !opened.is_empty() {
             let answers = gates_asked(inner, ctx, driver, from, opened).await?;
             let gates = driver.point.lock().unwrap().gates.clone();
-            message = blueprint::answers_message(&answers, &gates);
+            message = blueprint::answers_message(&answers, &gates, None);
             continue;
         }
         if let Some(finish) = finished {
@@ -302,6 +302,7 @@ async fn child_stage(
     ctx: &Arc<TaskCtx>,
     child: &mut Live,
     stage: &str,
+    driver: &str,
     gates: Vec<(String, ofr_ofs::model::Gate)>,
     message: String,
 ) -> Result<(String, Vec<QuestionView>), Stop> {
@@ -324,7 +325,7 @@ async fn child_stage(
             return Ok((outcome.result.unwrap_or_default(), answers));
         }
         let got = gates_asked(inner, ctx, child, stage, opened).await?;
-        message = blueprint::answers_message(&got, &gates);
+        message = blueprint::answers_message(&got, &gates, Some(driver));
         for q in got {
             answers.retain(|a| a.gate != q.gate);
             answers.push(q);

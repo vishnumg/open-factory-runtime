@@ -2127,6 +2127,71 @@ async fn gates_block_until_answered_and_revisits_continue() {
     ofrd.stop().await;
 }
 
+/// §5.3: after a person answers a child-run stage's gate, the stage's worker
+/// does not name the next edge. A `finish_stage` from it is refused with what
+/// to do instead, and its final message goes back as the stage's outputs to
+/// the worker driving the scope, which takes the edge.
+#[tokio::test(flavor = "multi_thread")]
+async fn after_a_gate_a_child_stage_returns_outputs_and_its_driver_takes_the_edge() {
+    if !docker_available().await {
+        return;
+    }
+    let ofrd = Ofrd::start(&[]).await;
+    let f = with_blueprint(
+        "  worker: foreman
+  start:
+    to: plan
+  stages:
+    plan:
+      worker: planner
+      prompt: |
+        gate: approval | the plan
+      gates:
+        approval:
+          prompt: Approve the plan?
+          outputs: \"'approved', or 'changes'\"
+      to: end
+",
+        &["planner"],
+    );
+    let task = submit_to(&ofrd.client, f.path(), Target::default(), "finish: plan | | plan it").await;
+    let c = &ofrd.client;
+    let id = task.id.to_string();
+
+    let seen = until(c, &task, 0, is_question).await;
+    assert!(matches!(
+        seen.last().map(|a| &a.kind),
+        Some(ActivityKind::GateOpened { gate, .. }) if gate == "approval"
+    ));
+    // The planner, as a worker might, tries to take the edge itself, then gives its outputs.
+    c.answer_gate(
+        &id,
+        "plan",
+        "approval",
+        &answer("finish: end | approved by the planner\nsay: finish: end | approved by the foreman"),
+    )
+    .await
+    .unwrap();
+
+    let (task, activity) = finish(c, &task).await;
+    assert_eq!(task.state, RunState::Succeeded, "{activity:#?}");
+    let planner = task.runs.iter().find(|r| r.worker == "planner").unwrap();
+    let errors: Vec<String> = tool_errors(&activity)
+        .into_iter()
+        .filter(|e| e.contains("handed to you as a child run"))
+        .collect();
+    assert_eq!(errors.len(), 1, "{activity:#?}");
+    assert!(
+        errors[0].contains("`plan`") && errors[0].contains("outputs in full"),
+        "{}",
+        errors[0]
+    );
+    assert_eq!(planner.result.as_deref(), Some("finish: end | approved by the foreman"));
+    assert_eq!(task.runs[0].result.as_deref(), Some("approved by the foreman"));
+    assert_eq!(edges(&activity), ["start->plan", "plan->end"]);
+    ofrd.stop().await;
+}
+
 /// §5.3 nested scopes: a stage with its own start and stages runs as a child
 /// run of its worker, which drives it to its end; the end's outputs return to
 /// the enclosing scope, whose worker checks the stage's gates (Warp). When no

@@ -354,7 +354,9 @@ pub(crate) fn after_message(
 }
 
 /// Answers to the gates a run opened.
-pub(crate) fn answers_message(answers: &[QuestionView], gates: &[(String, Gate)]) -> String {
+/// `driver` is set for a child-run stage: the run that handed it over, and
+/// that names the next edge once the stage's outputs come back.
+pub(crate) fn answers_message(answers: &[QuestionView], gates: &[(String, Gate)], driver: Option<&str>) -> String {
     let mut s = String::new();
     for q in answers {
         let gate = q.gate.as_deref().unwrap_or("?");
@@ -374,7 +376,17 @@ pub(crate) fn answers_message(answers: &[QuestionView], gates: &[(String, Gate)]
             );
         }
     }
-    s.push_str("Carry on with the stage.");
+    match driver {
+        Some(d) => {
+            let _ = write!(
+                s,
+                "Carry on with the stage. When it is done, end your turn with a final message giving the \
+                 stage's outputs in full: only that message goes back to `{d}`, not your earlier ones. \
+                 Do not call `finish_stage`: `{d}` names the next edge."
+            );
+        }
+        None => s.push_str("Carry on with the stage. When it is done, call `finish_stage`."),
+    }
     s
 }
 
@@ -412,6 +424,18 @@ mod tests {
 
     fn serde_yaml_like(json: &str) -> Blueprint {
         serde_json::from_str(json).unwrap()
+    }
+
+    #[test]
+    fn after_a_gate_a_child_stage_gives_outputs_and_a_driver_names_the_edge() {
+        let child = answers_message(&[], &[], Some("foreman"));
+        assert!(child.contains("goes back to `foreman`"), "{child}");
+        assert!(child.contains("Do not call `finish_stage`"), "{child}");
+        let driver = answers_message(&[], &[], None);
+        assert!(
+            driver.contains("call `finish_stage`") && !driver.contains("Do not"),
+            "{driver}"
+        );
     }
 
     #[test]

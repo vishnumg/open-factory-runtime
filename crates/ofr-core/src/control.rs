@@ -126,7 +126,15 @@ impl Point {
                 .map(String::from)
         };
         let Some(drive) = self.drive.clone() else {
-            return Err("there is no stage for you to finish now: ofr gives you a stage, or end your turn".into());
+            return Err(match &self.stage {
+                // A child-run stage: its outputs go back, and the run that handed it over names the edge.
+                Some(stage) => format!(
+                    "you do not name the edge out of `{stage}`: it was handed to you as a child run, and the \
+                     run that handed it over names the next edge. End your turn with a final message giving \
+                     the stage's outputs in full; that message goes back to it"
+                ),
+                None => "there is no edge for you to name now: end your turn".into(),
+            });
         };
         let Some(to) = text("to") else {
             return Err(format!("finish_stage needs `to`: one of {}", list(&drive.edges)));
@@ -413,7 +421,8 @@ fn finish_stage_tool() -> Tool {
         "Name the edge the work takes next, out of `start` or out of the stage ofr gave you (Open Factory \
          Spec §5.3). Use the first edge whose condition holds, in order. ofr runs the next stage; end your \
          turn after this call. If no edge's condition holds, do not call it: end your turn with your \
-         question for a person.",
+         question for a person. A stage handed to you as a child run does not use it: end your turn with \
+         the stage's outputs, and the run that handed it over names the edge.",
         object_schema(json!({
             "type": "object",
             "properties": {
@@ -600,6 +609,25 @@ mod tests {
             prompt: "ok?".into(),
             outputs: "'yes'".into(),
         }
+    }
+
+    #[test]
+    fn a_child_stage_is_told_its_outputs_go_back_instead_of_naming_an_edge() {
+        // The worker of a child-run stage checks its gates but names no edge.
+        let mut p = Point::default();
+        p.enter(Some("plan"), vec![("approval".into(), gate(None))], None);
+        let e = p
+            .finish_stage(&args(json!({"to": "implement", "outputs": "the plan"})))
+            .unwrap_err();
+        assert!(
+            e.contains("`plan`") && e.contains("handed to you as a child run"),
+            "{e}"
+        );
+        assert!(e.contains("outputs in full"), "{e}");
+        assert!(p.finished.is_none());
+        p.enter(None, vec![], None);
+        let e = p.finish_stage(&args(json!({"to": "implement"}))).unwrap_err();
+        assert!(e.contains("end your turn"), "{e}");
     }
 
     #[test]

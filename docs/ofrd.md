@@ -271,5 +271,9 @@ the file system:
 - `GET /v1/factories/{f}/secrets` lists the secrets as set or missing, never
   their values; see [Secrets](#secrets).
 - `GET /v1/factories/{f}/config` returns `factory.yaml` and the resolved factory.
+- `GET /v1/folders?path=` lists the folders of one directory on ofrd's machine
+  (ofrd's home directory without `path`) and marks those holding a
+  `factory.yaml`, so a control surface can offer a folder picker for the paths
+  that `POST /v1/factories` takes. It returns names only, never file contents.
 
 The directory remains the source of truth. ofr does no git work.

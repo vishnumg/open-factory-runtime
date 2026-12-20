@@ -201,6 +201,34 @@ pub struct InitFactory {
     pub name: String,
 }
 
+/// `GET /v1/folders?path=`: the folders in one directory on ofrd's machine,
+/// so a control surface can pick a factory's directory where ofrd runs rather
+/// than where the browser runs. Without `path`, ofrd's home directory.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FolderListing {
+    /// The listed directory, absolute.
+    pub path: String,
+    /// The directory above it; none at the root.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+    /// Whether a `factory.yaml` sits in the listed directory itself.
+    pub factory: bool,
+    /// Its folders, by name. Files are left out.
+    pub folders: Vec<FolderEntry>,
+}
+
+/// One folder of a [`FolderListing`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FolderEntry {
+    pub name: String,
+    /// Absolute.
+    pub path: String,
+    /// Whether it holds a `factory.yaml`.
+    pub factory: bool,
+}
+
 /// `GET /v1/factories/{f}/files`: one file of the factory's tree (§2), as
 /// ofrd reads it from the factory's directory now.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

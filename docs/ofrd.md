@@ -71,7 +71,7 @@ project_id = "cm..."
 
 | Key | Default | Description |
 | --- | --- | --- |
-| `conversation_sleep_minutes` | `30` | Minutes an idle conversation, or a task waiting at a gate, waits before its sandboxes are stopped (kept, and started again by the next message or the answer) |
+| `conversation_sleep_minutes` | `30` | Minutes a conversation, or a task waiting at a gate, stays idle before its sandboxes are stopped. Every message and every line an agent writes, background subagents included, starts the time again. Stopped sandboxes are kept, and the next message or the answer starts them |
 | `conversation_end_days` | `7` | Days an idle conversation waits before it ends `SUCCEEDED` |
 
 Both must be at least 1.

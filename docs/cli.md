@@ -118,7 +118,8 @@ else's behalf.
 ### `ofr say TASK TEXT [--by NAME]`
 
 Sends your next message to the foreman in a conversation. A message sent while
-the foreman is working is delivered when its turn ends.
+the foreman is working is delivered when its turn ends, or when the blueprint
+stage that is running returns.
 
 ### `ofr end TASK [--by NAME]`
 

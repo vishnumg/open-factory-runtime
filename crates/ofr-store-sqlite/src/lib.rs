@@ -10,8 +10,8 @@ use anyhow::Context;
 use jiff::Timestamp;
 use ofr_core::{ActivityFilter, ScoreFilter, Store, TaskFilter};
 use ofr_types::{
-    Activity, BenchmarkRunId, DeliveryView, FactoryView, QuestionView, RunId, RunState, RunView, ScoreView, Target,
-    TaskId, TaskView,
+    Activity, BenchmarkRunId, DeliveryView, FactoryView, QuestionView, RunId, RunState, RunView, ScoreView,
+    SendMessage, Target, TaskId, TaskView,
 };
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde_json::Value;
@@ -116,6 +116,14 @@ CREATE TABLE benchmarks (
     body TEXT NOT NULL
 );
 CREATE INDEX benchmarks_factory ON benchmarks (factory);
+"#,
+    r#"
+CREATE TABLE messages (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    task TEXT NOT NULL REFERENCES tasks (id),
+    body TEXT NOT NULL
+);
+CREATE INDEX messages_task ON messages (task, seq);
 "#,
 ];
 
@@ -424,6 +432,32 @@ impl Store for SqliteStore {
             .map(|b| Ok(serde_json::from_str(&b?)?))
             .collect::<anyhow::Result<Vec<_>>>()?;
         Ok(items)
+    }
+
+    fn queue_message(&self, task: TaskId, message: &SendMessage) -> anyhow::Result<()> {
+        self.conn.lock().unwrap().execute(
+            "INSERT INTO messages (task, body) VALUES (?1, ?2)",
+            params![task.to_string(), serde_json::to_string(message)?],
+        )?;
+        Ok(())
+    }
+
+    fn queued_messages(&self, task: TaskId) -> anyhow::Result<Vec<SendMessage>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT body FROM messages WHERE task = ?1 ORDER BY seq")?;
+        let items = stmt
+            .query_map([task.to_string()], |r| r.get::<_, String>(0))?
+            .map(|b| Ok(serde_json::from_str(&b?)?))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        Ok(items)
+    }
+
+    fn clear_messages(&self, task: TaskId) -> anyhow::Result<()> {
+        self.conn
+            .lock()
+            .unwrap()
+            .execute("DELETE FROM messages WHERE task = ?1", [task.to_string()])?;
+        Ok(())
     }
 
     fn put_delivery(&self, d: &DeliveryView) -> anyhow::Result<()> {

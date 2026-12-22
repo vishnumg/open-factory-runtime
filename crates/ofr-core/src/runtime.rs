@@ -183,7 +183,11 @@ pub(crate) struct TaskCtx {
     /// message after each of the foreman's turns (ofr's choice).
     pub conversation: bool,
     /// Messages sent while the foreman was working, for its next turn.
-    pub inbox: Mutex<Vec<(String, Option<String>)>>,
+    /// They are saved too, so they survive a restart.
+    pub inbox: Mutex<Vec<SendMessage>>,
+    /// Signalled when `inbox` grows or an end is requested, for a foreman
+    /// that began to wait for you just before.
+    pub inbox_ready: tokio::sync::Notify,
     /// Turns a run's agent took by itself, such as when a background
     /// subagent finished, not yet shown to a person waiting for its turn.
     pub unprompted: Mutex<Vec<(RunId, HarnessOutcome)>>,
@@ -239,6 +243,16 @@ impl TaskCtx {
             *replay = None;
         }
         step
+    }
+
+    /// Whether the run's next step while replaying is one `is` accepts.
+    pub fn next_step_is(&self, run: RunId, is: impl Fn(&Step) -> bool) -> bool {
+        self.replay
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|r| r.peek(run))
+            .is_some_and(is)
     }
 
     /// End replay: from here on, steps are done, recorded and broadcast.
@@ -326,6 +340,37 @@ impl Inner {
     /// A live task.
     pub(crate) fn task_ctx(&self, id: TaskId) -> Option<Arc<TaskCtx>> {
         self.tasks.lock().unwrap().get(&id).cloned()
+    }
+
+    /// Keep a message for the foreman's next turn.
+    pub(crate) fn queue(&self, ctx: &TaskCtx, message: SendMessage) -> anyhow::Result<()> {
+        let mut inbox = ctx.inbox.lock().unwrap();
+        self.adapters.store.queue_message(ctx.id, &message)?;
+        inbox.push(message);
+        ctx.inbox_ready.notify_one();
+        Ok(())
+    }
+
+    /// Take the messages waiting for the foreman, as one text and who sent
+    /// the last. `save` puts them where a restart finds them before they
+    /// leave the queue.
+    pub(crate) fn take_queued<E>(
+        &self,
+        ctx: &TaskCtx,
+        save: impl FnOnce(&str, Option<String>) -> Result<(), E>,
+    ) -> Result<bool, E> {
+        let mut inbox = ctx.inbox.lock().unwrap();
+        if inbox.is_empty() {
+            return Ok(false);
+        }
+        let text = inbox.iter().map(|m| m.text.as_str()).collect::<Vec<_>>().join("\n\n");
+        let by = inbox.iter().rev().find_map(|m| m.by.clone());
+        save(&text, by)?;
+        inbox.clear();
+        if let Err(e) = self.adapters.store.clear_messages(ctx.id) {
+            tracing::warn!(task = %ctx.id, error = %format!("{e:#}"), "could not clear a task's delivered messages");
+        }
+        Ok(true)
     }
 }
 
@@ -779,6 +824,12 @@ impl Runtime {
             conversation,
         );
         let ctx = with_trial(ctx, recovery.trial);
+        // Messages the foreman had not been given yet.
+        let queued = store.queued_messages(id).map_err(|e| format!("{e:#}"))?;
+        if !queued.is_empty() {
+            *ctx.inbox.lock().unwrap() = queued;
+            ctx.inbox_ready.notify_one();
+        }
         *ctx.journal_sandboxes.lock().unwrap() = crate::journal::sandboxes(steps.iter().map(|(_, s)| s));
         for q in task.questions.iter().filter(|q| q.is_open()) {
             let (tx, rx) = tokio::sync::oneshot::channel();
@@ -914,7 +965,13 @@ impl Runtime {
                 let _ = waiter.send(q);
             }
             _ => {
-                ctx.inbox.lock().unwrap().push((text.clone(), by.clone()));
+                self.inner.queue(
+                    &ctx,
+                    SendMessage {
+                        text: text.clone(),
+                        by: by.clone(),
+                    },
+                )?;
                 emit(
                     &self.inner,
                     &ctx,
@@ -952,7 +1009,10 @@ impl Runtime {
                 }
                 let _ = waiter.send(q);
             }
-            _ => *ctx.end_requested.lock().unwrap() = Some(Some(by)),
+            _ => {
+                *ctx.end_requested.lock().unwrap() = Some(Some(by));
+                ctx.inbox_ready.notify_one();
+            }
         }
         self.task(&id.to_string())
     }
@@ -1228,6 +1288,7 @@ fn new_ctx(
         flow: Mutex::new(None),
         conversation,
         inbox: Mutex::new(vec![]),
+        inbox_ready: tokio::sync::Notify::new(),
         unprompted: Mutex::new(vec![]),
         unprompted_ready: tokio::sync::Notify::new(),
         end_requested: Mutex::new(None),
@@ -1284,7 +1345,7 @@ fn spawn_flow(inner: &Arc<Inner>, ctx: Arc<TaskCtx>, root: RunView, entry: Optio
                         Err(run) => *run,
                         Ok(mut live) => {
                             let r = match send(&inner, &ctx, &mut live, &prompt).await {
-                                Ok(_) => crate::chat::converse(&inner, &ctx, &mut live).await,
+                                Ok(_) => crate::chat::converse(&inner, &ctx, &mut live, None).await.map(|_| ()),
                                 Err(stop) => Err(stop),
                             };
                             close_run(&inner, &ctx, live, r).await
@@ -1315,6 +1376,7 @@ fn spawn_flow(inner: &Arc<Inner>, ctx: Arc<TaskCtx>, root: RunView, entry: Optio
             task.finished_at = finished.finished_at;
             let _ = inner.adapters.store.put_task(&task);
         }
+        let _ = inner.adapters.store.clear_messages(ctx.id);
         crate::scoring::task_ended(&inner, &ctx, &finished);
         ctx.cancel.cancel();
         if let Some(o) = &ctx.outbox {

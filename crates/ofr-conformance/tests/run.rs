@@ -4690,6 +4690,214 @@ async fn a_conversation_survives_a_restart() {
     ofrd.stop().await;
 }
 
+/// The answer to `followed_up`'s gate that sends the work on to `done`.
+const SHIP_IT: &str = "say: finish: done | | ship it";
+
+/// Implement by one worker and review by another, whose gate waits for a
+/// person, then a stage the foreman does itself.
+fn followed_up() -> tempfile::TempDir {
+    with_blueprint(
+        "  worker: foreman
+  start:
+    to: implement
+  stages:
+    implement:
+      worker: dev
+      prompt: |
+        history
+        say: finish: review | | review it
+      to: review
+    review:
+      worker: rev
+      prompt: |
+        history
+        gate: approval
+      gates:
+        approval:
+          prompt: Approve the pull request?
+          outputs: The decision.
+      to: done
+    done:
+      worker: foreman
+      prompt: |
+        finish: end | shipped
+      to: end
+",
+        &["dev", "rev"],
+    )
+}
+
+/// After `end`, a follow-up resumes the stage it concerns (ofr's choice, as
+/// Warp's): the foreman names the stage, the blueprint's edges and gates hold
+/// again from there, and each stage continues the worker run it had, across a
+/// restart too. The task waits for you again at the next `end`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_follow_up_goes_back_through_the_stages() {
+    if !docker_available().await {
+        return;
+    }
+    let ofrd = Ofrd::start(&[]).await;
+    let c = &ofrd.client;
+    let f = followed_up();
+    let task = submit_to(c, f.path(), Target::default(), "finish: implement | | build it").await;
+    let id = task.id.to_string();
+    let seen = until(c, &task, 0, is_question).await;
+    c.answer_gate(&id, "review", "approval", &answer(SHIP_IT))
+        .await
+        .unwrap();
+    let seen = next_turn(c, &task, seen.last().unwrap().seq).await;
+    let waiting = c.task(&id).await.unwrap();
+    assert_eq!(waiting.runs.len(), 3);
+    let open = |t: &TaskView| t.runs.iter().filter(|r| !r.state.is_final()).count();
+    assert_eq!(open(&waiting), 3, "the workers' runs stay open: {waiting:#?}");
+
+    // A question is answered without any stage; a name that is no stage is refused.
+    c.send_message(&id, &say("finish: nowhere\nsay: it is blue"))
+        .await
+        .unwrap();
+    let seen = next_turn(c, &task, seen.last().unwrap().seq).await;
+    assert!(edges(&seen).is_empty(), "{seen:#?}");
+    let refused = tool_errors(&seen);
+    assert!(
+        refused.iter().any(|e| e.contains("implement") && e.contains("review")),
+        "{refused:?}"
+    );
+
+    // One that needs work goes through implement and review again.
+    c.send_message(&id, &say("finish: implement | | make it red"))
+        .await
+        .unwrap();
+    let seen = until(c, &task, seen.last().unwrap().seq, is_question).await;
+    assert!(messages(&seen).contains(&"history 2".to_string()), "{seen:#?}");
+    let dir = ofrd.stop().await;
+
+    let ofrd = Ofrd::start_in(dir, &[], STUB_LOGIN).await;
+    let c = &ofrd.client;
+    c.answer_gate(&id, "review", "approval", &answer(SHIP_IT))
+        .await
+        .unwrap();
+    let seen = next_turn(c, &task, seen.last().unwrap().seq).await;
+    let dir = ofrd.stop().await;
+
+    // And once more after a restart at `end`.
+    let ofrd = Ofrd::start_in(dir, &[], STUB_LOGIN).await;
+    let c = &ofrd.client;
+    c.send_message(&id, &say("finish: implement | | make it green"))
+        .await
+        .unwrap();
+    let seen = until(c, &task, seen.last().unwrap().seq, is_question).await;
+    assert!(messages(&seen).contains(&"history 3".to_string()), "{seen:#?}");
+    c.answer_gate(&id, "review", "approval", &answer(SHIP_IT))
+        .await
+        .unwrap();
+    next_turn(c, &task, seen.last().unwrap().seq).await;
+    c.end_task(
+        &id,
+        &EndTask {
+            by: Some("tester".into()),
+        },
+    )
+    .await
+    .unwrap();
+    let (done, activity) = finish(c, &task).await;
+    assert_eq!(done.state, RunState::Succeeded, "{activity:#?}");
+    assert_eq!(done.runs.len(), 3, "every visit continued the same runs: {done:#?}");
+    assert!(done.runs.iter().all(|r| r.state == RunState::Succeeded), "{done:#?}");
+    assert_eq!(
+        edges(&activity)[1..],
+        ["implement->review", "review->done", "done->end"].repeat(3)
+    );
+    ofrd.stop().await;
+}
+
+/// A message sent while a stage works or waits is kept, across a restart too,
+/// and reaches the foreman with that stage's outputs (ofr's choice).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_during_a_stage_reaches_the_foreman_when_it_returns() {
+    if !docker_available().await {
+        return;
+    }
+    let ofrd = Ofrd::start(&[]).await;
+    let f = followed_up();
+    let task = submit_to(
+        &ofrd.client,
+        f.path(),
+        Target::default(),
+        "finish: implement | | build it",
+    )
+    .await;
+    let id = task.id.to_string();
+    let seen = until(&ofrd.client, &task, 0, is_question).await;
+    ofrd.client.send_message(&id, &say("say: heard one")).await.unwrap();
+    ofrd.client.send_message(&id, &say("say: heard two")).await.unwrap();
+    let dir = ofrd.crash().await;
+
+    let ofrd = Ofrd::start_in(dir, &[], STUB_LOGIN).await;
+    let c = &ofrd.client;
+    c.answer_gate(&id, "review", "approval", &answer(SHIP_IT))
+        .await
+        .unwrap();
+    let seen = next_turn(c, &task, seen.last().unwrap().seq).await;
+    let at = |what: &dyn Fn(&ActivityKind) -> bool| seen.iter().position(|a| what(&a.kind));
+    let one = at(&|k| matches!(k, ActivityKind::Message { text, .. } if text == "heard one")).expect("heard one");
+    let two = at(&|k| matches!(k, ActivityKind::Message { text, .. } if text == "heard two")).expect("heard two");
+    let left =
+        at(&|k| matches!(k, ActivityKind::StageFinished { stage, .. } if stage == "review")).expect("review left");
+    assert!(one < two && two < left, "{seen:#?}");
+    // Delivered once: the conversation waits for you, and nothing is left over.
+    assert_eq!(messages(&seen).iter().filter(|m| *m == "heard one").count(), 1);
+    assert_eq!(c.task(&id).await.unwrap().state, RunState::Blocked);
+    c.end_task(&id, &EndTask::default()).await.unwrap();
+    let (done, activity) = finish(c, &task).await;
+    assert_eq!(done.state, RunState::Succeeded, "{activity:#?}");
+    ofrd.stop().await;
+}
+
+/// What the foreman does in a turn it takes by itself counts too: it can send
+/// the work to a stage while the task waits for you, and that is recovered.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_foreman_sends_work_on_in_a_turn_of_its_own() {
+    if !docker_available().await {
+        return;
+    }
+    let ofrd = Ofrd::start(&[]).await;
+    let c = &ofrd.client;
+    let f = followed_up();
+    let task = submit_to(c, f.path(), Target::default(), "finish: implement | | build it").await;
+    let id = task.id.to_string();
+    let seen = until(c, &task, 0, is_question).await;
+    c.answer_gate(&id, "review", "approval", &answer(SHIP_IT))
+        .await
+        .unwrap();
+    let seen = next_turn(c, &task, seen.last().unwrap().seq).await;
+    c.send_message(
+        &id,
+        &say("background: 2 | Look around | found one | finish: implement | | fix it\nsay: looking"),
+    )
+    .await
+    .unwrap();
+    let seen = until(c, &task, seen.last().unwrap().seq, is_question).await;
+    let waiting = c.task(&id).await.unwrap();
+    assert_eq!(waiting.stage.as_deref(), Some("review"));
+    assert_eq!(waiting.questions.iter().filter(|q| q.is_open()).count(), 1);
+    let dir = ofrd.stop().await;
+
+    let ofrd = Ofrd::start_in(dir, &[], STUB_LOGIN).await;
+    let c = &ofrd.client;
+    c.answer_gate(&id, "review", "approval", &answer(SHIP_IT))
+        .await
+        .unwrap();
+    next_turn(c, &task, seen.last().unwrap().seq).await;
+    c.end_task(&id, &EndTask::default()).await.unwrap();
+    let (done, activity) = finish(c, &task).await;
+    assert_eq!(done.state, RunState::Succeeded, "{activity:#?}");
+    assert_eq!(
+        edges(&activity)[1..],
+        ["implement->review", "review->done", "done->end"].repeat(2)
+    );
+    ofrd.stop().await;
+}
+
 /// A stand-in OTLP/HTTP collector: it keeps every span it receives, with the
 /// request's `Authorization` header.
 /// A received span, with the `Authorization` header it came with.

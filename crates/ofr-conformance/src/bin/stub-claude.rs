@@ -29,10 +29,11 @@
 //!   this process, which shows a session was continued.
 //! - `history`: the agent writes `history N`, counting every message of this
 //!   session, across processes, as `claude --resume` keeps a conversation.
-//! - `background: SECONDS | DESCRIPTION | REPORT`: the agent starts a
+//! - `background: SECONDS | DESCRIPTION | REPORT | SCRIPT`: the agent starts a
 //!   background subagent, which writes `working on DESCRIPTION` and finishes
 //!   SECONDS later; the agent then takes a turn by itself, as claude does
-//!   when a background task ends, writing REPORT.
+//!   when a background task ends, writing REPORT and then following SCRIPT,
+//!   when there is one.
 //!
 //! With `--replay-user-messages`, it prints each message back as it takes it.
 //!
@@ -210,10 +211,11 @@ async fn turn(session: &str, mcp: &Value, prompt: &str, n: &mut u32) -> (String,
             "sleep" => tokio::time::sleep(std::time::Duration::from_secs(rest.parse().unwrap_or(1))).await,
             "fail" => is_error = true,
             "background" => {
-                let mut parts = rest.split('|').map(str::trim);
+                let mut parts = rest.splitn(4, '|').map(str::trim);
                 let secs: u64 = parts.next().and_then(|p| p.parse().ok()).unwrap_or(1);
                 let what = parts.next().unwrap_or("a job").to_string();
                 let report = unescape(parts.next().unwrap_or("done"));
+                let script = unescape(parts.next().unwrap_or_default());
                 *n += 1;
                 let (task, tool) = (format!("agent{n}"), format!("toolu_bg{n}"));
                 out(
@@ -230,6 +232,7 @@ async fn turn(session: &str, mcp: &Value, prompt: &str, n: &mut u32) -> (String,
                            "content": [{"type": "tool_result", "tool_use_id": tool, "content": "Async agent launched"}]}}),
                 );
                 let session = session.to_string();
+                let (mcp, mut calls) = (mcp.clone(), *n * 1000);
                 std::thread::spawn(move || {
                     out(
                         json!({"type": "assistant", "parent_tool_use_id": tool, "session_id": session,
@@ -241,6 +244,16 @@ async fn turn(session: &str, mcp: &Value, prompt: &str, n: &mut u32) -> (String,
                                "status": "completed", "summary": report, "session_id": session}),
                     );
                     say(&session, &report);
+                    if !script.is_empty() {
+                        // The main thread's runtime is blocked reading stdin.
+                        let rt = tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()
+                            .unwrap();
+                        let own: std::pin::Pin<Box<dyn Future<Output = (String, bool)>>> =
+                            Box::pin(turn(&session, &mcp, &script, &mut calls));
+                        rt.block_on(own);
+                    }
                     out(
                         json!({"type": "result", "subtype": "success", "is_error": false, "result": report,
                                "session_id": session, "num_turns": 1, "duration_ms": 1, "total_cost_usd": 0.0,

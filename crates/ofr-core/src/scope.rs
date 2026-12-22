@@ -28,26 +28,34 @@ pub(crate) enum Entry {
     At { stage: String, inputs: String },
 }
 
-/// Drive `scope` in `driver`'s session until it reaches `end`; returns the
-/// outputs named on the edge to `end`, the scope's result.
-pub(crate) async fn drive(
+/// The child runs of a scope, by worker, kept for later visits.
+type Children = HashMap<String, Live>;
+
+/// Drive a nested `scope` in `driver`'s session until it reaches `end`; returns
+/// the outputs named on the edge to `end`, the scope's result.
+async fn drive(
     inner: &Arc<Inner>,
     ctx: &Arc<TaskCtx>,
     driver: &mut Live,
     scope: Scope<'_>,
     entry: Entry,
 ) -> Result<String, Stop> {
-    let mut children: HashMap<String, Live> = HashMap::new();
+    let mut children = Children::new();
     let result = walk(inner, ctx, driver, scope, entry, &mut children).await;
     // Child runs live as long as their scope: a later visit continues them.
-    let outcome = match &result {
-        Err(stop) if stop.state == RunState::Cancelled => Err(Stop::cancelled()),
+    close_children(inner, ctx, children, result.as_ref().err()).await;
+    result
+}
+
+/// Close a scope's child runs, as cancelled when that is what stopped it.
+async fn close_children(inner: &Arc<Inner>, ctx: &Arc<TaskCtx>, children: Children, stop: Option<&Stop>) {
+    let outcome = match stop {
+        Some(stop) if stop.state == RunState::Cancelled => Err(Stop::cancelled()),
         _ => Ok(()),
     };
-    for (_, child) in children.drain() {
+    for (_, child) in children {
         close_run(inner, ctx, child, outcome.clone()).await;
     }
-    result
 }
 
 async fn walk(
@@ -56,7 +64,7 @@ async fn walk(
     driver: &mut Live,
     scope: Scope<'_>,
     entry: Entry,
-    children: &mut HashMap<String, Live>,
+    children: &mut Children,
 ) -> Result<String, Stop> {
     let factory = &ctx.factory.factory;
     let (mut current, mut inputs, mut intro) = match entry {
@@ -268,6 +276,13 @@ async fn edge(
     driver.point.lock().unwrap().enter(stage_gates, gates, Some(drive));
     let mut message = message;
     loop {
+        // What a person wrote while a stage ran goes in with its outputs.
+        if ctx.conversation && driver.run.parent.is_none() && !ctx.replaying() {
+            let _ = inner.take_queued(ctx, |text, _| {
+                message = blueprint::with_messages(text, &message);
+                Ok::<_, std::convert::Infallible>(())
+            });
+        }
         let outcome = send(inner, ctx, driver, &message).await?;
         let (finished, opened) = {
             let mut p = driver.point.lock().unwrap();
@@ -391,6 +406,34 @@ fn question(
     }
 }
 
+/// Walk the blueprint to `end`, then, in a conversation, talk with a person.
+/// A follow-up that needs work enters the stage the foreman names, and the
+/// walk goes on from there (Warp: "A follow-up resumes the stage it concerns
+/// rather than repeating intake").
+async fn walk_and_talk(
+    inner: &Arc<Inner>,
+    ctx: &Arc<TaskCtx>,
+    live: &mut Live,
+    scope: Scope<'_>,
+    entry: Entry,
+    children: &mut Children,
+) -> Result<(), Stop> {
+    let mut entry = entry;
+    loop {
+        live.run.result = Some(walk(inner, ctx, live, scope, entry, children).await?);
+        if !ctx.conversation || live.run.parent.is_some() {
+            return Ok(());
+        }
+        let Some(next) = crate::chat::converse(inner, ctx, live, Some(&scope)).await? else {
+            return Ok(());
+        };
+        entry = Entry::At {
+            stage: next.to,
+            inputs: next.inputs.unwrap_or_default(),
+        };
+    }
+}
+
 /// Run a whole blueprint task in its root run.
 pub(crate) async fn run_task(
     inner: &Arc<Inner>,
@@ -413,20 +456,13 @@ pub(crate) async fn run_task(
         Ok(l) => l,
         Err(run) => return *run,
     };
-    let result = match scope {
-        Some(scope) => drive(inner, ctx, &mut live, scope, entry).await,
+    // A conversation's child runs stay open after `end`, so a follow-up
+    // continues them, until the task ends.
+    let mut children = Children::new();
+    let outcome = match scope {
+        Some(scope) => walk_and_talk(inner, ctx, &mut live, scope, entry, &mut children).await,
         None => Err(Stop::error("the target stage is not in the blueprint")),
     };
-    let outcome = match result {
-        Ok(outputs) => {
-            live.run.result = Some(outputs);
-            if ctx.conversation && live.run.parent.is_none() {
-                crate::chat::converse(inner, ctx, &mut live).await
-            } else {
-                Ok(())
-            }
-        }
-        Err(stop) => Err(stop),
-    };
+    close_children(inner, ctx, children, outcome.as_ref().err()).await;
     close_run(inner, ctx, live, outcome).await
 }

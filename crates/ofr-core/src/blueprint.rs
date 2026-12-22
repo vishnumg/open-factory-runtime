@@ -111,6 +111,15 @@ impl<'a> Scope<'a> {
             .collect()
     }
 
+    /// Every stage that runs as a child run or nested scope.
+    pub fn all_child_targets(&self) -> Vec<String> {
+        self.stages
+            .iter()
+            .filter(|(_, s)| self.kind(s) != Kind::Inline)
+            .map(|(n, _)| n.clone())
+            .collect()
+    }
+
     fn label(&self) -> String {
         match self.stage {
             None => "the root scope".into(),
@@ -388,6 +397,32 @@ pub(crate) fn answers_message(answers: &[QuestionView], gates: &[(String, Gate)]
         None => s.push_str("Carry on with the stage. When it is done, call `finish_stage`."),
     }
     s
+}
+
+/// Your first message after the blueprint reached `end`, sent to the foreman
+/// with how to send the work on.
+pub(crate) fn follow_up_message(scope: &Scope, text: &str) -> String {
+    let mut s = format!(
+        "{}\n\n---\nThe blueprint has reached `{END}`, and the task stays open. Answer a question yourself. When \
+         this needs work, do not do it in this session or with helpers of your own: call `finish_stage` with \
+         `to`, the stage it concerns, and `inputs`, what that stage needs to know. The work then follows the \
+         blueprint's edges and gates from there, and stages keep the workers and conversations they had. The \
+         stages:\n",
+        text.trim()
+    );
+    for name in scope.stages.keys() {
+        let _ = writeln!(s, "- {}", target_text(scope, name));
+    }
+    s
+}
+
+/// Messages a person sent while a stage was running, put before what the
+/// scope's worker is told next.
+pub(crate) fn with_messages(messages: &str, next: &str) -> String {
+    format!(
+        "While that was running, you were sent this message. Take it into account in what you do next, \
+         and in the next stage's `inputs`:\n{messages}\n\n---\n{next}"
+    )
 }
 
 /// The answer to a run's question when no edge held.

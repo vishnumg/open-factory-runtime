@@ -125,6 +125,13 @@ CREATE TABLE messages (
 );
 CREATE INDEX messages_task ON messages (task, seq);
 "#,
+    r#"
+CREATE TABLE followed_pull_requests (
+    task TEXT NOT NULL REFERENCES tasks (id),
+    url TEXT NOT NULL,
+    PRIMARY KEY (task, url)
+);
+"#,
 ];
 
 /// Deliveries kept per factory and source; older ones are dropped (ofr's choice).
@@ -253,6 +260,30 @@ impl SqliteStore {
     }
 }
 
+impl SqliteStore {
+    fn write_question(conn: &Connection, q: &QuestionView) -> anyhow::Result<()> {
+        conn.execute(
+            "INSERT INTO questions (id, task, body, opened_at) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (id) DO UPDATE SET body = excluded.body",
+            params![
+                q.id.to_string(),
+                q.task.to_string(),
+                serde_json::to_string(q)?,
+                ts(&q.opened_at)
+            ],
+        )?;
+        Ok(())
+    }
+
+    fn write_message(conn: &Connection, task: TaskId, message: &SendMessage) -> anyhow::Result<()> {
+        conn.execute(
+            "INSERT INTO messages (task, body) VALUES (?1, ?2)",
+            params![task.to_string(), serde_json::to_string(message)?],
+        )?;
+        Ok(())
+    }
+}
+
 impl Store for SqliteStore {
     fn put_factory(&self, factory: &FactoryView) -> anyhow::Result<()> {
         self.conn.lock().unwrap().execute(
@@ -342,17 +373,7 @@ impl Store for SqliteStore {
     }
 
     fn put_question(&self, q: &QuestionView) -> anyhow::Result<()> {
-        self.conn.lock().unwrap().execute(
-            "INSERT INTO questions (id, task, body, opened_at) VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT (id) DO UPDATE SET body = excluded.body",
-            params![
-                q.id.to_string(),
-                q.task.to_string(),
-                serde_json::to_string(q)?,
-                ts(&q.opened_at)
-            ],
-        )?;
-        Ok(())
+        Self::write_question(&self.conn.lock().unwrap(), q)
     }
 
     fn task_ids_with_prefix(&self, prefix: &str) -> anyhow::Result<Vec<TaskId>> {
@@ -435,11 +456,7 @@ impl Store for SqliteStore {
     }
 
     fn queue_message(&self, task: TaskId, message: &SendMessage) -> anyhow::Result<()> {
-        self.conn.lock().unwrap().execute(
-            "INSERT INTO messages (task, body) VALUES (?1, ?2)",
-            params![task.to_string(), serde_json::to_string(message)?],
-        )?;
-        Ok(())
+        Self::write_message(&self.conn.lock().unwrap(), task, message)
     }
 
     fn queued_messages(&self, task: TaskId) -> anyhow::Result<Vec<SendMessage>> {
@@ -457,6 +474,58 @@ impl Store for SqliteStore {
             .lock()
             .unwrap()
             .execute("DELETE FROM messages WHERE task = ?1", [task.to_string()])?;
+        Ok(())
+    }
+
+    fn answer_with_messages(&self, q: &QuestionView) -> anyhow::Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        Self::write_question(&tx, q)?;
+        tx.execute("DELETE FROM messages WHERE task = ?1", [q.task.to_string()])?;
+        Ok(tx.commit()?)
+    }
+
+    fn follow_pull_request(&self, task: TaskId, url: &str) -> anyhow::Result<()> {
+        self.conn.lock().unwrap().execute(
+            "INSERT OR IGNORE INTO followed_pull_requests (task, url) VALUES (?1, ?2)",
+            params![task.to_string(), url],
+        )?;
+        Ok(())
+    }
+
+    fn followed_pull_requests(&self) -> anyhow::Result<Vec<(TaskId, String)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT task, url FROM followed_pull_requests ORDER BY rowid")?;
+        let items = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .map(|r| {
+                let (task, url) = r?;
+                Ok((task.parse()?, url))
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        Ok(items)
+    }
+
+    fn deliver_pull_request(&self, task: TaskId, url: &str, message: &SendMessage) -> anyhow::Result<bool> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let followed = tx.execute(
+            "DELETE FROM followed_pull_requests WHERE task = ?1 AND url = ?2",
+            params![task.to_string(), url],
+        )?;
+        if followed == 0 {
+            return Ok(false);
+        }
+        Self::write_message(&tx, task, message)?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    fn unfollow_pull_requests(&self, task: TaskId) -> anyhow::Result<()> {
+        self.conn
+            .lock()
+            .unwrap()
+            .execute("DELETE FROM followed_pull_requests WHERE task = ?1", [task.to_string()])?;
         Ok(())
     }
 

@@ -18,7 +18,9 @@ use std::time::Duration;
 
 use futures::StreamExt;
 use ofr_client::{ActivityQuery, Client, TaskQuery};
-use ofr_core::{Adapters, Forge, Harness, Integration, Mount, Runtime, RuntimeConfig};
+use ofr_core::{
+    Adapters, Forge, Harness, Integration, Mount, PullRequestCheck, PullRequestState, Runtime, RuntimeConfig,
+};
 use ofr_types::{
     Activity, ActivityKind, Answer, EndTask, QuestionKind, RunState, SecretRole, SecretSource, SendMessage, SubmitTask,
     Target, TaskView,
@@ -426,7 +428,46 @@ impl StubForge {
     }
 }
 
+/// The stub forge's pull requests by URL; one not listed does not exist.
+static PULLS: std::sync::Mutex<Vec<(String, PullRequestState)>> = std::sync::Mutex::new(Vec::new());
+
+/// Set a stub pull request's state; returns its URL.
+fn pull(number: u32, state: PullRequestState) -> String {
+    let url = format!("https://forge.example/acme/app/pull/{number}");
+    let mut pulls = PULLS.lock().unwrap();
+    pulls.retain(|(u, _)| *u != url);
+    pulls.push((url.clone(), state));
+    url
+}
+
+fn merged(commit: &str) -> PullRequestState {
+    PullRequestState::Merged {
+        branch: "main".into(),
+        commit: commit.into(),
+    }
+}
+
+#[async_trait::async_trait]
 impl Forge for StubForge {
+    fn pull_request(&self, url: &str) -> Option<String> {
+        url.starts_with("https://forge.example/").then(|| url.to_string())
+    }
+    async fn check_pull_request(
+        &self,
+        url: &str,
+        _token: Option<&str>,
+        _tag: Option<&str>,
+    ) -> anyhow::Result<Option<PullRequestCheck>> {
+        let pulls = PULLS.lock().unwrap();
+        let (_, state) = pulls
+            .iter()
+            .find(|(u, _)| u == url)
+            .ok_or_else(|| anyhow::anyhow!("no such pull request"))?;
+        Ok(Some(PullRequestCheck {
+            state: state.clone(),
+            tag: None,
+        }))
+    }
     fn clone_url(&self, owner: &str, name: &str) -> String {
         format!("file:///forge/{owner}/{name}.git")
     }
@@ -4941,6 +4982,141 @@ async fn background_work_keeps_a_task_at_a_gate_awake() {
 
 fn sleeps(a: &Activity) -> bool {
     matches!(&a.kind, ActivityKind::Notice { message } if message.contains("sandbox sleeps"))
+}
+
+/// A merge reaches the task that follows the pull request (ofr's choice; the
+/// spec is silent after `end`): the foreman gets one message, whether it is
+/// waiting for you, a stage is at a gate, or ofrd was down. A pull request
+/// closed unmerged says nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_merge_reaches_the_task_once() {
+    if !docker_available().await {
+        return;
+    }
+    let quick = |c: &mut RuntimeConfig| c.follow_interval = Duration::from_millis(300);
+    let ofrd = Ofrd::start_tuned(DataDir::new(), &[], STUB_LOGIN, quick).await;
+    let c = &ofrd.client;
+    let f = factory(&[
+        ("factory.yaml", manifest("codeForges: [stub]\n")),
+        ("runners/box.yaml", runner("")),
+        ("workers/foreman/worker.md", worker("workerRole: foreman", "Foreman.")),
+    ]);
+    let (one, two, three) = (
+        pull(1, PullRequestState::Unmerged),
+        pull(2, PullRequestState::Unmerged),
+        pull(3, merged("ccc")),
+    );
+    let task = submit(
+        c,
+        f.path(),
+        None,
+        &format!(
+            "follow: https://elsewhere.example/pull/1\nfollow: https://forge.example/none\nfollow: {three}\n\
+             follow: {one}\nfollow: {one}\nfollow: {two}\nsay: opened"
+        ),
+    )
+    .await;
+    let id = task.id.to_string();
+    let seen = next_turn(c, &task, 0).await;
+    let refused = tool_errors(&seen);
+    assert_eq!(refused.len(), 2, "{refused:?}");
+    assert!(refused[0].contains("code forges (stub)"), "{refused:?}");
+    assert!(refused[1].contains("no such pull request"), "{refused:?}");
+    assert!(
+        seen.iter().any(|a| matches!(&a.kind,
+            ActivityKind::ToolResult { output, is_error: false, .. } if output.contains("`main` as commit ccc"))),
+        "{seen:#?}"
+    );
+
+    // Merged while the task waits for you: the foreman takes a turn about it.
+    pull(1, merged("aaa"));
+    let after = seen.last().unwrap().seq;
+    let seen = next_turn(c, &task, after).await;
+    let from_forge = |seen: &[Activity]| -> Vec<String> {
+        seen.iter()
+            .filter_map(|a| match &a.kind {
+                ActivityKind::UserMessage { text, by: Some(b), .. } if b == "stub" => Some(text.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    assert_eq!(
+        from_forge(&seen),
+        [format!("{one} was merged into `main` as commit aaa.")]
+    );
+
+    // Merged while ofrd was down: delivered when it is back, and never again.
+    let dir = ofrd.stop().await;
+    pull(2, merged("bbb"));
+    let ofrd = Ofrd::start_tuned(dir, &[], STUB_LOGIN, quick).await;
+    let c = &ofrd.client;
+    let seen = next_turn(c, &task, seen.last().unwrap().seq).await;
+    assert_eq!(
+        from_forge(&seen),
+        [format!("{two} was merged into `main` as commit bbb.")]
+    );
+    let dir = ofrd.stop().await;
+    let ofrd = Ofrd::start_tuned(dir, &[], STUB_LOGIN, quick).await;
+    let c = &ofrd.client;
+
+    // One closed without merging changes nothing.
+    let four = pull(4, PullRequestState::Unmerged);
+    c.send_message(&id, &say(&format!("follow: {four}\nhistory")))
+        .await
+        .unwrap();
+    let seen = next_turn(c, &task, seen.last().unwrap().seq).await;
+    assert!(messages(&seen).contains(&"history 4".to_string()), "{seen:#?}");
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    c.end_task(&id, &EndTask::default()).await.unwrap();
+    let (done, activity) = finish(c, &task).await;
+    assert_eq!(done.state, RunState::Succeeded, "{activity:#?}");
+    assert_eq!(from_forge(&activity).len(), 2, "{activity:#?}");
+    ofrd.stop().await;
+}
+
+/// A merge while a stage waits at its gate reaches the foreman when that
+/// stage returns.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_merge_during_a_stage_waits_for_the_foreman() {
+    if !docker_available().await {
+        return;
+    }
+    let ofrd = Ofrd::start_tuned(DataDir::new(), &[], STUB_LOGIN, |c| {
+        c.follow_interval = Duration::from_millis(300);
+    })
+    .await;
+    let c = &ofrd.client;
+    let f = followed_up();
+    let yaml = f.path().join("factory.yaml");
+    let text = std::fs::read_to_string(&yaml).unwrap();
+    std::fs::write(&yaml, format!("{text}codeForges: [stub]\n")).unwrap();
+    let url = pull(10, PullRequestState::Unmerged);
+    let task = submit_to(
+        c,
+        f.path(),
+        Target::default(),
+        &format!("follow: {url}\nfinish: implement | | build it"),
+    )
+    .await;
+    let id = task.id.to_string();
+    let seen = until(c, &task, 0, is_question).await;
+    pull(10, merged("ddd"));
+    let seen = until(
+        c,
+        &task,
+        seen.last().unwrap().seq,
+        |a| matches!(&a.kind, ActivityKind::UserMessage { by: Some(b), queued: true, .. } if b == "stub"),
+    )
+    .await;
+    assert_eq!(c.task(&id).await.unwrap().stage.as_deref(), Some("review"));
+    c.answer_gate(&id, "review", "approval", &answer(SHIP_IT))
+        .await
+        .unwrap();
+    let seen = next_turn(c, &task, seen.last().unwrap().seq).await;
+    assert!(edges(&seen).contains(&"done->end".to_string()), "{seen:#?}");
+    // The foreman had it with the review's outputs, so no turn is owed.
+    assert_eq!(c.task(&id).await.unwrap().state, RunState::Blocked);
+    ofrd.stop().await;
 }
 
 /// A stand-in OTLP/HTTP collector: it keeps every span it receives, with the

@@ -24,6 +24,7 @@
 //! - `finish: TO | OUTPUTS | INPUTS`: the agent calls `finish_stage`; empty parts are left out.
 //! - `gate: NAME | NOTE`: the agent calls `open_gate`.
 //! - `end: SUMMARY`: the agent calls `end_task`.
+//! - `follow: URL`: the agent calls `follow_pull_request`.
 //! - `score: LABEL | REASONING`: the agent, as a scorer's judge, calls `submit_score`.
 //! - `visit`: the agent writes `visit N`, counting the messages that asked so in
 //!   this process, which shows a session was continued.
@@ -318,6 +319,9 @@ async fn turn(session: &str, mcp: &Value, prompt: &str, n: &mut u32) -> (String,
             }
             "end" => {
                 last = tool(session, mcp, n, "end_task", json!({"summary": unescape(rest)})).await;
+            }
+            "follow" => {
+                last = tool(session, mcp, n, "follow_pull_request", json!({"url": rest})).await;
             }
             "score" => {
                 let (label, reasoning) = rest

@@ -45,6 +45,8 @@ pub struct RuntimeConfig {
     pub conversation_sleep: std::time::Duration,
     /// How long a conversation waits for your message before it ends.
     pub conversation_end: std::time::Duration,
+    /// How often each followed pull request is checked.
+    pub follow_interval: std::time::Duration,
     /// Where ofrd keeps its OIDC signing key for cloud identity, created on
     /// first start. `None` turns cloud identity off.
     pub identity_key: Option<PathBuf>,
@@ -63,6 +65,7 @@ impl Default for RuntimeConfig {
             control_host: None,
             conversation_sleep: std::time::Duration::from_secs(30 * 60),
             conversation_end: std::time::Duration::from_secs(7 * 24 * 3600),
+            follow_interval: std::time::Duration::from_secs(60),
             identity_key: None,
             ingress_url: None,
             telemetry: None,
@@ -356,14 +359,22 @@ impl Inner {
         self.tasks.lock().unwrap().get(&id).cloned()
     }
 
-    /// Keep a message for the foreman's next turn.
-    pub(crate) fn queue(&self, ctx: &TaskCtx, message: SendMessage) -> anyhow::Result<()> {
+    /// Keep a message for the foreman's next turn, once `save` has stored it.
+    /// Returns what `save` did: whether there was a message to keep.
+    pub(crate) fn queue(
+        &self,
+        ctx: &TaskCtx,
+        message: SendMessage,
+        save: impl FnOnce(&SendMessage) -> anyhow::Result<bool>,
+    ) -> anyhow::Result<bool> {
         let mut inbox = ctx.inbox.lock().unwrap();
-        self.adapters.store.queue_message(ctx.id, &message)?;
+        if !save(&message)? {
+            return Ok(false);
+        }
         inbox.push(message);
         ctx.touch();
         ctx.inbox_ready.notify_one();
-        Ok(())
+        Ok(true)
     }
 
     /// Take the messages waiting for the foreman, as one text and who sent
@@ -470,6 +481,7 @@ impl Runtime {
         rt.resume_benchmarks();
         rt.inner.prune_copies();
         tokio::spawn(crate::automations::schedule_loop(rt.inner.clone()));
+        tokio::spawn(crate::follow::follow_loop(rt.inner.clone()));
         if let Some(t) = rt.inner.config.telemetry.clone() {
             tokio::spawn(crate::telemetry::run(rt.inner.clone(), t));
         }
@@ -986,6 +998,7 @@ impl Runtime {
                         text: text.clone(),
                         by: by.clone(),
                     },
+                    |m| self.inner.adapters.store.queue_message(id, m).map(|()| true),
                 )?;
                 emit(
                     &self.inner,
@@ -1393,6 +1406,7 @@ fn spawn_flow(inner: &Arc<Inner>, ctx: Arc<TaskCtx>, root: RunView, entry: Optio
             let _ = inner.adapters.store.put_task(&task);
         }
         let _ = inner.adapters.store.clear_messages(ctx.id);
+        let _ = inner.adapters.store.unfollow_pull_requests(ctx.id);
         crate::scoring::task_ended(&inner, &ctx, &finished);
         ctx.cancel.cancel();
         if let Some(o) = &ctx.outbox {
@@ -1445,6 +1459,8 @@ fn end_unrecoverable(inner: &Arc<Inner>, id: TaskId, why: &str) {
     task.state = RunState::Error;
     task.finished_at = Some(now);
     let _ = store.put_task(&task);
+    let _ = store.clear_messages(id);
+    let _ = store.unfollow_pull_requests(id);
     if let Ok(steps) = journal(store.as_ref(), id) {
         let runner = inner.adapters.runner.clone();
         let ids = crate::journal::sandboxes(steps.iter().map(|(_, s)| s));

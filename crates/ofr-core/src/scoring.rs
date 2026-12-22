@@ -487,7 +487,7 @@ fn transcript(task: &TaskView, items: &[&Activity]) -> String {
             current = Some(a.run);
         }
         let line = match &a.kind {
-            ActivityKind::Message { text } => format!("**Agent:** {}\n", text.trim()),
+            ActivityKind::Message { text, .. } => format!("**Agent:** {}\n", text.trim()),
             ActivityKind::ToolCall { name, input, .. } => {
                 let input = serde_json::to_string(input).unwrap_or_default();
                 format!("**Tool call** `{name}`: `{}`\n", cut(&input, MAX_TOOL_OUTPUT))

@@ -1129,15 +1129,50 @@ pub enum ActivityKind {
         session: Option<String>,
     },
     /// Text the agent wrote.
-    Message { text: String },
+    Message {
+        text: String,
+        /// The subagent that wrote it, when not the run's own agent: the
+        /// subagent's id from [`ActivityKind::Subagent`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent: Option<String>,
+    },
     /// The agent called a tool.
-    ToolCall { id: String, name: String, input: Value },
+    ToolCall {
+        id: String,
+        name: String,
+        input: Value,
+        /// The subagent that called it, as in [`ActivityKind::Message`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent: Option<String>,
+    },
     /// A tool returned.
     ToolResult {
         id: String,
         output: String,
         #[serde(default)]
         is_error: bool,
+        /// The subagent whose tool it was, as in [`ActivityKind::Message`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent: Option<String>,
+    },
+    /// A subagent the run's agent started inside its session, such as a
+    /// Claude Code `Agent` call, changed state. It may keep working in the
+    /// background after the agent's turn ends. Its own messages and tool calls
+    /// carry its `id` as `agent`.
+    Subagent {
+        /// The id of the tool call that started it.
+        id: String,
+        /// `running`, then `completed`, `failed` or `stopped`.
+        status: String,
+        /// What it was asked to do, in a few words.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
+        /// What it is doing now, while it runs.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        activity: Option<String>,
+        /// Its final report, when it ended.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        summary: Option<String>,
     },
     /// The task entered a blueprint stage (§5.3).
     StageStarted {
@@ -1237,6 +1272,10 @@ pub enum ActivityKind {
         turns: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         duration_ms: Option<u64>,
+        /// The agent started this turn by itself, such as when a background
+        /// subagent finished, so it answers no message.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        unprompted: bool,
     },
 }
 

@@ -585,7 +585,7 @@ fn messages(activity: &[Activity]) -> Vec<String> {
     activity
         .iter()
         .filter_map(|a| match &a.kind {
-            ActivityKind::Message { text } => Some(text.clone()),
+            ActivityKind::Message { text, .. } => Some(text.clone()),
             _ => None,
         })
         .collect()
@@ -4236,6 +4236,75 @@ async fn a_foreman_task_is_a_conversation() {
     let (other, activity) = finish(c, &other).await;
     assert_eq!(other.state, RunState::Succeeded);
     assert!(!kinds(&activity).contains(&"your_turn".to_string()), "{activity:#?}");
+    ofrd.stop().await;
+}
+
+/// A background subagent keeps working after the foreman's turn: its lines
+/// carry its id, and when it finishes, the foreman's own turn about it
+/// becomes its last message, without taking the place of the reply to your
+/// next message (ofr's choice).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_background_subagent_reports_without_answering_your_next_message() {
+    if !docker_available().await {
+        return;
+    }
+    let ofrd = Ofrd::start(&[]).await;
+    let c = &ofrd.client;
+    let f = basic("", "description: helps");
+    let task = submit(
+        c,
+        f.path(),
+        None,
+        "background: 2 | Port renderer | PR 5 is ready\nsay: started",
+    )
+    .await;
+    let id = task.id.to_string();
+    let seen = next_turn(c, &task, 0).await;
+    let Some(ActivityKind::YourTurn { message, question }) = seen.last().map(|a| a.kind.clone()) else {
+        unreachable!()
+    };
+    assert_eq!(message, "started");
+    assert!(seen.iter().any(|a| matches!(&a.kind,
+        ActivityKind::Subagent { status, description: Some(d), .. } if status == "running" && d == "Port renderer")));
+
+    // The subagent finishes while the task waits for you.
+    let later = until(
+        c,
+        &task,
+        seen.last().unwrap().seq,
+        |a| matches!(&a.kind, ActivityKind::YourTurn { message, .. } if message == "PR 5 is ready"),
+    )
+    .await;
+    let Some(ActivityKind::YourTurn { question: same, .. }) = later.last().map(|a| a.kind.clone()) else {
+        unreachable!()
+    };
+    assert_eq!(same, question, "still the same turn of yours");
+    assert!(later.iter().chain(&seen).any(|a| matches!(&a.kind,
+        ActivityKind::Message { text, agent: Some(_) } if text == "working on Port renderer")));
+    assert!(later.iter().any(|a| matches!(&a.kind,
+        ActivityKind::Subagent { status, summary: Some(s), .. } if status == "completed" && s == "PR 5 is ready")));
+    assert!(
+        later
+            .iter()
+            .any(|a| matches!(a.kind, ActivityKind::Result { unprompted: true, .. }))
+    );
+    let waiting = c.task(&id).await.unwrap();
+    assert_eq!(waiting.state, RunState::Blocked);
+    assert_eq!(
+        waiting.questions.iter().find(|q| q.is_open()).unwrap().prompt,
+        "PR 5 is ready"
+    );
+
+    // Your next message gets its own reply, not the subagent's report.
+    c.send_message(&id, &say("say: two")).await.unwrap();
+    let seen = next_turn(c, &task, later.last().unwrap().seq).await;
+    let Some(ActivityKind::YourTurn { message, .. }) = seen.last().map(|a| a.kind.clone()) else {
+        unreachable!()
+    };
+    assert_eq!(message, "two", "{seen:#?}");
+    c.end_task(&id, &EndTask::default()).await.unwrap();
+    let (done, _) = finish(c, &task).await;
+    assert_eq!(done.runs[0].result.as_deref(), Some("two"));
     ofrd.stop().await;
 }
 

@@ -184,6 +184,11 @@ pub(crate) struct TaskCtx {
     pub conversation: bool,
     /// Messages sent while the foreman was working, for its next turn.
     pub inbox: Mutex<Vec<(String, Option<String>)>>,
+    /// Turns a run's agent took by itself, such as when a background
+    /// subagent finished, not yet shown to a person waiting for its turn.
+    pub unprompted: Mutex<Vec<(RunId, HarnessOutcome)>>,
+    /// Signalled when `unprompted` grows.
+    pub unprompted_ready: tokio::sync::Notify,
     /// Set when a person ends the conversation, with who did.
     pub end_requested: Mutex<Option<Option<String>>>,
     /// Set for a scorer's judge run: the labels `submit_score` takes. A judge
@@ -1223,6 +1228,8 @@ fn new_ctx(
         flow: Mutex::new(None),
         conversation,
         inbox: Mutex::new(vec![]),
+        unprompted: Mutex::new(vec![]),
+        unprompted_ready: tokio::sync::Notify::new(),
         end_requested: Mutex::new(None),
         judge: None,
         files: vec![],
@@ -2106,6 +2113,9 @@ async fn turn(inner: &Arc<Inner>, ctx: &Arc<TaskCtx>, live: &mut Live, message: 
     let Some(session) = live.session.as_mut() else {
         return Err(Stop::failed("the harness session is closed"));
     };
+    // Turns the agent took by itself before this one are older than its
+    // reply; their activity is already recorded.
+    ctx.unprompted.lock().unwrap().retain(|(run, _)| *run != live.run.id);
     session.send(message).await.map_err(|e| Stop::failed(format!("{e:#}")))
 }
 
@@ -2869,6 +2879,11 @@ async fn start_session(
             emit(&inner, &task, Some(run_id), kind);
         }
     };
+    let task = ctx.clone();
+    let unprompted = move |outcome: HarnessOutcome| {
+        task.unprompted.lock().unwrap().push((run_id, outcome));
+        task.unprompted_ready.notify_one();
+    };
     let session = HarnessSession {
         run: run.id,
         spec: spec.clone(),
@@ -2880,6 +2895,7 @@ async fn start_session(
         auth: c.auth,
         resume,
         emit: Arc::new(emit_kind),
+        unprompted: Arc::new(unprompted),
         raw: Arc::new(raw),
     };
     c.harness
@@ -3169,11 +3185,13 @@ mod tests {
         let secrets = HashSet::from(["hunter2-long".to_string()]);
         let kind = ActivityKind::Message {
             text: "the key is hunter2-long.".into(),
+            agent: None,
         };
         assert_eq!(
             redact(kind, &secrets),
             ActivityKind::Message {
-                text: "the key is [redacted].".into()
+                text: "the key is [redacted].".into(),
+                agent: None,
             }
         );
     }

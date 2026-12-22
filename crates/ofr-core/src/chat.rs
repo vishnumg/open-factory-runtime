@@ -161,6 +161,24 @@ async fn your_turn(inner: &Arc<Inner>, ctx: &Arc<TaskCtx>, live: &mut Live) -> R
                 ctx.waiters.lock().unwrap().remove(&q.id);
                 return Err(Stop::cancelled());
             }
+            _ = ctx.unprompted_ready.notified() => {
+                // The foreman wrote again by itself, such as when a background
+                // subagent finished: that is now its last message.
+                if let Some(text) = unprompted_reply(ctx, live) {
+                    save_run(inner, ctx, &live.run);
+                    q.prompt = text.clone();
+                    let _ = inner.adapters.store.put_question(&q);
+                    emit(
+                        inner,
+                        ctx,
+                        Some(live.run.id),
+                        ActivityKind::YourTurn {
+                            question: q.id,
+                            message: text,
+                        },
+                    );
+                }
+            }
             _ = tokio::time::sleep_until(sleep_at), if !slept => {
                 slept = true;
                 sleep_idle(
@@ -188,4 +206,28 @@ async fn your_turn(inner: &Arc<Inner>, ctx: &Arc<TaskCtx>, live: &mut Live) -> R
     live.run.state = RunState::Inprogress;
     put_state(inner, ctx, &live.run);
     Ok(answered)
+}
+
+/// The last of the turns the run's agent took by itself since it was last
+/// asked, which becomes the run's result; the rest stay recorded as activity.
+fn unprompted_reply(ctx: &Arc<TaskCtx>, live: &mut Live) -> Option<String> {
+    let mine: Vec<_> = {
+        let mut all = ctx.unprompted.lock().unwrap();
+        let (mine, rest) = std::mem::take(&mut *all)
+            .into_iter()
+            .partition(|(run, _)| *run == live.run.id);
+        *all = rest;
+        mine
+    };
+    let mut text = None;
+    for (_, o) in mine {
+        live.run.cost_usd = o.cost_usd.or(live.run.cost_usd);
+        if let Some(t) = o.result.filter(|t| !o.is_error && !t.trim().is_empty()) {
+            text = Some(t);
+        }
+    }
+    if text.is_some() {
+        live.run.result = text.clone();
+    }
+    text
 }

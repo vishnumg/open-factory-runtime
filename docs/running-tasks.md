@@ -130,15 +130,21 @@ message.
 
 - Type your next message in the terminal, or send it with `ofr say TASK "text"`.
   It continues the same session in the same sandbox.
-- A message sent while the foreman is working is delivered when its turn ends.
+- A message sent while the foreman is working is delivered when its turn ends. One
+  sent while a blueprint stage runs is delivered with that stage's outputs, before
+  the foreman chooses the next stage. Waiting messages survive an `ofrd` restart.
+- With a blueprint, a follow-up that needs work goes back through the stages: the
+  foreman names the stage it concerns, and the blueprint's edges and gates apply
+  from there to `end`, where the task waits for you again. Each stage continues the
+  worker run and conversation it had.
 - `ofr end TASK` ends the conversation. The foreman can also end it with its
   `end_task` tool. Either way, the task ends `SUCCEEDED`.
 - After `conversation_sleep_minutes` (default 30) with no message, the sandbox
   stops; your next message starts it again and resumes the session. The
-  sandboxes of the task's runs that have finished, such as its blueprint's
-  stages or workers the foreman spawned, stop too; they stay stopped and are
-  removed when the task ends. After `conversation_end_days` (default 7) the
-  task ends `SUCCEEDED`.
+  sandboxes of its blueprint's stages stop too, and start again when a follow-up
+  returns to them. Those of runs that have finished, such as workers the foreman
+  spawned, stay stopped. All are removed when the task ends. After
+  `conversation_end_days` (default 7) the task ends `SUCCEEDED`.
 
 Tasks aimed at another worker, and tasks started by schedules, webhooks and forge
 events, end after their turn.

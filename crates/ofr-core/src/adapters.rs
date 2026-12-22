@@ -16,7 +16,7 @@ use ofr_ofs::RunSpec;
 use ofr_ofs::model::{InstanceShape, RunnerFile};
 use ofr_types::{
     Activity, ActivityKind, BenchmarkRunId, DeliveryView, FactoryView, QuestionView, RunId, RunState, RunView,
-    ScoreView, SecretSource, TaskId, TaskView,
+    ScoreView, SecretSource, SendMessage, TaskId, TaskView,
 };
 use serde_json::{Map, Value};
 use tokio::io::AsyncWrite;
@@ -63,6 +63,12 @@ pub trait Store: Send + Sync {
     fn put_step(&self, task: TaskId, run: RunId, step: &Value) -> anyhow::Result<()>;
     /// A task's journal, oldest first.
     fn steps(&self, task: TaskId) -> anyhow::Result<Vec<(RunId, Value)>>;
+    /// Keep a message waiting for a task's foreman, after those already kept.
+    fn queue_message(&self, task: TaskId, message: &SendMessage) -> anyhow::Result<()>;
+    /// The messages waiting for a task's foreman, oldest first.
+    fn queued_messages(&self, task: TaskId) -> anyhow::Result<Vec<SendMessage>>;
+    /// Forget a task's waiting messages: the foreman has them, or the task ended.
+    fn clear_messages(&self, task: TaskId) -> anyhow::Result<()>;
     /// Where run blobs, such as raw harness output, are kept.
     fn blob_dir(&self) -> PathBuf;
     /// Insert a score, or replace the one with the same task, scorer and unit.

@@ -67,6 +67,12 @@ pub(crate) enum Step {
         state: RunState,
         reason: String,
     },
+    /// While the foreman waited for your message, a turn it took by itself
+    /// sent the work to a stage (`finished`) or ended the task (`ended`).
+    ActedAlone {
+        finished: Option<Finish>,
+        ended: Option<String>,
+    },
     /// Questions put to a person; their answers are on the question rows.
     Asked {
         questions: Vec<QuestionView>,
@@ -106,6 +112,11 @@ impl Replay {
     /// The run's next step, if the journal has one.
     pub fn next(&mut self, run: RunId) -> Option<Step> {
         self.steps.get_mut(&run).and_then(VecDeque::pop_front)
+    }
+
+    /// The run's next step, left in place.
+    pub fn peek(&self, run: RunId) -> Option<&Step> {
+        self.steps.get(&run).and_then(VecDeque::front)
     }
 }
 

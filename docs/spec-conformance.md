@@ -222,7 +222,16 @@ The spec has no follow-ups; Warp's follow-ups continue the same conversation.
   kind `reply` whose prompt is the foreman's message.
 - `POST /v1/tasks/{id}/messages {text, by}` answers it and is the next turn in the
   same session. While the foreman works, messages wait and go in together when its
-  turn ends.
+  turn ends, or, while a blueprint stage runs, with that stage's outputs. Waiting
+  messages are saved, so a restart keeps them.
+- The spec says nothing about work after `end`; in Warp, "a follow-up resumes the
+  stage it concerns rather than repeating intake". After `end`, `finish_stage` takes
+  any stage of the root scope as `to`, with its `inputs`. The blueprint's edges and
+  gates then hold until the next `end`, where the task waits again. The foreman may
+  do this in answer to a message or in a turn it takes by itself.
+- The child runs of the root scope stay open until a conversation ends, so each
+  follow-up continues the same worker sessions. Their run scorers therefore judge
+  them when the task ends. Tasks that are not conversations end at `end`, as before.
 - The foreman ends the task with the `end_task` tool (its summary becomes the
   result); `POST /v1/tasks/{id}/end` ends it at once, or when the current turn
   ends. Both end `SUCCEEDED`; cancel still cancels.

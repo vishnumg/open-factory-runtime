@@ -78,7 +78,8 @@ pub(crate) struct Point {
 /// The edge choice a scope's worker owes.
 #[derive(Debug, Clone)]
 pub(crate) struct Drive {
-    /// `start`, or the stage the edge leaves.
+    /// `start`, the stage the edge leaves, or `end` once the blueprint is
+    /// done, when a follow-up may enter any stage of the root scope.
     pub from: String,
     /// The edge targets, in order.
     pub edges: Vec<String>,
@@ -139,7 +140,14 @@ impl Point {
         let Some(to) = text("to") else {
             return Err(format!("finish_stage needs `to`: one of {}", list(&drive.edges)));
         };
+        let follow_up = drive.from == crate::blueprint::END;
         if !drive.edges.contains(&to) {
+            if follow_up {
+                return Err(format!(
+                    "the blueprint has no stage `{to}` to send the work to; its stages are {}",
+                    list(&drive.edges)
+                ));
+            }
             return Err(format!(
                 "`{to}` is not an edge out of `{}`; its edges are {} (§5.3)",
                 drive.from,
@@ -186,6 +194,11 @@ impl Point {
             outputs,
             inputs,
         });
+        if follow_up {
+            return Ok(format!(
+                "The work goes to stage `{to}`. End your turn now; ofr runs what comes next."
+            ));
+        }
         Ok(format!(
             "Edge `{}` → `{to}` taken. End your turn now; ofr runs what comes next.",
             drive.from
@@ -421,7 +434,8 @@ fn finish_stage_tool() -> Tool {
         "Name the edge the work takes next, out of `start` or out of the stage ofr gave you (Open Factory \
          Spec §5.3). Use the first edge whose condition holds, in order. ofr runs the next stage; end your \
          turn after this call. If no edge's condition holds, do not call it: end your turn with your \
-         question for a person. A stage handed to you as a child run does not use it: end your turn with \
+         question for a person. Once the blueprint has reached `end`, it sends a follow-up to the stage the \
+         follow-up concerns: any stage of the scope you drive. A stage handed to you as a child run does not use it: end your turn with \
          the stage's outputs, and the run that handed it over names the edge.",
         object_schema(json!({
             "type": "object",

@@ -972,6 +972,8 @@ struct Printer {
     json: bool,
     color: bool,
     workers: HashMap<RunId, String>,
+    /// Each subagent's description, by its id.
+    agents: HashMap<String, String>,
     /// The task's short id, for the commands it prints.
     task: String,
 }
@@ -983,6 +985,7 @@ impl Printer {
             json,
             color,
             workers: HashMap::new(),
+            agents: HashMap::new(),
             task,
         }
     }
@@ -1013,9 +1016,32 @@ impl Printer {
         {
             self.workers.insert(run, worker.clone());
         }
+        if let ActivityKind::Subagent {
+            id,
+            description: Some(d),
+            ..
+        } = &a.kind
+        {
+            self.agents.insert(id.clone(), d.clone());
+        }
+        // A subagent's progress is for the control centre, not the terminal.
+        if matches!(&a.kind, ActivityKind::Subagent { status, activity: Some(_), .. } if status == "running") {
+            return;
+        }
+        let agent = match &a.kind {
+            ActivityKind::Message { agent, .. }
+            | ActivityKind::ToolCall { agent, .. }
+            | ActivityKind::ToolResult { agent, .. } => agent.as_ref(),
+            _ => None,
+        }
+        .map(|id| self.agents.get(id).cloned().unwrap_or_else(|| "subagent".into()));
         let who = a
             .run
             .and_then(|r| self.workers.get(&r).cloned())
+            .map(|w| match &agent {
+                Some(d) => format!("{w} › {}", clip_line(d, 40)),
+                None => w,
+            })
             .map(|w| self.dim(&format!("[{w}]")))
             .unwrap_or_default();
         let line = match &a.kind {
@@ -1169,7 +1195,21 @@ impl Printer {
                     model.as_ref().map(|m| format!(" with {m}")).unwrap_or_default()
                 )
             }
-            ActivityKind::Message { text } => text.trim().to_string(),
+            ActivityKind::Message { text, .. } => text.trim().to_string(),
+            ActivityKind::Subagent {
+                id, status, summary, ..
+            } => {
+                let name = self.agents.get(id).cloned().unwrap_or_else(|| "a subagent".into());
+                match status.as_str() {
+                    "running" => self.dim(&format!("subagent started: {name}")),
+                    "completed" => format!(
+                        "{} {}",
+                        self.bold(&format!("subagent done: {name}")),
+                        clip_line(summary.as_deref().unwrap_or_default(), 300)
+                    ),
+                    other => self.bold(&format!("subagent {other}: {name}")),
+                }
+            }
             ActivityKind::ToolCall { name, input, .. } => {
                 let input = input.to_string();
                 self.dim(&format!("→ {name} {}", clip_line(&input, 160)))
@@ -1183,6 +1223,7 @@ impl Printer {
                 turns,
                 duration_ms,
                 is_error,
+                unprompted,
                 ..
             } => {
                 let mut parts = vec![];
@@ -1199,6 +1240,8 @@ impl Printer {
                     "{} {}",
                     if *is_error {
                         "turn ended with an error"
+                    } else if *unprompted {
+                        "turn done (started by itself)"
                     } else {
                         "turn done"
                     },

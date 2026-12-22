@@ -380,6 +380,10 @@ pub struct HarnessSession {
     /// instead of starting a new one: ofrd restarted while the run waited.
     pub resume: bool,
     pub emit: Arc<dyn Fn(ActivityKind) + Send + Sync>,
+    /// A turn the agent took by itself, answering no message, ended: one a
+    /// background subagent finishing started, between or during the turns
+    /// that [`Session::send`] starts. Its activity was emitted as it happened.
+    pub unprompted: Arc<dyn Fn(HarnessOutcome) + Send + Sync>,
     /// One line of the harness's raw output, kept as a blob.
     pub raw: Arc<dyn Fn(&str) + Send + Sync>,
 }
@@ -425,7 +429,9 @@ pub trait Harness: Send + Sync {
 /// A harness session in progress.
 #[async_trait]
 pub trait Session: Send {
-    /// Send a user message and wait for the turn it starts to end.
+    /// Send a user message and wait for the turn it starts to end. A turn
+    /// the agent took by itself meanwhile is not that turn: it goes to
+    /// [`HarnessSession::unprompted`].
     async fn send(&mut self, message: &str) -> anyhow::Result<HarnessOutcome>;
     /// End the session; the harness process exits.
     async fn close(self: Box<Self>);

@@ -756,7 +756,10 @@ mod tests {
             factory: "f".into(),
             task: t.id,
             run: Some(root.id),
-            kind: ActivityKind::Message { text: "hi".into() },
+            kind: ActivityKind::Message {
+                text: "hi".into(),
+                agent: None,
+            },
         };
         store.append_activity(&mut a).unwrap();
         store.append_activity(&mut a.clone()).unwrap();

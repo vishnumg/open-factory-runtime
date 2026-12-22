@@ -11,15 +11,18 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, anyhow};
 use async_trait::async_trait;
 use futures::StreamExt;
+use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use futures::Stream;
 use ofr_core::{ExecOptions, Harness, HarnessAuthValue, HarnessOutcome, HarnessSession, Mount, ProcessOutput, Session};
 use ofr_types::ActivityKind;
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncWrite, AsyncWriteExt};
+use tokio::sync::mpsc;
 
 /// The `harness.type` this adapter serves.
 pub const HARNESS_TYPE: &str = "claude-code";
@@ -122,6 +125,9 @@ pub fn command(session_id: &str, model: &str, effort: Option<&str>, resume: bool
         "--output-format",
         "stream-json",
         "--verbose",
+        // Each message is printed back when a turn takes it, so a result can
+        // be matched to the message it answers.
+        "--replay-user-messages",
     ]
     .map(String::from)
     .to_vec();
@@ -183,107 +189,201 @@ fn clip(s: String, max: usize) -> String {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Line {
     Activity(Vec<ActivityKind>),
-    /// The turn's final result.
-    Result(HarnessOutcome, ActivityKind),
+    /// A turn's final result. `origin` is what started the turn when claude
+    /// says, such as `task-notification` for a background task that ended.
+    Result {
+        outcome: HarnessOutcome,
+        kind: ActivityKind,
+        origin: Option<String>,
+    },
+    /// claude took one of ofr's messages: `--replay-user-messages` prints
+    /// each back when its turn takes it.
+    Taken,
     Ignored,
 }
 
-/// Map one line of claude's output onto activity.
+/// Maps claude's lines onto activity, remembering which background tasks are
+/// subagents so their state changes are reported and the rest are not.
+#[derive(Debug, Default)]
+pub struct Mapper {
+    /// Each running subagent's task id, with the id of the tool call that started it.
+    agents: HashMap<String, String>,
+}
+
+impl Mapper {
+    /// The subagents that started and have not ended, by the id of the call
+    /// that started each, and forgets them.
+    pub fn running(&mut self) -> Vec<String> {
+        let mut ids: Vec<String> = self.agents.drain().map(|(_, id)| id).collect();
+        ids.sort();
+        ids
+    }
+}
+
+/// Map one line of claude's output onto activity, on its own.
 pub fn map_line(v: &Value) -> Line {
-    let u64_at = |path: &[&str]| {
-        let mut cur = v;
-        for p in path {
-            cur = cur.get(p)?;
-        }
-        cur.as_u64()
-    };
-    match v.get("type").and_then(Value::as_str) {
-        Some("system") if v.get("subtype").and_then(Value::as_str) == Some("init") => {
-            let mut out = vec![ActivityKind::HarnessStarted {
-                harness: HARNESS_TYPE.into(),
-                model: v.get("model").and_then(Value::as_str).map(String::from),
-                session: v.get("session_id").and_then(Value::as_str).map(String::from),
-            }];
-            for s in v.get("mcp_servers").and_then(Value::as_array).into_iter().flatten() {
-                let name = s.get("name").and_then(Value::as_str).unwrap_or("?");
-                let status = s.get("status").and_then(Value::as_str).unwrap_or("?");
-                if status != "connected" {
-                    out.push(ActivityKind::Notice {
-                        message: format!("MCP server `{name}` is {status}"),
-                    });
-                }
+    Mapper::default().line(v)
+}
+
+impl Mapper {
+    /// Map one line of claude's output onto activity.
+    pub fn line(&mut self, v: &Value) -> Line {
+        let u64_at = |path: &[&str]| {
+            let mut cur = v;
+            for p in path {
+                cur = cur.get(p)?;
             }
-            Line::Activity(out)
-        }
-        Some("assistant") => {
-            let mut out = vec![];
-            for block in v
-                .pointer("/message/content")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-            {
-                match block.get("type").and_then(Value::as_str) {
-                    Some("text") => {
-                        let text = block.get("text").and_then(Value::as_str).unwrap_or_default();
-                        if !text.trim().is_empty() {
-                            out.push(ActivityKind::Message { text: text.to_string() });
-                        }
+            cur.as_u64()
+        };
+        let str_at = |key: &str| v.get(key).and_then(Value::as_str).map(String::from);
+        // A subagent's own lines name the tool call that started it.
+        let agent = str_at("parent_tool_use_id");
+        match (
+            v.get("type").and_then(Value::as_str),
+            v.get("subtype").and_then(Value::as_str),
+        ) {
+            (Some("system"), Some("init")) => {
+                let mut out = vec![ActivityKind::HarnessStarted {
+                    harness: HARNESS_TYPE.into(),
+                    model: str_at("model"),
+                    session: str_at("session_id"),
+                }];
+                for s in v.get("mcp_servers").and_then(Value::as_array).into_iter().flatten() {
+                    let name = s.get("name").and_then(Value::as_str).unwrap_or("?");
+                    let status = s.get("status").and_then(Value::as_str).unwrap_or("?");
+                    if status != "connected" {
+                        out.push(ActivityKind::Notice {
+                            message: format!("MCP server `{name}` is {status}"),
+                        });
                     }
-                    Some("tool_use") => out.push(ActivityKind::ToolCall {
-                        id: block.get("id").and_then(Value::as_str).unwrap_or_default().into(),
-                        name: block.get("name").and_then(Value::as_str).unwrap_or_default().into(),
-                        input: block.get("input").cloned().unwrap_or(Value::Null),
-                    }),
-                    _ => {}
                 }
+                Line::Activity(out)
             }
-            Line::Activity(out)
-        }
-        Some("user") => {
-            let mut out = vec![];
-            for block in v
-                .pointer("/message/content")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-            {
-                if block.get("type").and_then(Value::as_str) == Some("tool_result") {
-                    out.push(ActivityKind::ToolResult {
-                        id: block
-                            .get("tool_use_id")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default()
-                            .into(),
-                        output: clip(text_of(block.get("content").unwrap_or(&Value::Null)), 4000),
-                        is_error: block.get("is_error").and_then(Value::as_bool).unwrap_or(false),
-                    });
+            (Some("system"), Some("task_started")) => {
+                if v.get("task_type").and_then(Value::as_str) != Some("local_agent") {
+                    return Line::Ignored;
                 }
+                let (Some(task), Some(id)) = (str_at("task_id"), str_at("tool_use_id")) else {
+                    return Line::Ignored;
+                };
+                self.agents.insert(task, id.clone());
+                Line::Activity(vec![ActivityKind::Subagent {
+                    id,
+                    status: "running".into(),
+                    description: str_at("description"),
+                    activity: None,
+                    summary: None,
+                }])
             }
-            Line::Activity(out)
+            (Some("system"), Some("task_progress")) => {
+                let Some(id) = str_at("task_id").and_then(|t| self.agents.get(&t).cloned()) else {
+                    return Line::Ignored;
+                };
+                Line::Activity(vec![ActivityKind::Subagent {
+                    id,
+                    status: "running".into(),
+                    description: None,
+                    activity: str_at("description").map(|d| clip(d, 300)),
+                    summary: None,
+                }])
+            }
+            (Some("system"), Some("task_notification")) => {
+                let Some(id) = str_at("task_id").and_then(|t| self.agents.remove(&t)) else {
+                    return Line::Ignored;
+                };
+                let status = match v.get("status").and_then(Value::as_str) {
+                    Some("completed") => "completed",
+                    Some("failed") => "failed",
+                    _ => "stopped",
+                };
+                Line::Activity(vec![ActivityKind::Subagent {
+                    id,
+                    status: status.into(),
+                    description: None,
+                    activity: None,
+                    summary: str_at("summary").map(|s| clip(s, 4000)),
+                }])
+            }
+            (Some("assistant"), _) => {
+                let mut out = vec![];
+                for block in v
+                    .pointer("/message/content")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                {
+                    match block.get("type").and_then(Value::as_str) {
+                        Some("text") => {
+                            let text = block.get("text").and_then(Value::as_str).unwrap_or_default();
+                            if !text.trim().is_empty() {
+                                out.push(ActivityKind::Message {
+                                    text: text.to_string(),
+                                    agent: agent.clone(),
+                                });
+                            }
+                        }
+                        Some("tool_use") => out.push(ActivityKind::ToolCall {
+                            id: block.get("id").and_then(Value::as_str).unwrap_or_default().into(),
+                            name: block.get("name").and_then(Value::as_str).unwrap_or_default().into(),
+                            input: block.get("input").cloned().unwrap_or(Value::Null),
+                            agent: agent.clone(),
+                        }),
+                        _ => {}
+                    }
+                }
+                Line::Activity(out)
+            }
+            (Some("user"), _) => {
+                if v.get("isReplay").and_then(Value::as_bool) == Some(true) && agent.is_none() {
+                    return Line::Taken;
+                }
+                let mut out = vec![];
+                for block in v
+                    .pointer("/message/content")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                {
+                    if block.get("type").and_then(Value::as_str) == Some("tool_result") {
+                        out.push(ActivityKind::ToolResult {
+                            id: block
+                                .get("tool_use_id")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .into(),
+                            output: clip(text_of(block.get("content").unwrap_or(&Value::Null)), 4000),
+                            is_error: block.get("is_error").and_then(Value::as_bool).unwrap_or(false),
+                            agent: agent.clone(),
+                        });
+                    }
+                }
+                Line::Activity(out)
+            }
+            (Some("result"), _) => {
+                let is_error = v.get("is_error").and_then(Value::as_bool).unwrap_or(false)
+                    || v.get("subtype").and_then(Value::as_str).is_some_and(|s| s != "success");
+                let text = str_at("result");
+                let cost = v.get("total_cost_usd").and_then(Value::as_f64);
+                let origin = v.pointer("/origin/kind").and_then(Value::as_str).map(String::from);
+                let outcome = HarnessOutcome {
+                    result: text.clone(),
+                    is_error,
+                    cost_usd: cost,
+                };
+                let kind = ActivityKind::Result {
+                    text,
+                    is_error,
+                    cost_usd: cost,
+                    input_tokens: u64_at(&["usage", "input_tokens"]),
+                    output_tokens: u64_at(&["usage", "output_tokens"]),
+                    turns: u64_at(&["num_turns"]),
+                    duration_ms: u64_at(&["duration_ms"]),
+                    unprompted: origin.is_some(),
+                };
+                Line::Result { outcome, kind, origin }
+            }
+            _ => Line::Ignored,
         }
-        Some("result") => {
-            let is_error = v.get("is_error").and_then(Value::as_bool).unwrap_or(false)
-                || v.get("subtype").and_then(Value::as_str).is_some_and(|s| s != "success");
-            let text = v.get("result").and_then(Value::as_str).map(String::from);
-            let cost = v.get("total_cost_usd").and_then(Value::as_f64);
-            let outcome = HarnessOutcome {
-                result: text.clone(),
-                is_error,
-                cost_usd: cost,
-            };
-            let kind = ActivityKind::Result {
-                text,
-                is_error,
-                cost_usd: cost,
-                input_tokens: u64_at(&["usage", "input_tokens"]),
-                output_tokens: u64_at(&["usage", "output_tokens"]),
-                turns: u64_at(&["num_turns"]),
-                duration_ms: u64_at(&["duration_ms"]),
-            };
-            Line::Result(outcome, kind)
-        }
-        _ => Line::Ignored,
     }
 }
 
@@ -396,14 +496,15 @@ impl Harness for ClaudeCli {
             env,
         };
         let process = sandbox.spawn(&argv, &options).await.context("starting claude")?;
+        let shared = Arc::new(Shared::default());
+        let (tx, turns) = mpsc::unbounded_channel();
+        let reader = tokio::spawn(read(process.output, shared.clone(), tx, s.emit, s.raw, s.unprompted));
         Ok(Box::new(ClaudeSession {
             stdin: Some(process.stdin),
-            output: process.output,
+            turns,
+            reader: Some(reader),
             exit: Some(process.exit),
-            pending: Vec::new(),
-            stderr: Vec::new(),
-            emit: s.emit,
-            raw: s.raw,
+            shared,
         }))
     }
 }
@@ -411,51 +512,116 @@ impl Harness for ClaudeCli {
 /// One `claude -p` process. Its streaming JSON input takes one user message per
 /// line and answers each with a turn that ends in a `result` line; the process
 /// keeps running, waiting for the next message, until stdin closes.
-struct ClaudeSession {
-    stdin: Option<Pin<Box<dyn AsyncWrite + Send>>>,
-    output: Pin<Box<dyn Stream<Item = ProcessOutput> + Send>>,
-    exit: Option<Pin<Box<dyn Future<Output = Option<i64>> + Send>>>,
-    pending: Vec<u8>,
-    stderr: Vec<u8>,
-    emit: Arc<dyn Fn(ActivityKind) + Send + Sync>,
-    raw: Arc<dyn Fn(&str) + Send + Sync>,
+/// What the session and its reader share.
+#[derive(Default)]
+struct Shared {
+    /// The end of claude's stderr, for the error when it exits.
+    stderr: Mutex<Vec<u8>>,
+    /// Messages ofr sent whose turn has not ended.
+    asked: AtomicUsize,
+    /// Set by `close`: what claude prints from then on is only kept raw.
+    closing: AtomicBool,
 }
 
-impl ClaudeSession {
-    /// Read output until a turn's result, or until the process ends.
-    async fn read_turn(&mut self) -> Option<HarnessOutcome> {
-        loop {
-            while let Some(i) = self.pending.iter().position(|c| *c == b'\n') {
-                let raw: Vec<u8> = self.pending.drain(..=i).collect();
-                let text = String::from_utf8_lossy(&raw);
-                let text = text.trim();
-                if text.is_empty() {
-                    continue;
-                }
-                (self.raw)(text);
-                let Ok(v) = serde_json::from_str::<Value>(text) else {
-                    tracing::debug!(line = %text, "claude printed a line that is not JSON");
-                    continue;
-                };
-                match map_line(&v) {
-                    Line::Activity(items) => items.into_iter().for_each(|k| (self.emit)(k)),
-                    Line::Result(o, kind) => {
-                        (self.emit)(kind);
-                        return Some(o);
-                    }
-                    Line::Ignored => {}
+struct ClaudeSession {
+    stdin: Option<Pin<Box<dyn AsyncWrite + Send>>>,
+    /// The results of the turns ofr's messages started, in order.
+    turns: mpsc::UnboundedReceiver<HarnessOutcome>,
+    reader: Option<tokio::task::JoinHandle<()>>,
+    exit: Option<Pin<Box<dyn Future<Output = Option<i64>> + Send>>>,
+    shared: Arc<Shared>,
+}
+
+/// Read everything claude prints, as it prints it, whether or not a turn of
+/// ofr's is in progress: background subagents keep working between turns, and
+/// an unread pipe would stall them.
+///
+/// A result answers ofr's message only once claude has taken that message
+/// (it prints it back); any other result ends a turn claude took by itself,
+/// such as when a background subagent finished, and goes to `unprompted`.
+async fn read(
+    mut output: Pin<Box<dyn Stream<Item = ProcessOutput> + Send>>,
+    shared: Arc<Shared>,
+    turns: mpsc::UnboundedSender<HarnessOutcome>,
+    emit: Arc<dyn Fn(ActivityKind) + Send + Sync>,
+    raw: Arc<dyn Fn(&str) + Send + Sync>,
+    unprompted: Arc<dyn Fn(HarnessOutcome) + Send + Sync>,
+) {
+    let mut pending: Vec<u8> = Vec::new();
+    let mut mapper = Mapper::default();
+    // ofr's messages claude has taken since the last result.
+    let mut taken = 0usize;
+    // Whether this claude prints messages back at all.
+    let mut replays = false;
+    while let Some(chunk) = output.next().await {
+        match chunk {
+            ProcessOutput::Stderr(b) => {
+                let mut err = shared.stderr.lock().unwrap();
+                err.extend_from_slice(&b);
+                if err.len() > 16 * 1024 {
+                    let cut = err.len() - 16 * 1024;
+                    err.drain(..cut);
                 }
             }
-            match self.output.next().await? {
-                ProcessOutput::Stderr(b) => {
-                    self.stderr.extend_from_slice(&b);
-                    if self.stderr.len() > 16 * 1024 {
-                        self.stderr.drain(..self.stderr.len() - 16 * 1024);
+            ProcessOutput::Stdout(b) => pending.extend_from_slice(&b),
+        }
+        while let Some(i) = pending.iter().position(|c| *c == b'\n') {
+            let line: Vec<u8> = pending.drain(..=i).collect();
+            let text = String::from_utf8_lossy(&line);
+            let text = text.trim();
+            if text.is_empty() {
+                continue;
+            }
+            raw(text);
+            if shared.closing.load(Ordering::SeqCst) {
+                continue;
+            }
+            let Ok(v) = serde_json::from_str::<Value>(text) else {
+                tracing::debug!(line = %text, "claude printed a line that is not JSON");
+                continue;
+            };
+            match mapper.line(&v) {
+                Line::Activity(items) => items.into_iter().for_each(|k| emit(k)),
+                Line::Taken => {
+                    taken += 1;
+                    replays = true;
+                }
+                Line::Result {
+                    outcome,
+                    mut kind,
+                    origin,
+                } => {
+                    // Without replays, fall back on what claude says started the turn.
+                    let answers =
+                        taken > 0 || (!replays && origin.is_none() && shared.asked.load(Ordering::SeqCst) > 0);
+                    if let ActivityKind::Result { unprompted, .. } = &mut kind {
+                        *unprompted = !answers;
+                    }
+                    emit(kind);
+                    if answers {
+                        taken = 0;
+                        // Only `send` adds, so this cannot go below zero.
+                        if shared.asked.load(Ordering::SeqCst) > 0 {
+                            shared.asked.fetch_sub(1, Ordering::SeqCst);
+                        }
+                        let _ = turns.send(outcome);
+                    } else {
+                        unprompted(outcome);
                     }
                 }
-                ProcessOutput::Stdout(b) => self.pending.extend_from_slice(&b),
+                Line::Ignored => {}
             }
         }
+    }
+    // claude exited, so subagents it never reported ending ended with it.
+    for id in mapper.running() {
+        emit(ActivityKind::Subagent {
+            id,
+            status: "stopped".into(),
+            description: None,
+            activity: None,
+            summary: Some("Its session ended before it finished.".into()),
+        });
     }
 }
 
@@ -465,48 +631,51 @@ impl Session for ClaudeSession {
         let mut line = user_message(message);
         line.push('\n');
         let stdin = self.stdin.as_mut().ok_or_else(|| anyhow!("the session is closed"))?;
-        // A process that has exited fails the write; the read below says why.
+        self.shared.asked.fetch_add(1, Ordering::SeqCst);
         let written = async {
             stdin.write_all(line.as_bytes()).await?;
             stdin.flush().await
         }
         .await;
         if written.is_ok()
-            && let Some(o) = self.read_turn().await
+            && let Some(o) = self.turns.recv().await
         {
             return Ok(o);
+        }
+        // claude exited: the reader saw the end of its output.
+        if let Some(reader) = self.reader.take() {
+            let _ = reader.await;
         }
         let code = match self.exit.take() {
             Some(exit) => exit.await,
             None => None,
         };
-        let err = String::from_utf8_lossy(&self.stderr);
-        let err = err.trim();
+        let err = String::from_utf8_lossy(&self.shared.stderr.lock().unwrap())
+            .trim()
+            .to_string();
         Err(anyhow!(
             "claude exited{} before giving a result{}",
             code.map(|c| format!(" with {c}")).unwrap_or_default(),
             if err.is_empty() {
                 String::new()
             } else {
-                format!(": {}", clip(err.to_string(), 2000))
+                format!(": {}", clip(err, 2000))
             }
         ))
     }
 
     async fn close(mut self: Box<Self>) {
-        // Closing stdin lets claude exit; what it prints on the way out is still kept.
+        self.shared.closing.store(true, Ordering::SeqCst);
         if let Some(mut w) = self.stdin.take() {
             let _ = w.shutdown().await;
         }
+        let reader = self.reader.take();
+        let exit = self.exit.take();
         let drain = async {
-            while let Some(chunk) = self.output.next().await {
-                if let ProcessOutput::Stdout(b) = chunk {
-                    for line in String::from_utf8_lossy(&b).lines() {
-                        (self.raw)(line.trim());
-                    }
-                }
+            if let Some(r) = reader {
+                let _ = r.await;
             }
-            if let Some(exit) = self.exit.take() {
+            if let Some(exit) = exit {
                 exit.await;
             }
         };
@@ -526,11 +695,11 @@ mod tests {
         for line in fixture.lines().filter(|l| !l.trim().is_empty()) {
             match map_line(&serde_json::from_str(line).unwrap()) {
                 Line::Activity(k) => kinds.extend(k),
-                Line::Result(o, k) => {
-                    kinds.push(k);
-                    result = Some(o);
+                Line::Result { outcome, kind, .. } => {
+                    kinds.push(kind);
+                    result = Some(outcome);
                 }
-                Line::Ignored => {}
+                Line::Taken | Line::Ignored => {}
             }
         }
         let names: Vec<&str> = kinds
@@ -579,7 +748,10 @@ mod tests {
         let v = json!({"type": "result", "subtype": "error_max_turns", "is_error": false});
         assert!(matches!(
             map_line(&v),
-            Line::Result(HarnessOutcome { is_error: true, .. }, _)
+            Line::Result {
+                outcome: HarnessOutcome { is_error: true, .. },
+                ..
+            }
         ));
         let v = json!({"type": "system", "subtype": "init", "mcp_servers": [{"name": "ofr", "status": "failed"}]});
         let Line::Activity(k) = map_line(&v) else { panic!() };
@@ -610,5 +782,148 @@ mod tests {
         assert_eq!(cfg["mcpServers"]["linear"]["type"], "sse");
         assert_eq!(cfg["mcpServers"]["local"]["type"], "stdio");
         assert_eq!(cfg["mcpServers"]["ofr"]["headers"]["Authorization"], "Bearer t");
+    }
+
+    #[test]
+    fn subagents_and_their_lines() {
+        let mut m = Mapper::default();
+        let started = json!({"type": "system", "subtype": "task_started", "task_id": "a1", "tool_use_id": "toolu_A",
+                             "description": "Port the renderer", "task_type": "local_agent"});
+        let Line::Activity(k) = m.line(&started) else { panic!() };
+        assert_eq!(
+            k,
+            [ActivityKind::Subagent {
+                id: "toolu_A".into(),
+                status: "running".into(),
+                description: Some("Port the renderer".into()),
+                activity: None,
+                summary: None
+            }]
+        );
+        // A background shell is no subagent.
+        let shell = json!({"type": "system", "subtype": "task_started", "task_id": "b1", "tool_use_id": "toolu_B", "task_type": "local_bash"});
+        assert_eq!(m.line(&shell), Line::Ignored);
+        let progress =
+            json!({"type": "system", "subtype": "task_progress", "task_id": "a1", "description": "Running npm test"});
+        let Line::Activity(k) = m.line(&progress) else { panic!() };
+        assert!(
+            matches!(&k[0], ActivityKind::Subagent { activity: Some(a), status, .. } if a == "Running npm test" && status == "running")
+        );
+        let said = json!({"type": "assistant", "parent_tool_use_id": "toolu_A",
+                          "message": {"content": [{"type": "text", "text": "PR is open"}]}});
+        let Line::Activity(k) = m.line(&said) else { panic!() };
+        assert_eq!(
+            k,
+            [ActivityKind::Message {
+                text: "PR is open".into(),
+                agent: Some("toolu_A".into())
+            }]
+        );
+        let done = json!({"type": "system", "subtype": "task_notification", "task_id": "a1", "status": "completed", "summary": "Opened PR 5"});
+        let Line::Activity(k) = m.line(&done) else { panic!() };
+        assert!(
+            matches!(&k[0], ActivityKind::Subagent { id, status, summary: Some(s), .. }
+            if id == "toolu_A" && status == "completed" && s == "Opened PR 5")
+        );
+        let shell_done =
+            json!({"type": "system", "subtype": "task_notification", "task_id": "b1", "status": "completed"});
+        assert_eq!(m.line(&shell_done), Line::Ignored);
+        let replay = json!({"type": "user", "isReplay": true, "parent_tool_use_id": null, "message": {"role": "user", "content": "hi"}});
+        assert_eq!(m.line(&replay), Line::Taken);
+    }
+
+    fn result(text: &str, origin: Option<&str>) -> String {
+        let mut v = json!({"type": "result", "subtype": "success", "is_error": false, "result": text});
+        if let Some(o) = origin {
+            v["origin"] = json!({"kind": o});
+        }
+        v.to_string()
+    }
+
+    /// Runs the reader over `lines` with `asked` messages sent, and returns
+    /// the results it gave ofr's turns and those it called unprompted.
+    async fn read_lines(lines: Vec<String>, asked: usize) -> (Vec<String>, Vec<String>, Vec<ActivityKind>) {
+        let chunks: Vec<ProcessOutput> = lines
+            .into_iter()
+            .map(|l| ProcessOutput::Stdout(format!("{l}\n").into_bytes().into()))
+            .collect();
+        let shared = Arc::new(Shared::default());
+        shared.asked.store(asked, Ordering::SeqCst);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let emitted = Arc::new(Mutex::new(vec![]));
+        let unprompted = Arc::new(Mutex::new(vec![]));
+        let (e, u) = (emitted.clone(), unprompted.clone());
+        read(
+            Box::pin(futures::stream::iter(chunks)),
+            shared,
+            tx,
+            Arc::new(move |k| e.lock().unwrap().push(k)),
+            Arc::new(|_| {}),
+            Arc::new(move |o: HarnessOutcome| u.lock().unwrap().push(o.result.unwrap_or_default())),
+        )
+        .await;
+        let mut answered = vec![];
+        while let Ok(o) = rx.try_recv() {
+            answered.push(o.result.unwrap_or_default());
+        }
+        let u = unprompted.lock().unwrap().clone();
+        let e = emitted.lock().unwrap().clone();
+        (answered, u, e)
+    }
+
+    #[tokio::test]
+    async fn a_result_answers_a_message_only_once_claude_took_it() {
+        let taken =
+            json!({"type": "user", "isReplay": true, "message": {"role": "user", "content": "moebis?"}}).to_string();
+        // A subagent finished while the task waited, then a person wrote.
+        let (answered, unprompted, emitted) = read_lines(
+            vec![
+                result("PR 5 is ready", Some("task-notification")),
+                taken.clone(),
+                result("Their app differs", None),
+            ],
+            1,
+        )
+        .await;
+        assert_eq!(answered, ["Their app differs"]);
+        assert_eq!(unprompted, ["PR 5 is ready"]);
+        assert!(matches!(&emitted[0], ActivityKind::Result { unprompted: true, .. }));
+        assert!(matches!(&emitted[1], ActivityKind::Result { unprompted: false, .. }));
+        // Even when claude does not say what started a turn, once it prints
+        // messages back, one before the message was taken is not its answer.
+        let (answered, unprompted, _) = read_lines(
+            vec![
+                taken.clone(),
+                result("first", None),
+                result("early", None),
+                taken,
+                result("reply", None),
+            ],
+            2,
+        )
+        .await;
+        assert_eq!(answered, ["first", "reply"]);
+        assert_eq!(unprompted, ["early"]);
+    }
+
+    #[tokio::test]
+    async fn without_replays_a_result_answers_the_open_message() {
+        let (answered, unprompted, _) = read_lines(
+            vec![result("done", Some("task-notification")), result("reply", None)],
+            1,
+        )
+        .await;
+        assert_eq!(answered, ["reply"]);
+        assert_eq!(unprompted, ["done"]);
+    }
+
+    #[tokio::test]
+    async fn a_subagent_still_running_when_claude_exits_is_stopped() {
+        let started = json!({"type": "system", "subtype": "task_started", "task_id": "a1", "tool_use_id": "toolu_A",
+                             "task_type": "local_agent"});
+        let (_, _, emitted) = read_lines(vec![started.to_string()], 0).await;
+        assert!(
+            matches!(emitted.last(), Some(ActivityKind::Subagent { id, status, .. }) if id == "toolu_A" && status == "stopped")
+        );
     }
 }

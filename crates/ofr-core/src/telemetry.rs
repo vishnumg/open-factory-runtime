@@ -619,7 +619,7 @@ fn turn_spans(trace: &TraceInfo, run: RunId, result: &Activity, history: &[Activ
     let events = turn
         .iter()
         .filter_map(|a| match &a.kind {
-            ActivityKind::Message { text } => Some(json!({
+            ActivityKind::Message { text, .. } => Some(json!({
                 "timeUnixNano": nanos(a.time),
                 "name": "message",
                 "attributes": [attr("ofr.text", truncate(text, MAX_TOOL_BYTES))],
@@ -644,12 +644,15 @@ fn turn_spans(trace: &TraceInfo, run: RunId, result: &Activity, history: &[Activ
             id: call_id,
             name,
             input,
+            ..
         } = &call.kind
         else {
             continue;
         };
         let done = turn.iter().find_map(|a| match &a.kind {
-            ActivityKind::ToolResult { id, output, is_error } if id == call_id => Some((a.time, output, *is_error)),
+            ActivityKind::ToolResult {
+                id, output, is_error, ..
+            } if id == call_id => Some((a.time, output, *is_error)),
             _ => None,
         });
         let mut attrs = vec![
@@ -778,7 +781,16 @@ mod tests {
                     session: None,
                 },
             ),
-            item(5, 3, task, Some(root), ActivityKind::Message { text: "looking".into() }),
+            item(
+                5,
+                3,
+                task,
+                Some(root),
+                ActivityKind::Message {
+                    text: "looking".into(),
+                    agent: None,
+                },
+            ),
             item(
                 6,
                 4,
@@ -788,6 +800,7 @@ mod tests {
                     id: "t1".into(),
                     name: "Bash".into(),
                     input: json!({"command": "ls"}),
+                    agent: None,
                 },
             ),
             item(
@@ -799,6 +812,7 @@ mod tests {
                     id: "t1".into(),
                     output: "x".repeat(MAX_TOOL_BYTES + 10),
                     is_error: false,
+                    agent: None,
                 },
             ),
             item(8, 6, task, Some(child), state("helper", RunState::Queued, Some(root))),
@@ -815,6 +829,7 @@ mod tests {
                     output_tokens: Some(20),
                     turns: Some(3),
                     duration_ms: Some(5000),
+                    unprompted: false,
                 },
             ),
             item(

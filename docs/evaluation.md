@@ -143,8 +143,8 @@ startingRepoRefs:
 
 > **Trials do real work.** A trial is an ordinary task: its agents have the
 > same tools, secrets and network as any other run, and whatever they push,
-> comment or post happens for real. Benchmark workers whose work stays in the
-> sandbox, or pin repositories in a fork.
+> comment or post happens for real. Run the benchmark [sealed](#sealed-trials)
+> to keep that away from your code forge.
 
 ### Trials
 
@@ -173,6 +173,29 @@ A trial is an ordinary task, listed by `ofr ps` and followed with `ofr attach`:
 The run keeps the suite's tasks and configurations as they were when it
 started; editing the suite does not change a run in progress. A run that was
 going when `ofrd` stopped carries on when it starts again.
+
+### Sealed trials
+
+`ofr benchmark run --sealed`, or `"sealed": true` through the API, runs every trial
+so that nothing reaches a code forge:
+
+- **Repositories** are private copies that the trial's runs share. Each has one
+  branch, at the pinned commit, with what came before it and nothing later.
+  Pushes go to the copy, also when an agent names the real address.
+- **`gh` is a stand-in.** It opens, lists, shows, reviews, comments on, merges and
+  closes pull requests, which it keeps in a file. It says so when it is asked for
+  something it does not have.
+- **Secrets** stay away: the runs get the harness's login, and of the secrets a
+  worker declares only those it also names in `x-test-secrets`, ofr's extension of
+  `worker.md`. A forge's token is never given. MCP servers that need a missing
+  secret are left out, and so is cloud identity. The run says what it goes without.
+- **The pull requests** go to the judges as `/ofr/evidence/pull-requests.json`, with
+  their diffs, and are at `GET /v1/tasks/{id}/pull-requests`. The copies are
+  removed when the trial ends.
+
+The runner image needs `git` and `python3`. A sealed run still reaches the internet,
+within its [network policy](network-policy.md), so what a secret in
+`x-test-secrets` unlocks is used for real.
 
 ### Judging
 
@@ -222,7 +245,7 @@ When traces go to Langfuse, a trial's trace is tagged `benchmark:<suite>` and
 
 | Command | API |
 | --- | --- |
-| `ofr benchmark run [FACTORY/]SUITE [--config NAME]... [--task SLUG]... [--parallel N] [-d]` | `POST /v1/factories/{f}/benchmarks/{suite}/runs` with `{"configurations": [...], "tasks": [...], "parallel": N}` (all optional) |
+| `ofr benchmark run [FACTORY/]SUITE [--config NAME]... [--task SLUG]... [--parallel N] [--sealed] [-d]` | `POST /v1/factories/{f}/benchmarks/{suite}/runs` with `{"configurations": [...], "tasks": [...], "parallel": N, "sealed": true}` (all optional) |
 | `ofr benchmark show RUN [--trials]` | `GET /v1/benchmark-runs/{id}` |
 | `ofr benchmark ls [FACTORY] [-n N]` | `GET /v1/benchmark-runs?factory=&limit=` |
 | `ofr benchmark cancel RUN` | `POST /v1/benchmark-runs/{id}/cancel` |

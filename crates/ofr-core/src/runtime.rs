@@ -244,6 +244,10 @@ pub(crate) struct TaskCtx {
     /// The benchmark trial the task is: its configuration's overrides apply
     /// to every run, and its pinned commits are checked out (§5.8).
     pub trial: Option<crate::benchmarks::Trial>,
+    /// Set when nothing the task does may reach a forge (see `sealed`).
+    pub sealed: Option<crate::sealed::Seal>,
+    /// Held while a sealed task copies a repository.
+    pub(crate) copying: tokio::sync::Mutex<()>,
 }
 
 impl TaskCtx {
@@ -367,6 +371,8 @@ pub(crate) struct Start {
     pub trigger: Option<ofr_types::TriggerView>,
     pub payload: Option<Value>,
     pub trial: Option<crate::benchmarks::Trial>,
+    /// Nothing it does reaches a forge (see `sealed`).
+    pub sealed: Option<crate::sealed::Seal>,
     pub labels: BTreeMap<String, String>,
     /// What the task may spend; its factory's `taskLimitUsd` without one.
     pub limit_usd: Option<f64>,
@@ -928,6 +934,7 @@ impl Runtime {
                 trigger: None,
                 payload: None,
                 trial: None,
+                sealed: None,
                 labels: request.labels,
                 limit_usd: request.limit_usd,
                 submission,
@@ -956,6 +963,7 @@ impl Runtime {
             questions: vec![],
             trigger: request.trigger.clone(),
             trial: request.trial.as_ref().map(|t| t.r.clone()),
+            sealed: request.sealed.is_some(),
             labels: request.labels.clone(),
             repos: repos_of(loaded, &worker, &request),
             factory_commit: loaded.view.commit.clone(),
@@ -976,6 +984,7 @@ impl Runtime {
             launch_repos: request.launch_repos.clone(),
             payload: request.payload.clone(),
             trial: request.trial.clone(),
+            sealed: request.sealed.clone(),
         };
         store.put_recovery(task_id, &serde_json::to_value(&recovery).map_err(anyhow::Error::from)?)?;
 
@@ -998,7 +1007,7 @@ impl Runtime {
             thread,
             conversation,
         );
-        let ctx = with_trial(ctx, request.trial);
+        let ctx = as_test(ctx, request.trial, request.sealed);
         self.inner.tasks.lock().unwrap().insert(task_id, ctx.clone());
         emit(
             &self.inner,
@@ -1080,7 +1089,7 @@ impl Runtime {
             thread,
             conversation,
         );
-        let ctx = with_trial(ctx, recovery.trial);
+        let ctx = as_test(ctx, recovery.trial, recovery.sealed);
         // Messages the foreman had not been given yet.
         let queued = store.queued_messages(id).map_err(|e| format!("{e:#}"))?;
         if !queued.is_empty() {
@@ -1576,16 +1585,21 @@ fn new_ctx(
         judge: None,
         files: vec![],
         trial: None,
+        sealed: None,
+        copying: Default::default(),
     })
 }
 
-/// A new context, as a benchmark trial when `trial` is set.
-fn with_trial(ctx: Arc<TaskCtx>, trial: Option<crate::benchmarks::Trial>) -> Arc<TaskCtx> {
-    if trial.is_none() {
-        return ctx;
-    }
+/// A new context, as a benchmark trial when `trial` is set, and sealed when
+/// `sealed` is.
+fn as_test(
+    ctx: Arc<TaskCtx>,
+    trial: Option<crate::benchmarks::Trial>,
+    sealed: Option<crate::sealed::Seal>,
+) -> Arc<TaskCtx> {
     let mut ctx = Arc::into_inner(ctx).expect("a new context has one owner");
     ctx.trial = trial;
+    ctx.sealed = sealed;
     Arc::new(ctx)
 }
 
@@ -1602,6 +1616,7 @@ pub(crate) fn judge_ctx(
     let ctx = new_ctx(inner, id, factory, projects, vec![], None, None, None, false);
     let mut ctx = Arc::into_inner(ctx).expect("a new context has one owner");
     ctx.judge = Some(labels);
+    ctx.sealed = crate::sealed::of_task(inner, id);
     ctx.files = files;
     Arc::new(ctx)
 }
@@ -1673,6 +1688,7 @@ fn spawn_flow(inner: &Arc<Inner>, ctx: Arc<TaskCtx>, root: RunView, entry: Optio
             }
         }
         release_sandboxes(&inner, &ctx).await;
+        crate::sealed::finish(&inner, &ctx);
         inner.tasks.lock().unwrap().remove(&ctx.id);
         inner.prune_copies();
     });
@@ -2499,6 +2515,16 @@ pub(crate) async fn open_run(
     spec: &RunSpec,
 ) -> Result<Live, Box<RunView>> {
     let mut live = Live::new(run);
+    let spec = match crate::sealed::spec(ctx, spec) {
+        Ok((spec, left_out)) => {
+            for kind in crate::sealed::notices(left_out) {
+                emit(inner, ctx, Some(live.run.id), kind);
+            }
+            spec
+        }
+        Err(stop) => return Err(Box::new(close_run(inner, ctx, live, Err(stop)).await)),
+    };
+    let spec = &spec;
     loop {
         if let Err(stop) = crate::limits::may_spend(inner, ctx, &mut live).await {
             return Err(Box::new(close_run(inner, ctx, live, Err(stop)).await));
@@ -3745,6 +3771,10 @@ async fn prepare(
                     }
                 }
             }
+            if ctx.sealed.is_some() && ctx.judge.is_none() {
+                let mount = crate::sealed::mount(inner, ctx);
+                m.push(mount.map_err(|e| Stop::error(format!("could not make a sealed task's folder: {e:#}")))?);
+            }
             m
         },
         network: sandbox_network(inner, ctx, run, spec, &c),
@@ -3791,6 +3821,9 @@ async fn prepare(
             .map_err(|e| Stop::error(format!("could not write {path}: {e:#}")))?;
     }
 
+    if ctx.sealed.is_some() && ctx.judge.is_none() {
+        crate::sealed::install(sandbox.as_ref()).await?;
+    }
     // Repositories, before setup commands, so setup can use them (Warp's order).
     let paths = checkout(ctx, &inner.secrets, sandbox.as_ref(), &user, &checkouts, &say).await?;
     // Where setup commands and the agent start: inside the repository when the
@@ -3993,21 +4026,33 @@ async fn checkout(
             .write()
             .unwrap()
             .extend(forge.secret_values(token.as_deref()));
-        let argv: Vec<String> = ["git", "clone", "--quiet", "--", &forge.clone_url(owner, name), &path]
+        let hidden = |why: &str| {
+            // The run's reason is kept on its row too, so redact it here.
+            let mut why = why.trim().to_string();
+            for secret in ctx.secret_values.read().unwrap().iter().filter(|s| s.len() >= 6) {
+                why = why.replace(secret.as_str(), "[redacted]");
+            }
+            Stop::error(format!("could not check out {repo}: {}", tail(&why, 2000)))
+        };
+        // A sealed task works on its own copy, which starts at the commit.
+        let (url, env, commit) = if ctx.sealed.is_some() {
+            let repo = (owner.as_str(), name.as_str());
+            let token = token.as_deref();
+            let copy = crate::sealed::copy(ctx, sandbox, user, forge.as_ref(), repo, commit.as_deref(), token);
+            (copy.await.map_err(|why| hidden(&why))?, vec![], &None)
+        } else {
+            (forge.clone_url(owner, name), forge.clone_env(token.as_deref()), commit)
+        };
+        let argv: Vec<String> = ["git", "clone", "--quiet", "--", &url, &path]
             .iter()
             .map(|s| s.to_string())
             .collect();
         let out = sandbox
-            .exec(&argv, &as_agent(forge.clone_env(token.as_deref())))
+            .exec(&argv, &as_agent(env))
             .await
             .map_err(|e| Stop::error(format!("could not check out {repo}: {e:#}")))?;
         if out.exit_code != 0 {
-            // The run's reason is kept on its row too, so redact it here.
-            let mut why = out.output.trim().to_string();
-            for secret in ctx.secret_values.read().unwrap().iter().filter(|s| s.len() >= 6) {
-                why = why.replace(secret.as_str(), "[redacted]");
-            }
-            return Err(Stop::error(format!("could not check out {repo}: {}", tail(&why, 2000))));
+            return Err(hidden(&out.output));
         }
         // A benchmark task's pinned commit (§5.8), fetched when the default
         // branch does not reach it.
@@ -4056,7 +4101,7 @@ async fn checkout(
     Ok(paths)
 }
 
-fn tail(s: &str, max: usize) -> String {
+pub(crate) fn tail(s: &str, max: usize) -> String {
     let s = s.trim_end();
     if s.len() <= max {
         return s.to_string();

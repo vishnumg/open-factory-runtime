@@ -1757,6 +1757,7 @@ mod tests {
             questions: vec![],
             trigger: None,
             trial: None,
+            sealed: false,
             labels: Default::default(),
             repos: vec![],
             factory_commit: None,

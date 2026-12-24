@@ -152,7 +152,7 @@ See [Evaluation](evaluation.md).
 
 | Command | Description |
 | --- | --- |
-| `ofr benchmark run [FACTORY/]SUITE [--config NAME]... [--task SLUG]... [--parallel N] [-d]` | Starts a benchmark run: one trial per task and configuration, at most N at once (default 2). Follows it and prints the comparison when it ends; Ctrl-C detaches. `-d` prints the run id and returns. Takes `-f DIR` or `--factory NAME` when `FACTORY/` is left out. |
+| `ofr benchmark run [FACTORY/]SUITE [--config NAME]... [--task SLUG]... [--parallel N] [--sealed] [-d]` | Starts a benchmark run: one trial per task and configuration, at most N at once (default 2). Follows it and prints the comparison when it ends; Ctrl-C detaches. `--sealed` keeps the trials away from your code forge ([Sealed trials](evaluation.md#sealed-trials)). `-d` prints the run id and returns. Takes `-f DIR` or `--factory NAME` when `FACTORY/` is left out. |
 | `ofr benchmark show RUN [--trials]` | Prints a run's comparison: one row per configuration, the best quality, cheapest and fastest, and what is missing. `--trials` lists every trial. |
 | `ofr benchmark ls [FACTORY] [-n N]` | Lists benchmark runs, newest first. Default 20. |
 | `ofr benchmark cancel RUN` | Cancels a run's running trials and starts no more. |

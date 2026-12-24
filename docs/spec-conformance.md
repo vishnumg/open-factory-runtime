@@ -381,6 +381,9 @@ See [Evaluation](evaluation.md#benchmarks).
   trial covers judge it at 100%.
 - **Gates and decisions block a trial** (Warp's way): it is judged as it
   stands and stays `BLOCKED`. Trials are never conversations.
+- **Sealed trials** (ofr's choice, on request) work on private copies of their
+  repositories, with a stand-in for `gh`, and get only the secrets a worker names in
+  `x-test-secrets` (ofr's extension) beside the harness's login.
 - **At most 2 trials at once** by default (`--parallel`). No repetitions; no
   automatic retries.
 - **Summaries follow Warp**: finished trials only (average cost and time:

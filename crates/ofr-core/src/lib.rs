@@ -48,6 +48,7 @@ mod places;
 mod runtime;
 mod scope;
 mod scoring;
+mod sealed;
 mod secrets;
 pub mod telemetry;
 pub mod triggers;

@@ -99,6 +99,9 @@ pub(crate) struct Recovery {
     /// The benchmark trial the task is, when it is one.
     #[serde(default)]
     pub trial: Option<crate::benchmarks::Trial>,
+    /// What a sealed task may have.
+    #[serde(default)]
+    pub sealed: Option<crate::sealed::Seal>,
 }
 
 /// A journal being replayed: each run's steps not yet taken.

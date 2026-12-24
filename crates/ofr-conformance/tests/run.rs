@@ -4077,6 +4077,7 @@ async fn a_queued_task_survives_a_restart() {
         questions: vec![],
         trigger: None,
         trial: None,
+        sealed: false,
         labels: Default::default(),
         repos: vec![],
         factory_commit: None,
@@ -4142,6 +4143,7 @@ async fn a_task_without_a_journal_ends_in_error() {
         questions: vec![],
         trigger: None,
         trial: None,
+        sealed: false,
         labels: Default::default(),
         repos: vec![],
         factory_commit: None,
@@ -7787,6 +7789,7 @@ async fn a_worker_suite_compares_its_configurations() {
             configurations: vec!["slow".into()],
             tasks: vec!["hello".into()],
             parallel: Some(1),
+            sealed: false,
         },
     )
     .await;
@@ -7901,6 +7904,156 @@ async fn a_stage_suite_ends_with_its_stage_on_pinned_commits() {
     assert!(
         matches!(&correctness.unit, ofr_types::ScoreUnit::Stage { stage, run, .. } if stage == "build" && *run == helper.id),
         "{correctness:#?}"
+    );
+    ofrd.stop().await;
+}
+
+/// The test image with git and python3, which the stand-in for `gh` needs.
+async fn sealed_image() -> String {
+    static IMAGE: tokio::sync::OnceCell<String> = tokio::sync::OnceCell::const_new();
+    let git = git_image().await;
+    IMAGE
+        .get_or_init(|| async move {
+            let dir = tempfile::tempdir().unwrap();
+            let file = format!(
+                "FROM {git}\nRUN apt-get update && apt-get install -y --no-install-recommends python3 && rm -rf /var/lib/apt/lists/*\n"
+            );
+            std::fs::write(dir.path().join("Dockerfile"), file).unwrap();
+            let tag = "ofr-test-sealed:latest";
+            let out = docker(&["build", "--quiet", "-t", tag, &dir.path().to_string_lossy()]).await;
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            tag.to_string()
+        })
+        .await
+        .clone()
+}
+
+/// A sealed benchmark (ofr's choice): the trial's runs share a private copy of
+/// the repository, `gh` is a stand-in, and the factory's secrets stay away but
+/// those a worker names in `x-test-secrets`. The judge and the API get the
+/// pull requests it opened.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sealed_trial_reaches_no_forge() {
+    if !docker_available().await {
+        return;
+    }
+    let image = sealed_image().await;
+    let app = StubForge::commits("app");
+    let ofrd = Ofrd::start(&[
+        ("GITHUB_TOKEN", "gh-token-123"),
+        ("DEPLOY_KEY", "deploy-key-1"),
+        ("PICTURE_KEY", "picture-key-1"),
+    ])
+    .await;
+    let make = "git config --global user.name a && git config --global user.email a@b && git switch -qc more \
+                && echo more >> README.md && git commit -qam 'Say more' && git push -q origin more \
+                && gh pr create --title 'Say more' --body 'Why not' > /tmp/made 2>&1; echo $? >> /tmp/made";
+    let look = "(git log --oneline --all | wc -l; gh pr list; gh pr view 1 --json state,files; \
+                gh pr merge 1 --squash; gh issue create -t x; git pull -q; cat README.md) > /tmp/seen 2>&1";
+    let [make, look] = [make, look].map(|s| s.replace(';', "~"));
+    let f = factory(&[
+        (
+            "factory.yaml",
+            "schemaVersion: \"0.1\"\nname: case\ncodeForges: [stub]\nrepositories:\n  - owner: acme\n    name: app\n\
+             workerDefaults:\n  model: stub-model\n  runner: box\n"
+                .to_string(),
+        ),
+        (
+            "runners/box.yaml",
+            format!("platform:\n  os: linux\n  linux:\n    dockerImage: {image}\n"),
+        ),
+        ("workers/foreman/worker.md", worker("workerRole: foreman", "Foreman.")),
+        (
+            "workers/helper/worker.md",
+            worker(
+                "description: helps\nsecrets: [GITHUB_TOKEN, DEPLOY_KEY, PICTURE_KEY]\n\
+                 x-test-secrets: [PICTURE_KEY, GITHUB_TOKEN]\n\
+                 mcpServers:\n  deploy:\n    url: https://deploy.example/mcp\n    headers: {Authorization: \"Bearer ${DEPLOY_KEY}\"}",
+                "Helper.",
+            ),
+        ),
+        ("workers/checker/worker.md", worker("description: checks", "Checker.")),
+        (
+            "benchmarks/whole/suite.yaml",
+            "name: Whole\nscopeMode: task\ntasks: [more]\n".to_string(),
+        ),
+        (
+            "benchmarks/whole/tasks/more.yaml",
+            format!(
+                "title: More\nprompt: |\n  spawn: helper: env: GITHUB_TOKEN;env: DEPLOY_KEY;env-shape: PICTURE_KEY;shell: {make};file: /tmp/made\n  \
+                 spawn: checker: shell: {};file: /tmp/seen\n\
+                 successCriteria: |\n  file: /ofr/evidence/pull-requests.json\n  score: pass | done\n\
+                 startingRepoRefs:\n  - \"stub:acme/app@{}\"\n",
+                look, app[0]
+            ),
+        ),
+    ]);
+    let c = &ofrd.client;
+    let request = ofr_types::StartBenchmark {
+        sealed: true,
+        ..Default::default()
+    };
+    let run = benchmark(c, f.path(), "whole", request).await;
+    assert!(run.sealed);
+    let id = run.trials[0].task.unwrap().to_string();
+    let task = c.task(&id).await.unwrap();
+    let mut said = HashMap::new();
+    for r in &task.runs {
+        let who = r.scorer.clone().unwrap_or_else(|| r.worker.clone());
+        said.insert(who, messages(&run_activity(c, &task, r.id).await));
+    }
+    assert!(task.sealed);
+    assert_eq!(run.trials[0].correct, Some(true), "{task:#?}\n{said:#?}");
+    let helper = &said["helper"];
+    assert_eq!(
+        helper[..3],
+        [
+            "GITHUB_TOKEN is unset",
+            "DEPLOY_KEY is unset",
+            "PICTURE_KEY has 13 chars, ends y-1"
+        ]
+    );
+    assert_eq!(helper[3], "https://github.test/acme/app/pull/1\n0\n");
+    let seen = &said["checker"][0];
+    let lines: Vec<&str> = seen.lines().collect();
+    assert_eq!(lines[0], "2", "only the pinned commit and the new one: {seen}");
+    assert_eq!(lines[1], "1\tSay more\tmore\tOPEN");
+    assert_eq!(lines[2], r#"{"state": "OPEN", "files": [{"path": "README.md"}]}"#);
+    assert_eq!(lines[3], "Merged pull request #1");
+    assert!(lines[4].contains("does not exist in a sealed run"), "{seen}");
+    assert_eq!(lines[5..], ["app readme", "more"]);
+    let evidence = &said["correctness"][0];
+    assert!(evidence.contains("+more") && evidence.contains("MERGED"), "{evidence}");
+
+    let pulls = c.sealed_pull_requests(&id).await.unwrap();
+    assert_eq!(pulls.len(), 1);
+    assert_eq!(
+        (
+            pulls[0].repository.as_str(),
+            pulls[0].branch.as_str(),
+            pulls[0].base.as_str(),
+            pulls[0].body.as_str()
+        ),
+        ("acme/app", "more", "main", "Why not")
+    );
+    assert!(pulls[0].diff.contains("+more"));
+    let left = ofrd.data.join("blobs/sealed").join(&id);
+    let left: Vec<_> = std::fs::read_dir(left)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(left, ["pull-requests.json"], "the copies are gone");
+    let notices: Vec<_> = run_activity(c, &task, task.runs.iter().find(|r| r.worker == "helper").unwrap().id)
+        .await
+        .into_iter()
+        .filter_map(|a| match a.kind {
+            ActivityKind::Notice { message } => Some(message),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        notices.iter().any(|n| n.contains("MCP server `deploy`")),
+        "{notices:#?}"
     );
     ofrd.stop().await;
 }

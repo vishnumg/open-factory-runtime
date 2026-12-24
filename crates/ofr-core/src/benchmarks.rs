@@ -28,6 +28,7 @@ use serde::{Deserialize, Serialize};
 use crate::adapters::ScoreFilter;
 use crate::runtime::{DEFAULT_FORGE, Inner, LoadedFactory, Runtime, RuntimeError, Start};
 use crate::scoring::{Judge, stage_units, task_activity};
+use crate::sealed::Seal;
 
 /// Trials at once, when the request names no number (ofr's choice, to fit a laptop).
 pub const DEFAULT_PARALLEL: usize = 2;
@@ -56,6 +57,9 @@ struct Record {
     suite_slug: String,
     target: Target,
     parallel: usize,
+    /// What its trials may have, when they are sealed.
+    #[serde(default)]
+    sealed: Option<Seal>,
     state: RunState,
     created_at: Timestamp,
     #[serde(default)]
@@ -221,6 +225,9 @@ impl Runtime {
             suite_slug: s.slug.clone(),
             target,
             parallel,
+            sealed: request
+                .sealed
+                .then(|| Seal::of(&loaded.factory, &self.inner.adapters.forges)),
             state: RunState::Queued,
             created_at: Timestamp::now(),
             finished_at: None,
@@ -486,6 +493,7 @@ fn start_trial(rt: &Runtime, loaded: &Arc<LoadedFactory>, r: &Record, t: &TrialR
             trigger: None,
             payload: None,
             trial: Some(trial),
+            sealed: r.sealed.clone(),
             labels: Default::default(),
             limit_usd: None,
             submission: None,
@@ -588,6 +596,7 @@ fn view(inner: &Inner, r: &Record) -> BenchmarkRunView {
         suite_slug: r.suite_slug.clone(),
         target: r.target.clone(),
         parallel: r.parallel,
+        sealed: r.sealed.is_some(),
         state: r.state,
         created_at: r.created_at,
         finished_at: r.finished_at,

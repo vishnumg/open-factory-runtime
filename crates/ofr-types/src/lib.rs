@@ -770,6 +770,9 @@ pub struct TaskView {
     /// The benchmark trial the task is, when a benchmark run started it (§5.8).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trial: Option<TrialRef>,
+    /// It works on private copies, with nothing it does reaching a forge.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sealed: bool,
     /// The labels the task was submitted with.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub labels: BTreeMap<String, String>,
@@ -846,6 +849,32 @@ pub struct StartBenchmark {
     /// How many trials run at once. Default 2.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parallel: Option<usize>,
+    /// Run the trials sealed: on private copies of their repositories, with a
+    /// stand-in for `gh`, and without the factory's secrets.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sealed: bool,
+}
+
+/// A pull request a sealed task opened with the stand-in for `gh`. It exists
+/// nowhere else. `GET /v1/tasks/{id}/pull-requests`
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SealedPullRequest {
+    /// `OWNER/NAME`.
+    pub repository: String,
+    pub number: u64,
+    pub title: String,
+    #[serde(default)]
+    pub body: String,
+    /// `OPEN`, `CLOSED` or `MERGED`.
+    pub state: String,
+    #[serde(rename(deserialize = "headRefName", serialize = "branch"), alias = "branch")]
+    pub branch: String,
+    #[serde(rename(deserialize = "baseRefName", serialize = "base"), alias = "base")]
+    pub base: String,
+    /// What it changes. A very long one is cut.
+    #[serde(default)]
+    pub diff: String,
 }
 
 /// A benchmark run (§5.8): every chosen task under every chosen configuration,
@@ -860,6 +889,8 @@ pub struct BenchmarkRunView {
     pub suite_slug: String,
     pub target: Target,
     pub parallel: usize,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sealed: bool,
     /// QUEUED, INPROGRESS, then SUCCEEDED once every trial has ended and been
     /// judged, or CANCELLED.
     pub state: RunState,

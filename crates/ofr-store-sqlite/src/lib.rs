@@ -174,6 +174,9 @@ CREATE TABLE paused_automations (
     PRIMARY KEY (factory, automation)
 );
 "#,
+    r#"
+ALTER TABLE tasks ADD COLUMN sealed INTEGER NOT NULL DEFAULT 0;
+"#,
 ];
 
 /// Deliveries kept per factory and source; older ones are dropped (ofr's choice).
@@ -280,6 +283,7 @@ fn task_from_row(r: &Row<'_>) -> rusqlite::Result<TaskView> {
             .get::<_, Option<String>>("trial")?
             .map(|t| serde_json::from_str(&t).map_err(|e| conv_err(e.to_string())))
             .transpose()?,
+        sealed: r.get("sealed")?,
         labels: json_column(r, "labels")?,
         repos: json_column(r, "repos")?,
         factory_commit: r.get("factory_commit")?,
@@ -383,8 +387,8 @@ impl Store for SqliteStore {
 
     fn put_task(&self, t: &TaskView) -> anyhow::Result<()> {
         self.conn.lock().unwrap().execute(
-            "INSERT INTO tasks (id, hex, factory, target, prompt, state, created_at, finished_at, stage, stage_display, trigger, trial, labels, repos, factory_commit, limit_usd)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+            "INSERT INTO tasks (id, hex, factory, target, prompt, state, created_at, finished_at, stage, stage_display, trigger, trial, labels, repos, factory_commit, limit_usd, sealed)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
              ON CONFLICT (id) DO UPDATE SET state = excluded.state, finished_at = excluded.finished_at,
                 stage = excluded.stage, stage_display = excluded.stage_display",
             params![
@@ -404,6 +408,7 @@ impl Store for SqliteStore {
                 serde_json::to_string(&t.repos)?,
                 t.factory_commit,
                 t.limit_usd,
+                t.sealed,
             ],
         )?;
         Ok(())
@@ -972,6 +977,7 @@ mod tests {
                 ..Default::default()
             }),
             trial: None,
+            sealed: false,
             labels: Default::default(),
             repos: vec![],
             factory_commit: None,

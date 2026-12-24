@@ -177,6 +177,15 @@ CREATE TABLE paused_automations (
     r#"
 ALTER TABLE tasks ADD COLUMN sealed INTEGER NOT NULL DEFAULT 0;
 "#,
+    r#"
+CREATE TABLE rounds (
+    task TEXT PRIMARY KEY,
+    factory TEXT NOT NULL,
+    comparing INTEGER NOT NULL,
+    body TEXT NOT NULL
+);
+CREATE INDEX rounds_by_factory ON rounds (factory);
+"#,
 ];
 
 /// Deliveries kept per factory and source; older ones are dropped (ofr's choice).
@@ -436,11 +445,49 @@ impl Store for SqliteStore {
         let since = since.trim_end_matches('Z');
         let spent = self.conn.lock().unwrap().query_row(
             "SELECT TOTAL(r.cost_usd) FROM tasks t JOIN runs r ON r.task = t.id
-             WHERE t.factory = ?1 AND (r.finished_at IS NULL OR r.finished_at >= ?2)",
+             WHERE t.factory = ?1 AND (r.finished_at IS NULL OR r.finished_at >= ?2)
+                AND json_extract(t.trial, '$.round') IS NULL",
             params![factory, since],
             |r| r.get(0),
         )?;
         Ok(spent)
+    }
+
+    fn spent_on_round(&self, round: TaskId) -> anyhow::Result<f64> {
+        let spent = self.conn.lock().unwrap().query_row(
+            "SELECT TOTAL(r.cost_usd) FROM tasks t JOIN runs r ON r.task = t.id
+             WHERE json_extract(t.trial, '$.round') = ?1",
+            params![round.to_string()],
+            |r| r.get(0),
+        )?;
+        Ok(spent)
+    }
+
+    fn put_round(&self, task: TaskId, factory: &str, comparing: bool, body: &Value) -> anyhow::Result<()> {
+        self.conn.lock().unwrap().execute(
+            "INSERT INTO rounds (task, factory, comparing, body) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (task) DO UPDATE SET comparing = excluded.comparing, body = excluded.body",
+            params![task.to_string(), factory, comparing, serde_json::to_string(body)?],
+        )?;
+        Ok(())
+    }
+
+    fn round(&self, task: TaskId) -> anyhow::Result<Option<Value>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT body FROM rounds WHERE task = ?1")?;
+        let body: Option<String> = stmt.query_row([task.to_string()], |r| r.get(0)).optional()?;
+        Ok(body.map(|b| serde_json::from_str(&b)).transpose()?)
+    }
+
+    fn rounds(&self, factory: Option<&str>, comparing: bool) -> anyhow::Result<Vec<Value>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT body FROM rounds WHERE (?1 IS NULL OR factory = ?1) AND (?2 = 0 OR comparing = 1)
+             ORDER BY rowid DESC",
+        )?;
+        stmt.query_map(params![factory, comparing], |r| r.get::<_, String>(0))?
+            .map(|b| Ok(serde_json::from_str(&b?)?))
+            .collect()
     }
 
     fn put_schedule(&self, (factory, automation, name): &ScheduleKey, state: &ScheduleState) -> anyhow::Result<()> {

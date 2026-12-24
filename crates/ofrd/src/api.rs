@@ -82,6 +82,8 @@ pub fn router(rt: Runtime, system: SystemView) -> Router {
         .route("/v1/tasks/{id}/messages", post(send_message))
         .route("/v1/tasks/{id}/end", post(end_task))
         .route("/v1/tasks/{id}/deliverables/{d}", get(deliverable))
+        .route("/v1/factories/{f}/rounds", get(rounds))
+        .route("/v1/rounds/{id}", get(round))
         .route("/v1/tasks/{id}/pull-requests", get(sealed_pull_requests))
         .route("/v1/tasks/{id}/scores", get(task_scores).post(score_task))
         .route("/v1/activity", get(activity))
@@ -421,6 +423,14 @@ async fn pause(
     let mut view = rt.pause_automation(&f, &a, body.paused)?;
     with_urls(std::slice::from_mut(&mut view), base.as_deref());
     Ok(Json(view))
+}
+
+async fn rounds(State(rt): State<Runtime>, Path(f): Path<String>) -> ApiResult<Vec<ofr_types::RoundView>> {
+    Ok(Json(rt.rounds(&f)?))
+}
+
+async fn round(State(rt): State<Runtime>, Path(id): Path<String>) -> ApiResult<ofr_types::RoundView> {
+    Ok(Json(rt.round(&id)?))
 }
 
 async fn sealed_pull_requests(

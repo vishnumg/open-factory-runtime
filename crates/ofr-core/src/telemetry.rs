@@ -728,7 +728,8 @@ mod tests {
                 prompt: "p".into(),
                 trigger: None,
                 trial: Some(Box::new(ofr_types::TrialRef {
-                    benchmark_run: ofr_types::BenchmarkRunId::new(),
+                    benchmark_run: Some(ofr_types::BenchmarkRunId::new()),
+                    round: None,
                     suite: "Smoke".into(),
                     configuration: "fast".into(),
                     task: "hello".into(),

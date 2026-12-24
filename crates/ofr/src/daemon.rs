@@ -1096,10 +1096,96 @@ pub async fn factory_limits(ctx: &Ctx, name: &str, change: &ofr_types::ChangeSet
                 limit(s.settings.month_limit_usd),
                 s.month_spent_usd
             );
+            outln!("a round   {}", limit(s.settings.round_limit_usd));
         }
         Err(e) => return ctx.api_fail(&e),
     }
     OK
+}
+
+/// `ofr factory tests`
+pub async fn factory_tests(
+    ctx: &Ctx,
+    name: &str,
+    visible: Option<&std::path::Path>,
+    hidden: Option<&std::path::Path>,
+) -> u8 {
+    let client = match connect(ctx).await {
+        Ok(c) => c,
+        Err(e) => return ctx.fail(&e),
+    };
+    let full = |dir: Option<&std::path::Path>| {
+        dir.map(|d| {
+            let dir = std::path::absolute(d).unwrap_or_else(|_| d.to_path_buf());
+            (d != std::path::Path::new("none")).then(|| dir.to_string_lossy().into_owned())
+        })
+    };
+    let change = ofr_types::ChangeSettings {
+        visible_tests: full(visible),
+        hidden_tests: full(hidden),
+        ..Default::default()
+    };
+    let settings = match change == ofr_types::ChangeSettings::default() {
+        true => client.factory_settings(name).await,
+        false => client.change_settings(name, &change).await,
+    };
+    match settings {
+        Ok(s) if ctx.json => outln!("{}", serde_json::to_string(&s).unwrap()),
+        Ok(s) => {
+            let folder = |f: Option<String>| f.unwrap_or_else(|| "none".into());
+            outln!("visible   {}", folder(s.settings.visible_tests));
+            outln!("hidden    {}", folder(s.settings.hidden_tests));
+        }
+        Err(e) => return ctx.api_fail(&e),
+    }
+    OK
+}
+
+/// `ofr factory rounds`: one line for each, tab-separated.
+pub async fn factory_rounds(ctx: &Ctx, name: &str) -> u8 {
+    let client = match connect(ctx).await {
+        Ok(c) => c,
+        Err(e) => return ctx.fail(&e),
+    };
+    match client.rounds(name).await {
+        Ok(list) if ctx.json => outln!("{}", serde_json::to_string(&list).unwrap()),
+        Ok(list) if list.is_empty() => outln!("no improvement round yet"),
+        Ok(list) => {
+            for r in &list {
+                outln!("{}", round_line(r));
+            }
+        }
+        Err(e) => return ctx.api_fail(&e),
+    }
+    OK
+}
+
+fn round_line(r: &ofr_types::RoundView) -> String {
+    let started = r.started_at.strftime("%Y-%m-%d %H:%M UTC");
+    let comparison = match &r.comparison {
+        None => "no comparison".to_string(),
+        Some(c) => match (&c.result, &c.error) {
+            (Some(x), _) => format!(
+                "visible {} to {}, hidden {} to {}",
+                x.current.visible_passes,
+                x.changed.visible_passes,
+                x.hidden.totals.current.passes,
+                x.hidden.totals.changed.passes
+            ),
+            (None, Some(why)) => format!("no result: {why}"),
+            (None, None) => {
+                let done = c.runs.iter().filter(|r| r.passed.is_some()).count();
+                format!("{done} of {} test runs done", c.runs.len())
+            }
+        },
+    };
+    let pull = r.pull_request.as_deref().unwrap_or("-");
+    format!(
+        "{}\t{}\t{started}\t${:.2}\t{comparison}\t{pull}",
+        r.task.short(),
+        r.state,
+        r.spent_usd
+    )
 }
 
 pub async fn factory_ls(ctx: &Ctx) -> u8 {
@@ -1712,6 +1798,7 @@ mod tests {
             added_at: jiff::Timestamp::now(),
             github: None,
             commit: None,
+            tree: None,
         }
     }
 

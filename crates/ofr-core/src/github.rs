@@ -58,6 +58,8 @@ enum Why {
 
 /// A version of a factory, copied from GitHub. Removed unless it is kept.
 struct Copy {
+    /// Git's name for the folder in the commit.
+    tree: String,
     commit: String,
     dir: Scratch,
 }
@@ -211,7 +213,8 @@ impl Remote {
         let to = Scratch(github_dir(inner).join(&id));
         crate::journal::copy_factory(&from, &to.0)
             .map_err(|e| anyhow::anyhow!("copying the factory to {}: {e}", to.0.display()))?;
-        Ok(Copy { commit, dir: to })
+        let tree = self.git(Some(&from), &["rev-parse", "HEAD:./"]).await?;
+        Ok(Copy { commit, tree, dir: to })
     }
 }
 
@@ -317,6 +320,7 @@ impl Runtime {
         let origin = Origin::GitHub {
             place: place.clone(),
             commit: Some(copy.commit.clone()),
+            tree: Some(copy.tree.clone()),
         };
         let before = self.inner.factories.read().unwrap().clone();
         let view = self

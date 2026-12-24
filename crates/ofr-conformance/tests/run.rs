@@ -462,6 +462,27 @@ impl StubForge {
 }
 
 impl StubForge {
+    /// A repository of its own, with these files in its first commit. Returns its checkout.
+    fn repository(name: &str, files: &[(&str, String)]) -> PathBuf {
+        let root = Self::root();
+        let work = root.join("work").join(name);
+        for (path, text) in files {
+            let p = work.join(path);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, text).unwrap();
+        }
+        let script = "cd \"$1\" && git init -q -b main && git add -A \
+                      && git -c user.name=stub -c user.email=stub@example.com commit -q -m first \
+                      && git clone -q --bare . \"$2\" && chmod -R a+rX . \"$2\"";
+        let out = std::process::Command::new("sh")
+            .args(["-c", script, "sh"])
+            .args([&work, &root.join("acme").join(format!("{name}.git"))])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        work
+    }
+
     /// A stub repository's commits, oldest first.
     fn commits(name: &str) -> Vec<String> {
         let out = std::process::Command::new("git")
@@ -7744,7 +7765,7 @@ async fn a_worker_suite_compares_its_configurations() {
         assert_eq!(t.state, RunState::Succeeded, "{t:#?}");
         let task = c.task(&t.task.unwrap().to_string()).await.unwrap();
         let trial = task.trial.as_ref().unwrap();
-        assert_eq!(trial.benchmark_run, run.id);
+        assert_eq!(trial.benchmark_run, Some(run.id));
         assert_eq!(trial.configuration, t.configuration);
         assert_eq!(task.target.worker.as_deref(), Some("helper"));
         let want = if t.configuration == "fast" {
@@ -8287,4 +8308,316 @@ async fn an_acp_agent_runs_a_worker() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_uhp_server_runs_a_worker() {
     a_harness_works("{type: stub-uhp, model: some-model}", &["skills: "]).await;
+}
+
+/// Two folders of test tasks for improvement rounds, one task each. `task` is
+/// the end of both tasks' files.
+fn test_tasks(suite: &str, task: &str) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    for (folder, name) in [("visible", "easy"), ("hidden", "hard")] {
+        let place = dir.path().join(folder).join("benchmarks/books");
+        std::fs::create_dir_all(place.join("tasks")).unwrap();
+        let suite = format!("name: Books\n{suite}\ntasks: [{name}]\n");
+        std::fs::write(place.join("suite.yaml"), suite).unwrap();
+        std::fs::write(
+            place.join("tasks").join(format!("{name}.yaml")),
+            format!("title: {name}\n{task}"),
+        )
+        .unwrap();
+    }
+    dir
+}
+
+async fn use_tests(c: &Client, factory: &str, tests: &Path, limit: f64) {
+    let folder = |name: &str| Some(Some(tests.join(name).to_string_lossy().into_owned()));
+    let change = ofr_types::ChangeSettings {
+        visible_tests: folder("visible"),
+        hidden_tests: folder("hidden"),
+        round_limit_usd: Some(Some(limit)),
+        ..Default::default()
+    };
+    c.change_settings(factory, &change).await.unwrap();
+}
+
+/// A factory in the folder `fac` of the stub repository `name`, whose
+/// `improver` compares it with a change.
+fn lab(name: &str, image: &str, rest: &[(&str, String)], blueprint: &str) -> PathBuf {
+    let mut files = vec![
+        (
+            "fac/factory.yaml",
+            format!(
+                "schemaVersion: \"0.1\"\nname: case\ncodeForges: [stub]\nrepositories:\n  - {{owner: acme, name: app}}\n  \
+                 - {{owner: acme, name: {name}, deferred: true}}\nworkerDefaults:\n  model: stub-model\n  runner: box\n{blueprint}"
+            ),
+        ),
+        ("fac/README.md", "Not one of a factory's own files.\n".into()),
+        (
+            "fac/runners/box.yaml",
+            format!("platform:\n  os: linux\n  linux:\n    dockerImage: {image}\n"),
+        ),
+        (
+            "fac/workers/foreman/worker.md",
+            worker("workerRole: foreman", "Foreman."),
+        ),
+        ("fac/workers/helper/worker.md", worker("description: helps", "Helper.")),
+        (
+            "fac/workers/improver/worker.md",
+            worker(
+                &format!("description: improves\nrequiredRepos: [{{owner: acme, name: {name}}}]\nx-comparisons: run"),
+                "Improver.",
+            ),
+        ),
+    ];
+    files.extend(rest.iter().cloned());
+    StubForge::repository(name, &files).join("fac")
+}
+
+/// What an improver's agent does first: commit a change of the factory.
+fn change(repository: &str, edit: &str) -> String {
+    format!(
+        "shell: cd /workspace/{repository} && git config --global user.name a && git config --global user.email a@b \
+         && git switch -qC idea && {edit} && git commit -qam idea\n"
+    )
+}
+
+fn compare(repository: &str, commit: &str) -> String {
+    format!(
+        "shell: cd /workspace/{repository} && factory-compare {commit} > /tmp/out 2>&1; echo \"exit $?\" >> /tmp/out\nfile: /tmp/out\n"
+    )
+}
+
+/// An improvement round (ofr's choice): `factory-compare` runs the factory in
+/// use and a changed one on the same sealed test tasks, three times each. Gates
+/// get the task's `x-answer`, its `x-check` has to succeed, and the worker
+/// learns the hidden tasks' results only as totals. The next worker finds the
+/// comparison, with the names Git has for both versions.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_round_compares_a_changed_factory() {
+    if !docker_available().await {
+        return;
+    }
+    let image = sealed_image().await;
+    let make = "git config --global user.name a && git config --global user.email a@b && git switch -qc book \
+                && echo bad > BOOK && git add BOOK && git commit -qm Book && git push -q origin book \
+                && gh pr create --title Book --body b";
+    let look =
+        "ls /factory > /tmp/ls; command -v factory-compare >> /tmp/ls; cat /factory/comparisons/*.json > /tmp/seen";
+    let blueprint = format!(
+        "blueprint:\n  worker: foreman\n  start:\n    to: build\n  stages:\n    build:\n      worker: helper\n\
+         \x20     prompt: |\n        shell: {make}\n        cost: 0.5\n        gate: approval | ready\n\
+         \x20     gates:\n        approval:\n          prompt: Approve?\n          outputs: \"'yes'\"\n      to: end\n\
+         \x20   improve:\n      worker: improver\n      prompt: Improve the factory.\n      to: review\n\
+         \x20   review:\n      worker: reviewer\n      prompt: |\n        shell: {look}\n        file: /tmp/ls\n\
+         \x20       file: /tmp/seen\n        say: finish: end | fine\n      to: end\n"
+    );
+    let reviewer = worker("description: reviews\nx-comparisons: read", "Reviewer.");
+    let rest = [("fac/workers/reviewer/worker.md", reviewer)];
+    let fac = lab("lab-compare", &image, &rest, &blueprint);
+    let tests = test_tasks(
+        "scopeMode: task",
+        &format!(
+            "prompt: \"finish: build | | make a book\"\nx-answer: \"say: finish: end | built\"\n\
+             x-check: |\n  cat BOOK\n  echo looked > /tmp/evidence/looked\n  grep -q good BOOK\n\
+             successCriteria: |\n  file: /tmp/evidence/check.txt\n  file: /tmp/evidence/looked\n  score: pass | fine\n\
+             startingRepoRefs:\n  - \"stub:acme/app@{}\"\n",
+            StubForge::commits("app")[0]
+        ),
+    );
+    let ofrd = Ofrd::start(&[]).await;
+    let c = &ofrd.client;
+    c.add_factory(&fac.to_string_lossy()).await.unwrap();
+    use_tests(c, "case", tests.path(), 25.0).await;
+    let script = [
+        change(
+            "lab-compare",
+            "sed -i 's/echo bad/echo good/; s/0.5/0.25/' fac/factory.yaml",
+        ),
+        "shell: cd /workspace/lab-compare && git rev-parse HEAD~1:fac HEAD:fac > /tmp/trees\nfile: /tmp/trees\n".into(),
+        compare("lab-compare", "HEAD"),
+        // One comparison a round: the same commit has its result, another gets none.
+        compare("lab-compare", "HEAD"),
+        "shell: cd /workspace/lab-compare && echo >> fac/factory.yaml && git commit -qam more\n".into(),
+        compare("lab-compare", "HEAD"),
+        "say: finish: review | round: pull request https://github.test/acme/lab-compare/pull/7 | look\n".into(),
+    ]
+    .concat();
+    let target = Target {
+        stage: Some("improve".into()),
+        ..Default::default()
+    };
+    let task = submit_to(c, &fac, target, &script).await;
+    let (task, activity) = finish(c, &task).await;
+    let by = |worker: &str| {
+        let run = task.runs.iter().find(|r| r.worker == worker).unwrap().id;
+        messages(
+            &activity
+                .iter()
+                .filter(|a| a.run == Some(run))
+                .cloned()
+                .collect::<Vec<_>>(),
+        )
+    };
+    let said = by("improver");
+    assert_eq!(said.len(), 5, "{said:#?}");
+    let trees: Vec<&str> = said[0].lines().collect();
+    let (printed, exit) = said[1].rsplit_once("exit ").unwrap();
+    assert_eq!(exit, "0\n", "{printed}");
+    let result: ofr_types::ComparisonResult = serde_json::from_str(printed).unwrap();
+    assert_eq!([result.current.tree.as_str(), result.changed.tree.as_str()], trees[..]);
+    let easy = &result.visible["books/easy"];
+    assert_eq!((easy.current.passes, easy.current.runs), (0, 3));
+    assert_eq!((easy.changed.passes, easy.changed.runs), (3, 3));
+    assert_eq!(easy.changed.average_cost_usd, 0.25);
+    assert_eq!(result.hidden.tasks, 1);
+    assert_eq!(
+        (result.hidden.totals.current.passes, result.hidden.totals.changed.passes),
+        (0, 3)
+    );
+    assert_eq!((result.current.cost_usd, result.changed.cost_usd), (3.0, 1.5));
+    assert_eq!(result.changed.cost_per_success_usd, Some(0.25));
+    assert_eq!(result.cost_per_success_change_percent, None);
+    assert!(!printed.contains("hard"), "a hidden task's name got out: {printed}");
+    assert_eq!(said[2], said[1]);
+    assert!(
+        said[3].contains("already has its comparison") && said[3].ends_with("exit 1\n"),
+        "{}",
+        said[3]
+    );
+
+    let seen = by("reviewer");
+    assert_eq!(seen[0], "comparisons\n");
+    assert_eq!(
+        serde_json::from_str::<ofr_types::ComparisonResult>(&seen[1]).unwrap(),
+        result
+    );
+
+    let rounds = c.rounds("case").await.unwrap();
+    assert_eq!(rounds.len(), 1);
+    let round = c.round(&task.id.short()).await.unwrap();
+    assert_eq!(round, rounds[0]);
+    assert_eq!((round.task, round.state), (task.id, RunState::Succeeded));
+    assert_eq!(
+        round.pull_request.as_deref(),
+        Some("https://github.test/acme/lab-compare/pull/7")
+    );
+    assert_eq!(round.spent_usd, 4.5);
+    let comparison = round.comparison.unwrap();
+    assert_eq!(comparison.state, RunState::Succeeded);
+    assert_eq!(comparison.result, Some(result));
+    assert_eq!(comparison.runs.len(), 12);
+    // They took turns.
+    let turns: Vec<bool> = comparison.runs.iter().map(|r| r.changed).collect();
+    assert_eq!(turns[..8], [false, true, false, true, true, false, true, false]);
+    let one = c.task(&comparison.runs[0].task.unwrap().to_string()).await.unwrap();
+    assert!(one.sealed);
+    assert_eq!(one.trial.unwrap().round, Some(task.id));
+    // The round's money is not the month's, and nothing of it stays behind.
+    assert_eq!(c.factory_settings("case").await.unwrap().month_spent_usd, 0.0);
+    let left = std::fs::read_dir(ofrd.data.join("blobs/rounds")).unwrap().count();
+    assert_eq!(left, 0, "the copies of both versions are gone");
+    let sealed = ofrd.data.join("blobs/sealed").join(one.id.to_string());
+    assert!(!sealed.join("shared").exists(), "the test run's repositories are gone");
+    ofrd.stop().await;
+}
+
+/// A comparison goes on by itself after ofrd stopped, needs no place of its
+/// own beside the worker that waits for it, and has its result ready when that
+/// worker asks again. One that reaches the round's limit ends without one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_comparison_goes_on_after_a_restart_and_ends_at_the_limit() {
+    if !docker_available().await {
+        return;
+    }
+    let fac = lab("lab-restart", &sealed_image().await, &[], "");
+    let tests = test_tasks(
+        "worker: helper",
+        "prompt: \"cost: 1\"\nsuccessCriteria: \"score: pass | ok\"\n",
+    );
+    let ofrd = one_at_a_time(DataDir::new()).await;
+    let script =
+        change("lab-restart", "sed -i s/Helper/Better/ fac/workers/helper/worker.md") + &compare("lab-restart", "HEAD");
+    let c = &ofrd.client;
+    c.add_factory(&fac.to_string_lossy()).await.unwrap();
+    use_tests(c, "case", tests.path(), 100.0).await;
+    let task = submit(c, &fac, Some("improver"), &script).await;
+    let id = task.id.to_string();
+    let judged = async |c: &Client, want: usize| {
+        for _ in 0..1200 {
+            let round = c.round(&id).await.ok();
+            let comparison = round.and_then(|r| r.comparison);
+            if comparison.is_some_and(|k| k.runs.iter().filter(|r| r.passed.is_some()).count() >= want) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("{want} test runs were not judged: {:#?}", c.round(&id).await);
+    };
+    judged(c, 2).await;
+    let ofrd = one_at_a_time(ofrd.crash().await).await;
+    let c = &ofrd.client;
+    // The worker's turn waits for a person; its comparison does not.
+    let (q, _) = asks_to_retry(c, &task, 0).await;
+    judged(c, 12).await;
+    c.answer_question(&id, q.id, &choose("retry", "")).await.unwrap();
+    let (_, activity) = finish(c, &task).await;
+    let said = messages(&activity);
+    let (printed, exit) = said.last().unwrap().rsplit_once("exit ").unwrap();
+    assert_eq!(exit, "0\n", "{printed}");
+    let result: ofr_types::ComparisonResult = serde_json::from_str(printed).unwrap();
+    assert_eq!((result.current.visible_passes, result.changed.visible_passes), (3, 3));
+    assert_eq!(result.cost_per_success_change_percent, Some(0.0));
+
+    use_tests(c, "case", tests.path(), 2.0).await;
+    let task = submit(c, &fac, Some("improver"), &script).await;
+    let (_, activity) = finish(c, &task).await;
+    let said = messages(&activity);
+    assert_eq!(
+        said.last().unwrap(),
+        "There is no comparison. The test runs reached the limit of $2.00 for one round.\nexit 1\n"
+    );
+    let round = c.round(&task.id.to_string()).await.unwrap();
+    assert_eq!(round.comparison.unwrap().state, RunState::Failed);
+    assert!(round.spent_usd >= 2.0 && round.spent_usd <= 3.0, "{}", round.spent_usd);
+    ofrd.stop().await;
+}
+
+/// `x-past-tasks` (ofr's choice): the worker finds the factory's tasks of the
+/// last 30 days in `/factory/history`, with a transcript for each stage, and
+/// neither its own nor test runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_reads_past_tasks() {
+    if !docker_available().await {
+        return;
+    }
+    let f = with_blueprint(
+        "  worker: foreman\n  start:\n    to: build\n  stages:\n    build:\n      worker: helper\n      prompt: |\n\
+         \x20       say: building\n        cost: 0.5\n        say: finish: end | built it\n      to: end\n",
+        &["helper"],
+    );
+    std::fs::create_dir_all(f.path().join("workers/reader")).unwrap();
+    std::fs::write(
+        f.path().join("workers/reader/worker.md"),
+        worker("description: reads\nx-past-tasks: true", "Reader."),
+    )
+    .unwrap();
+    let ofrd = Ofrd::start(&[]).await;
+    let c = &ofrd.client;
+    let past = submit_to(c, f.path(), Target::default(), "finish: build | | a small one").await;
+    finish(c, &past).await;
+    let script = "shell: cd /factory/history && ls > /tmp/ls && cat */task.json > /tmp/task && cat */01-build.md > /tmp/build\n\
+                  file: /tmp/ls\nfile: /tmp/task\nfile: /tmp/build";
+    let task = submit(c, f.path(), Some("reader"), script).await;
+    let (_, activity) = finish(c, &task).await;
+    let said = messages(&activity);
+    assert_eq!(said[0], format!("{}\n", past.id));
+    let about: serde_json::Value = serde_json::from_str(&said[1]).unwrap();
+    assert_eq!(about["request"], "finish: build | | a small one");
+    assert_eq!(about["status"], "SUCCEEDED");
+    let stage = &about["stages"][0];
+    assert_eq!(stage["stage"], "build");
+    assert_eq!(stage["transcript"], "01-build.md");
+    assert_eq!(stage["output"], "finish: end | built it");
+    assert_eq!(stage["costUsd"], 0.5);
+    assert!(said[2].contains("**Agent:** building"), "{}", said[2]);
+    ofrd.stop().await;
 }

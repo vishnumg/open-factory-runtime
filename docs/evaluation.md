@@ -4,7 +4,9 @@ A factory's scorers (`scorers/<slug>/scorer.md`, §5.7) judge the work its
 workers do. `ofrd` runs each judgment as a run of its own, a *judge run*, with
 the scorer's rubric, and records the label the judge returns. A factory's
 benchmark suites (`benchmarks/<suite>/`, §5.8) run its tasks under each
-configuration, judge every trial, and compare the configurations.
+configuration, judge every trial, and compare the configurations. In an
+[improvement round](#improvement-rounds) a factory changes itself and measures
+whether the change made it better.
 
 ## Scorers
 
@@ -167,7 +169,9 @@ A trial is an ordinary task, listed by `ofr ps` and followed with `ofr attach`:
   list is added, as `ofr run --repo` adds one.
 - **Questions**: a gate or decision blocks the trial, as it would any task. The
   trial is judged as it stands and stays `BLOCKED`; answer or cancel it as
-  usual. A trial is never a conversation, even when the foreman leads it.
+  usual. A task with `x-answer` (ofr's extension of the benchmark task) gives
+  that text as the answer at every gate instead. A trial is never a
+  conversation, even when the foreman leads it.
 - **At most `--parallel` trials run at once**, 2 by default.
 
 The run keeps the suite's tasks and configurations as they were when it
@@ -212,6 +216,14 @@ Once a trial's task ends, or blocks, it is judged:
   whatever their `samplingRate`: a worker suite's scorers of that worker, a
   stage suite's scorers of that stage, and every scorer for a task suite.
 
+- **`x-check`** (ofr's extension of the benchmark task) is a shell script that
+  looks at the work before the judge does. It runs in the judge's sandbox, in a
+  clone of the pull request's branch, with the runner of the factory's foreman
+  unless `scorerDefaults` or the suite names another. What it prints is in
+  `/tmp/evidence/check.txt`, beside whatever else it writes to `/tmp/evidence/`.
+  When it exits with an error the verdict is `fail`, whatever the judge says.
+  Only sealed trials can have one.
+
 A trial that ended `ERROR` or `CANCELLED` is not judged.
 
 ### Results
@@ -253,3 +265,63 @@ When traces go to Langfuse, a trial's trace is tagged `benchmark:<suite>` and
 `SUITE` is the suite's directory or its `name`. `ofr benchmark run` follows the
 run and prints the comparison when it ends; Ctrl-C detaches and the run goes
 on. Cancelling a run cancels its running trials and starts no more.
+
+## Improvement rounds
+
+In a round, one worker looks at how the factory has been doing, changes the
+factory's own files in its repository, and has ofr compare the changed factory
+with the current one. This is ofr's extension; the spec has nothing like it. The
+fields are in the worker's `worker.md`:
+
+| Field | What its runs get |
+| --- | --- |
+| `x-past-tasks: true` | `/factory/history/`: the factory's tasks of the last 30 days, a folder each, with `task.json` (request, stages, answers, messages, scores, cost) and a transcript of each stage. Test runs and the round itself are left out |
+| `x-comparisons: read` | `/factory/comparisons/`: the result of each finished comparison, as `<id>.json` |
+| `x-comparisons: run` | The same, and the command `factory-compare` |
+
+A judge's runs and test runs never get these.
+
+### Test tasks
+
+A comparison needs two folders of test tasks: *visible* ones, whose names and
+results the worker sees, and *hidden* ones, of which it sees only totals, so that it
+cannot fit the factory to them. Each folder holds a `benchmarks` folder, written
+as a factory's own. Keep both outside the factory and its repository:
+
+```sh
+ofr factory tests my-factory --visible ~/tests/visible --hidden ~/tests/hidden
+```
+
+### A comparison
+
+The worker commits its change and runs `factory-compare COMMIT` in the factory's
+repository. ofr then runs both versions on every test task, three times each, two at
+a time and taking turns, and the command prints the result as JSON when all of them
+are judged. It can take hours; the worker's place among the runs at work goes to the
+test runs meanwhile.
+
+- **Every test run is a [sealed trial](#sealed-trials).** Gates are answered with the
+  task's `x-answer`, else `approved`. A run that asks anything else did not pass.
+- **The judge is the current factory's**, and a changed factory gets no secret in its
+  test runs that the current one would not.
+- **One result a round.** The same commit gets the same result again; another commit
+  is refused. Trying many changes would let one win by luck.
+- **A test run that fails is tried once more**, and so is a judge that gives no
+  verdict. After that the comparison ends without a result, because it would compare
+  unlike things. The worker can then compare again.
+- **After a restart** of `ofrd` the comparison goes on by itself, and the worker joins
+  it by asking again.
+- **It ends with the round's task**, and at the round's limit: $25 for all its test runs
+  and their judging, unless `ofr factory limits --round` says otherwise. This money
+  does not count towards the month's limit.
+
+ofr does not decide what to do with a result, and never changes the factory by itself. The
+worker opens a pull request, or gives up; a person merges it.
+
+| Command | API |
+| --- | --- |
+| `ofr factory tests NAME [--visible DIR] [--hidden DIR]` | `PATCH /v1/factories/{f}/settings` with `{"visibleTests": ..., "hiddenTests": ...}` |
+| `ofr factory rounds NAME` | `GET /v1/factories/{f}/rounds` |
+| | `GET /v1/rounds/{task}`, with every test run |
+
+The API names hidden test tasks, because it answers their owner. Agents have no access to it.

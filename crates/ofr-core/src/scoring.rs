@@ -78,9 +78,15 @@ fn eligible(state: RunState) -> bool {
     matches!(state, RunState::Succeeded | RunState::Failed)
 }
 
+/// Whether the factory's scorers leave a task alone: a judge's own, or a test
+/// run of an improvement round, where only the known right outcome counts.
+fn only_correctness(ctx: &TaskCtx) -> bool {
+    ctx.judge.is_some() || ctx.trial.as_ref().is_some_and(|t| t.r.round.is_some())
+}
+
 /// A run ended: the scorers that target its worker judge it.
 pub(crate) fn run_ended(inner: &Arc<Inner>, ctx: &Arc<TaskCtx>, run: &RunView) {
-    if ctx.replaying() || ctx.judge.is_some() || run.scorer.is_some() || !eligible(run.state) {
+    if ctx.replaying() || only_correctness(ctx) || run.scorer.is_some() || !eligible(run.state) {
         return;
     }
     let unit = ScoreUnit::Run { run: run.id };
@@ -114,7 +120,7 @@ pub(crate) async fn stage_finished(
     seq: Option<u64>,
 ) {
     let Some(seq) = seq else { return };
-    if ctx.judge.is_some() {
+    if only_correctness(ctx) {
         return;
     }
     let unit = ScoreUnit::Stage {
@@ -153,7 +159,7 @@ pub(crate) async fn stage_finished(
 
 /// The task ended: task scorers judge the whole tree.
 pub(crate) fn task_ended(inner: &Arc<Inner>, ctx: &Arc<TaskCtx>, root: &RunView) {
-    if ctx.judge.is_some() || !eligible(root.state) {
+    if only_correctness(ctx) || !eligible(root.state) {
         return;
     }
     // A trial covers the whole task only in a suite with `scopeMode: task`.
@@ -242,6 +248,14 @@ async fn run_judge(
             vec![]
         }
     };
+    let check = match scorer.slug == ofr_ofs::CORRECTNESS && task.sealed {
+        true => crate::sealed::Check::of(inner, task.id).unwrap_or_else(|e| {
+            tracing::error!(task = %view.task, error = %format!("{e:#}"), "could not read a trial's check");
+            None
+        }),
+        false => None,
+    };
+    let checked = check.is_some();
     let ctx = judge_ctx(
         inner,
         view.task,
@@ -249,6 +263,7 @@ async fn run_judge(
         projects_of(inner, &task),
         labels.clone(),
         files,
+        check,
     );
     let mut run = new_run(view.task, Some(under), &scorer.file.name, None);
     run.scorer = Some(scorer.file.name.clone());
@@ -258,9 +273,26 @@ async fn run_judge(
     emit_state(inner, &ctx, &run);
 
     let spec = judge.spec;
-    let prompt = prompt(&scorer, &view.unit, &task);
+    let mut prompt = prompt(&scorer, &view.unit, &task);
+    if checked {
+        let _ = write!(
+            prompt,
+            "\nA script checked the result and succeeded. {place}/project is the repository as the work left it, \
+             {place}/check.txt is what the script printed, and files it made are in {place} too.\n",
+            place = crate::sealed::CHECKED
+        );
+    }
     let (run, verdict) = match open_run(inner, &ctx, run, &spec).await {
-        Err(run) => (*run, None),
+        Err(run) => {
+            let failed = ctx.check.as_ref().and_then(|c| c.failed.lock().unwrap().take());
+            let verdict = failed.map(|said| {
+                (
+                    "fail".to_string(),
+                    format!("The task's check did not succeed:\n\n{said}"),
+                )
+            });
+            (*run, verdict)
+        }
         Ok(mut live) => {
             let point = live.point.clone();
             let r = send(inner, &ctx, &mut live, &prompt).await.map(|_| ());
@@ -498,7 +530,7 @@ pub(crate) fn stage_units(task: &TaskView, history: &[Activity], wanted: impl Fn
 }
 
 /// A transcript, in Markdown, of activity items.
-fn transcript(task: &TaskView, items: &[&Activity]) -> String {
+pub(crate) fn transcript(task: &TaskView, items: &[&Activity]) -> String {
     let worker = |run: Option<RunId>| {
         run.and_then(|id| task.runs.iter().find(|r| r.id == id))
             .map(|r| format!("{} ({})", r.worker, r.id.short()))

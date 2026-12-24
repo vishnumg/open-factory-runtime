@@ -384,6 +384,12 @@ See [Evaluation](evaluation.md#benchmarks).
 - **Sealed trials** (ofr's choice, on request) work on private copies of their
   repositories, with a stand-in for `gh`, and get only the secrets a worker names in
   `x-test-secrets` (ofr's extension) beside the harness's login.
+- **`x-check` and `x-answer` in a benchmark task** (ofr's extension): a script that
+  looks at a sealed trial's pull request before the judge does, and the answer to
+  give at gates, so that a trial does not block there.
+- **`x-past-tasks` and `x-comparisons` in `worker.md`** (ofr's extension) are for
+  [improvement rounds](evaluation.md#improvement-rounds): past tasks as files, and
+  the command that compares a changed factory with the current one.
 - **At most 2 trials at once** by default (`--parallel`). No repetitions; no
   automatic retries.
 - **Summaries follow Warp**: finished trials only (average cost and time:

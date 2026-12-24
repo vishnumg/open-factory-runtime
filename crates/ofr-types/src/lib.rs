@@ -653,6 +653,9 @@ pub struct FactoryView {
     /// its directory is not in a Git checkout, or its files differ from the commit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commit: Option<String>,
+    /// Git's name for the factory's folder in that commit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tree: Option<String>,
     /// Where on GitHub the factory is from. Its files here are ofrd's copy
     /// then, and change only by an update.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -824,11 +827,16 @@ pub struct DeliveredFile {
     pub size_bytes: u64,
 }
 
-/// Which benchmark trial a task is.
+/// Which trial a task is: one of a benchmark run, or a test run of an
+/// improvement round's comparison.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TrialRef {
-    pub benchmark_run: BenchmarkRunId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub benchmark_run: Option<BenchmarkRunId>,
+    /// The improvement round it belongs to, by its task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub round: Option<TaskId>,
     /// The suite's `name`.
     pub suite: String,
     /// The configuration's `name`.
@@ -853,6 +861,137 @@ pub struct StartBenchmark {
     /// stand-in for `gh`, and without the factory's secrets.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub sealed: bool,
+}
+
+/// An improvement round (ofr's choice): a task in which a worker with
+/// `x-comparisons: run` works on its own factory.
+/// `GET /v1/factories/{f}/rounds`, `GET /v1/rounds/{task}`
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoundView {
+    /// The round's task, whose id is also the round's.
+    pub task: TaskId,
+    pub factory: String,
+    /// The task's state.
+    pub state: RunState,
+    pub started_at: Timestamp,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<Timestamp>,
+    /// The commit of the factory the round works with, when it is at one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+    /// What the round's test runs and their judges cost so far.
+    pub spent_usd: f64,
+    /// The latest comparison. Another one starts only when it failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comparison: Option<ComparisonView>,
+    /// The first pull request the round's worker names in what it hands on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pull_request: Option<String>,
+    /// The task's result.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<String>,
+}
+
+/// A comparison of the factory in use with a changed one.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ComparisonView {
+    pub id: String,
+    /// The commit with the changed factory.
+    pub commit: String,
+    /// INPROGRESS, then SUCCEEDED with a `result`, or FAILED with an `error`.
+    pub state: RunState,
+    pub started_at: Timestamp,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<Timestamp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<ComparisonResult>,
+    /// In the order they start.
+    pub runs: Vec<TestRunView>,
+}
+
+/// One test task done once by one version of the factory.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TestRunView {
+    /// The test task, as `suite/task`, and its configuration when the suite has some.
+    pub name: String,
+    /// The round's worker does not learn its name.
+    pub hidden: bool,
+    /// Whether the changed factory does it.
+    pub changed: bool,
+    /// Its latest try. One that fails for a reason of its own is tried twice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<TaskId>,
+    /// Absent until it is judged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passed: Option<bool>,
+}
+
+/// What a finished comparison found: what `factory-compare` prints, and what
+/// `/factory/comparisons/<id>.json` holds.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ComparisonResult {
+    pub id: String,
+    pub finished_at: Timestamp,
+    pub runs_per_task: usize,
+    pub current: VersionResult,
+    pub changed: VersionResult,
+    /// Each visible test task's results.
+    pub visible: BTreeMap<String, ByVersion<TaskTally>>,
+    /// The hidden test tasks, only as totals.
+    pub hidden: HiddenResults,
+    /// How much more a passed run costs with the changed factory, in percent.
+    /// Absent when either version passed none, or spent nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_per_success_change_percent: Option<f64>,
+}
+
+/// One version of the factory, over all its test runs.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VersionResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+    /// Git's name for exactly the files compared: `git rev-parse COMMIT:FOLDER`.
+    pub tree: String,
+    pub visible_passes: usize,
+    pub cost_usd: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_per_success_usd: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ByVersion<T> {
+    pub current: T,
+    pub changed: T,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskTally {
+    pub passes: usize,
+    pub runs: usize,
+    pub average_cost_usd: f64,
+    pub average_seconds: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HiddenResults {
+    /// How many test tasks there are.
+    pub tasks: usize,
+    #[serde(flatten)]
+    pub totals: ByVersion<Passes>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Passes {
+    pub passes: usize,
+    pub runs: usize,
 }
 
 /// A pull request a sealed task opened with the stand-in for `gh`. It exists
@@ -1376,6 +1515,8 @@ pub enum LimitOn {
     Task,
     /// All tasks of the factory in this calendar month.
     Month,
+    /// The test runs of one improvement round.
+    Round,
 }
 
 /// A spending limit and what it had come to. Costs are the harness's
@@ -1390,7 +1531,7 @@ pub struct SpendingLimit {
 
 /// `GET /v1/factories/{f}/settings`: what ofr keeps about a factory outside
 /// its files. `null` is no limit.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FactorySettings {
     /// What a new task may spend, unless it was started with its own limit.
@@ -1402,6 +1543,17 @@ pub struct FactorySettings {
     /// Whether a factory from GitHub takes new versions by itself.
     #[serde(default = "yes")]
     pub auto_update: bool,
+    /// What the test runs of one improvement round may spend.
+    #[serde(default = "round_limit")]
+    pub round_limit_usd: Option<f64>,
+    /// The folder on the daemon's machine whose `benchmarks` folder holds the
+    /// test tasks an improvement round's worker sees by name. Outside the
+    /// factory, so its agents cannot read them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visible_tests: Option<String>,
+    /// The same for the test tasks it sees only as totals.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hidden_tests: Option<String>,
 }
 
 fn yes() -> bool {
@@ -1416,18 +1568,25 @@ fn month_limit() -> Option<f64> {
     Some(150.0)
 }
 
+fn round_limit() -> Option<f64> {
+    Some(25.0)
+}
+
 impl Default for FactorySettings {
     fn default() -> Self {
         Self {
             task_limit_usd: task_limit(),
             month_limit_usd: month_limit(),
             auto_update: true,
+            round_limit_usd: round_limit(),
+            visible_tests: None,
+            hidden_tests: None,
         }
     }
 }
 
 /// A factory's settings, and what they apply to now.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FactorySettingsView {
     #[serde(flatten)]
@@ -1437,8 +1596,8 @@ pub struct FactorySettingsView {
 }
 
 /// `PATCH /v1/factories/{f}/settings`: a field left out stays as it is, and
-/// `null` removes the limit.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+/// `null` removes the limit or the folder.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ChangeSettings {
     #[serde(default, deserialize_with = "given", skip_serializing_if = "Option::is_none")]
@@ -1447,10 +1606,16 @@ pub struct ChangeSettings {
     pub month_limit_usd: Option<Option<f64>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_update: Option<bool>,
+    #[serde(default, deserialize_with = "given", skip_serializing_if = "Option::is_none")]
+    pub round_limit_usd: Option<Option<f64>>,
+    #[serde(default, deserialize_with = "given", skip_serializing_if = "Option::is_none")]
+    pub visible_tests: Option<Option<String>>,
+    #[serde(default, deserialize_with = "given", skip_serializing_if = "Option::is_none")]
+    pub hidden_tests: Option<Option<String>>,
 }
 
 /// A field that is there, `null` included.
-fn given<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Option<f64>>, D::Error> {
+fn given<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Option<T>>, D::Error> {
     Option::deserialize(d).map(Some)
 }
 

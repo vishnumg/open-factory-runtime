@@ -152,7 +152,7 @@ impl Outbox {
             }
             ActivityKind::LimitReached { reason, limit, .. } => {
                 let whose = match limit.on {
-                    LimitOn::Task => "",
+                    LimitOn::Task | LimitOn::Round => "",
                     LimitOn::Month => " The new limit stays for the next months.",
                 };
                 self.post(format!(

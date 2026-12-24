@@ -230,6 +230,21 @@ pub struct WorkerFile {
     /// Secrets the worker also gets in a sealed test run (ofr's extension).
     #[serde(default, rename = "x-test-secrets")]
     pub x_test_secrets: Option<Value>,
+    /// Give the worker the factory's past tasks (ofr's extension).
+    #[serde(default, rename = "x-past-tasks")]
+    pub x_past_tasks: Option<Value>,
+    /// Let the worker read, or also run, comparisons of the factory with a
+    /// changed one (ofr's extension).
+    #[serde(default, rename = "x-comparisons")]
+    pub x_comparisons: Option<Value>,
+}
+
+/// What a worker may do with comparisons (`x-comparisons`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Comparisons {
+    Read,
+    /// Reading included.
+    Run,
 }
 
 impl WorkerFile {
@@ -247,6 +262,24 @@ impl WorkerFile {
                 .ok_or(SHAPE)
         };
         list.map(name).collect()
+    }
+
+    /// `x-past-tasks`, or why it is neither true nor false.
+    pub fn past_tasks(&self) -> Result<bool, &'static str> {
+        match &self.x_past_tasks {
+            None => Ok(false),
+            Some(v) => v.as_bool().ok_or("must be `true` or `false`"),
+        }
+    }
+
+    /// `x-comparisons`, or why it says nothing.
+    pub fn comparisons(&self) -> Result<Option<Comparisons>, &'static str> {
+        match self.x_comparisons.as_ref().map(|v| v.as_str()) {
+            None => Ok(None),
+            Some(Some("read")) => Ok(Some(Comparisons::Read)),
+            Some(Some("run")) => Ok(Some(Comparisons::Run)),
+            Some(_) => Err("must be `read` or `run`"),
+        }
     }
 }
 
@@ -486,6 +519,13 @@ pub struct BenchmarkTaskFile {
     pub tags: Vec<String>,
     #[serde(default)]
     pub starting_repo_refs: Vec<Value>,
+    /// A shell script that has to succeed on the trial's result before its
+    /// judge looks at it (ofr's extension).
+    #[serde(default, rename = "x-check")]
+    pub x_check: Option<Value>,
+    /// What to answer at a gate the trial stops at (ofr's extension).
+    #[serde(default, rename = "x-answer")]
+    pub x_answer: Option<Value>,
 }
 
 /// A repository a benchmark task pins to a commit (§5.8).
@@ -500,7 +540,23 @@ pub struct RepoPin {
     pub commit: String,
 }
 
+fn words(v: &Option<Value>) -> Result<Option<String>, &'static str> {
+    let Some(v) = v else { return Ok(None) };
+    let text = v.as_str().filter(|t| !t.trim().is_empty());
+    text.map(|t| Some(t.to_string())).ok_or("must be text")
+}
+
 impl BenchmarkTaskFile {
+    /// `x-check`, or why it is no script.
+    pub fn check(&self) -> Result<Option<String>, &'static str> {
+        words(&self.x_check)
+    }
+
+    /// `x-answer`, or why it is no answer.
+    pub fn answer(&self) -> Result<Option<String>, &'static str> {
+        words(&self.x_answer)
+    }
+
     /// The `startingRepoRefs`, in either form; entries that do not parse are
     /// left out (validation reports them).
     pub fn pins(&self) -> Vec<RepoPin> {

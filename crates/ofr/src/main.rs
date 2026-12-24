@@ -481,7 +481,22 @@ enum FactoryCommand {
         /// The limit in dollars of all its tasks in a calendar month, or `none`.
         #[arg(long, value_name = "USD", value_parser = limit)]
         month: Option<Limit>,
+        /// The limit in dollars of the test runs of one improvement round, or `none`.
+        #[arg(long, value_name = "USD", value_parser = limit)]
+        round: Option<Limit>,
     },
+    /// Show or set the folders with the test tasks for improvement rounds.
+    Tests {
+        name: String,
+        /// The folder with the tasks an improvement round's worker sees by name, or `none`.
+        #[arg(long, value_name = "DIR")]
+        visible: Option<PathBuf>,
+        /// The folder with the tasks it sees only as totals, or `none`.
+        #[arg(long, value_name = "DIR")]
+        hidden: Option<PathBuf>,
+    },
+    /// List a factory's improvement rounds.
+    Rounds { name: String },
 }
 
 fn on_off(s: &str) -> Result<bool, String> {
@@ -629,14 +644,24 @@ fn main() -> ExitCode {
                     Command::Factory(FactoryCommand::New { dir, name }) => {
                         daemon::factory_new(&ctx, dir, name.as_deref()).await
                     }
-                    Command::Factory(FactoryCommand::Limits { name, task, month }) => {
+                    Command::Factory(FactoryCommand::Limits {
+                        name,
+                        task,
+                        month,
+                        round,
+                    }) => {
                         let change = ofr_types::ChangeSettings {
                             task_limit_usd: task.map(|l| l.0),
                             month_limit_usd: month.map(|l| l.0),
-                            auto_update: None,
+                            round_limit_usd: round.map(|l| l.0),
+                            ..Default::default()
                         };
                         daemon::factory_limits(&ctx, name, &change).await
                     }
+                    Command::Factory(FactoryCommand::Tests { name, visible, hidden }) => {
+                        daemon::factory_tests(&ctx, name, visible.as_deref(), hidden.as_deref()).await
+                    }
+                    Command::Factory(FactoryCommand::Rounds { name }) => daemon::factory_rounds(&ctx, name).await,
                     Command::Factory(FactoryCommand::Rm { name }) => daemon::factory_rm(&ctx, name).await,
                     Command::Secret(SecretCommand::Ls { which, project }) => {
                         let project = project.as_deref();

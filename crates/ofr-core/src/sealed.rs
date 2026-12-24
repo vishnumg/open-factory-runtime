@@ -13,6 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::PathBuf;
+use std::sync::Mutex;
 
 use anyhow::Context;
 use ofr_ofs::RunSpec;
@@ -109,6 +110,25 @@ impl Seal {
                 })
                 .collect(),
             logins: logins.filter(|n| !never.contains(n.as_str())).collect(),
+        }
+    }
+
+    /// The seal for a changed version of the factory this one is for: a worker
+    /// gets what its own `x-test-secrets` names, but nothing that no worker
+    /// gets now, so a change cannot ask for more.
+    pub fn for_change(&self, changed: &ofr_ofs::Factory) -> Self {
+        let now: BTreeSet<&String> = self.secrets.values().flatten().collect();
+        let names = |w: &ofr_ofs::Worker| {
+            let own = w.file.test_secrets().unwrap_or_default().into_iter();
+            own.filter(|n| now.contains(n)).collect()
+        };
+        Self {
+            secrets: changed
+                .workers
+                .iter()
+                .map(|(name, w)| (name.clone(), names(w)))
+                .collect(),
+            logins: self.logins.clone(),
         }
     }
 
@@ -286,6 +306,14 @@ pub(crate) fn finish(inner: &Inner, ctx: &TaskCtx) {
     if ctx.sealed.is_none() || ctx.judge.is_some() {
         return;
     }
+    // A judge still has to check what is in them. Whoever started the trial
+    // drops them after it.
+    let checked = ctx.trial.as_ref().is_some_and(|t| t.check.is_some())
+        && inner
+            .adapters
+            .store
+            .task(ctx.id)
+            .is_ok_and(|t| t.is_some_and(|t| t.state == ofr_types::RunState::Succeeded));
     let dir = dir(inner, ctx.id);
     let keep = || -> anyhow::Result<()> {
         let pulls = pulls(inner, ctx.id)?;
@@ -296,10 +324,101 @@ pub(crate) fn finish(inner: &Inner, ctx: &TaskCtx) {
     if let Err(e) = keep() {
         tracing::warn!(task = %ctx.id, error = %format!("{e:#}"), "could not keep a sealed task's pull requests");
     }
-    if let Err(e) = std::fs::remove_dir_all(dir.join("shared"))
+    if !checked {
+        forget(inner, ctx.id);
+    }
+}
+
+/// Drop the copies a task that ended worked on.
+pub(crate) fn forget(inner: &Inner, task: TaskId) {
+    if let Err(e) = std::fs::remove_dir_all(dir(inner, task).join("shared"))
         && e.kind() != std::io::ErrorKind::NotFound
     {
-        tracing::warn!(task = %ctx.id, error = %e, "could not remove a sealed task's copies");
+        tracing::warn!(%task, error = %e, "could not remove a sealed task's copies");
+    }
+}
+
+/// Where a check finds what the trial made, and leaves files for the judge.
+pub(crate) const CHECKED: &str = "/tmp/evidence";
+
+/// How long a check may take.
+const CHECK_LIMIT: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
+/// A benchmark task's `x-check`, run in its judge's sandbox before the judge.
+pub(crate) struct Check {
+    script: String,
+    /// The repository's copy the trial's work is in, and the branch.
+    project: Option<(String, String)>,
+    /// What a check that did not succeed printed.
+    pub failed: Mutex<Option<String>>,
+}
+
+impl Check {
+    /// The check of a sealed trial. Its work is on the branch of the last pull
+    /// request it left open, else on the branch the last one merged into, else
+    /// on the default branch of the repository it started from.
+    pub fn of(inner: &Inner, task: TaskId) -> anyhow::Result<Option<Self>> {
+        let Some(recovery) = inner.adapters.store.recovery(task)? else {
+            return Ok(None);
+        };
+        let Some(trial) = serde_json::from_value::<Recovery>(recovery)?.trial else {
+            return Ok(None);
+        };
+        let Some(script) = trial.check else { return Ok(None) };
+        let pulls = pulls(inner, task)?;
+        let last = |state: &str| pulls.iter().rev().find(|p| p.state == state);
+        let project = match (last("OPEN"), last("MERGED")) {
+            (Some(p), _) => Some((p.repository.clone(), p.branch.clone())),
+            (None, Some(p)) => Some((p.repository.clone(), p.base.clone())),
+            (None, None) => trial
+                .pins
+                .first()
+                .map(|(r, _)| (format!("{}/{}", r.owner, r.name), "HEAD".into())),
+        };
+        Ok(Some(Self {
+            script,
+            project,
+            failed: Default::default(),
+        }))
+    }
+
+    /// Get what the trial made and run the script there. A script that does
+    /// not succeed is the trial's failure; `failed` has what it printed.
+    pub async fn run(&self, sandbox: &dyn Sandbox, user: &AgentUser) -> Result<(), Stop> {
+        const CLONE: &str = r#"set -e
+mkdir -p "$1/project"
+git config --global --add safe.directory '*'
+[ -z "$2" ] && exit 0
+branch=$3
+[ "$branch" = HEAD ] && branch=$(git -C "$2" symbolic-ref --short HEAD)
+git clone -q --branch "$branch" -- "$2" "$1/project""#;
+        const RUN: &str = r#"timeout "$2" sh -c "$3" > "$1/check.txt" 2>&1; code=$?
+tail -c 4000 "$1/check.txt"; exit $code"#;
+        let options = |workdir: Option<String>| ExecOptions {
+            user: Some(user.name.clone()),
+            workdir,
+            env: vec![],
+        };
+        let broken = |e: String| Stop::error(format!("could not check what the trial made: {e}"));
+        let (place, branch) = match &self.project {
+            Some((repository, branch)) => (format!("{PLACE}/github/{repository}.git"), branch.as_str()),
+            None => (String::new(), ""),
+        };
+        let argv = ["sh", "-c", CLONE, "sh", CHECKED, &place, branch].map(String::from);
+        let out = sandbox.exec(&argv, &options(None)).await;
+        let out = out.map_err(|e| broken(format!("{e:#}")))?;
+        if out.exit_code != 0 {
+            return Err(broken(tail(out.output.trim(), 2000)));
+        }
+        let limit = CHECK_LIMIT.as_secs().to_string();
+        let argv = ["sh", "-c", RUN, "sh", CHECKED, &limit, &self.script].map(String::from);
+        let run = sandbox.exec(&argv, &options(Some(format!("{CHECKED}/project")))).await;
+        let run = run.map_err(|e| broken(format!("{e:#}")))?;
+        if run.exit_code == 0 {
+            return Ok(());
+        }
+        *self.failed.lock().unwrap() = Some(run.output.trim().to_string());
+        Err(Stop::failed("the benchmark task's check did not succeed"))
     }
 }
 

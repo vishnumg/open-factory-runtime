@@ -337,7 +337,9 @@ benchmark trials and judges. A new limit for tasks applies to those started afte
 the change.
 
 `GET /v1/factories/{f}/settings` returns `taskLimitUsd` and `monthLimitUsd`, `null`
-without a limit, and `monthSpentUsd`. `PATCH` changes the fields it is given.
+without a limit, and `monthSpentUsd`. It also has what is for
+[improvement rounds](evaluation.md#improvement-rounds): `roundLimitUsd`,
+`visibleTests` and `hiddenTests`. `PATCH` changes the fields it is given.
 `POST /v1/factories/{f}/tasks` takes `limitUsd`.
 
 ## Restarts

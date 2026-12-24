@@ -1,0 +1,4 @@
+workers/coder/worker.md:2:1: error[§4]: this worker has no model: neither it nor `workerDefaults` names one
+  help: add `model` here, or to `workerDefaults` in factory.yaml
+workers/other/worker.md:2:1: error[§4]: this worker has no model: neither it nor `workerDefaults` names one
+  help: add `model` here, or to `workerDefaults` in factory.yaml

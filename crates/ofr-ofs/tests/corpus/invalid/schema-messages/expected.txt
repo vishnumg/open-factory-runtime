@@ -9,6 +9,6 @@ factory.yaml:6:3: error[schema]: unknown field `modle` in `workerDefaults`
 workers/both/worker.md:3:1: error[schema]: this file must not declare both `model` and `harness`; they are mutually exclusive (§4)
   help: see worker.schema.json#/$defs/modelXorHarnessOptional/not
 workers/warp/worker.md:2:1: error[schema]: `workerRole` must be one of "foreman", "triage", "spec", "implement", "review", "verify", "custom"
-  help: Open Factory Spec 0.1 spells this `implement` (`IMPLEMENT` is Warp's v1alpha1 spelling)
+  help: the Open Factory Spec spells this `implement` (`IMPLEMENT` is Warp's v1alpha1 spelling)
 workers/warp/worker.md:6:10: error[schema]: `harness.auth.source` must be one of "secret", "environment"
-  help: Open Factory Spec 0.1 spells this `secret` (`managedSecret` is Warp's v1alpha1 spelling)
+  help: the Open Factory Spec spells this `secret` (`managedSecret` is Warp's v1alpha1 spelling)

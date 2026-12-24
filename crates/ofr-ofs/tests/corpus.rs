@@ -78,6 +78,58 @@ fn invalid_factories() {
     assert!(failures.is_empty(), "\n{}", failures.join("\n\n"));
 }
 
+fn copy(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for e in fs::read_dir(from).unwrap() {
+        let e = e.unwrap();
+        let dest = to.join(e.file_name());
+        match e.file_type().unwrap().is_dir() {
+            true => copy(&e.path(), &dest),
+            false => drop(fs::copy(e.path(), dest).unwrap()),
+        }
+    }
+}
+
+/// A factory without 0.2.0's new parts means the same in both versions: the
+/// same diagnostics, in the same words, and the same run specs.
+#[test]
+fn both_versions_read_the_same_factory_alike() {
+    let mut compared = 0;
+    for case in cases("valid").into_iter().chain(cases("invalid")) {
+        let Ok(manifest) = fs::read_to_string(case.join("factory.yaml")) else {
+            continue;
+        };
+        if !manifest.contains("schemaVersion: \"0.1\"") {
+            continue;
+        }
+        let name = case.file_name().unwrap().to_string_lossy().into_owned();
+        let dir = std::env::temp_dir().join(format!("ofr-versions-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        copy(&case, &dir);
+        let newer = manifest.replace("schemaVersion: \"0.1\"", "schemaVersion: \"0.2.0\"");
+        fs::write(dir.join("factory.yaml"), newer).unwrap();
+        let read = |dir: &Path| {
+            let (text, report) = diagnostics_text(dir);
+            // The help names a place in the version's own schema.
+            let said: Vec<String> = text
+                .lines()
+                .filter(|l| !l.contains("help: see "))
+                .map(String::from)
+                .collect();
+            let resolved = report.and_then(|r| r.factory).map(|f| {
+                let mut v = serde_json::to_value(f.resolve()).unwrap();
+                v["schemaVersion"].take();
+                v
+            });
+            (said, resolved)
+        };
+        assert_eq!(read(&case), read(&dir), "{name}");
+        fs::remove_dir_all(&dir).unwrap();
+        compared += 1;
+    }
+    assert!(compared > 20, "only {compared} cases");
+}
+
 #[test]
 fn starter_factory_is_valid() {
     let dir = std::env::temp_dir().join(format!("ofr-starter-{}", std::process::id()));

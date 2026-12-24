@@ -1,0 +1,14 @@
+schemaVersion: "0.2.0"
+name: case
+repositories: []
+extends: acme/defaults
+workerDefaults:
+  model: router:acme/cheap
+blueprint:
+  worker: foreman
+  start:
+    to: build
+  stages:
+    build:
+      extends: warp/core@^1
+      to: end

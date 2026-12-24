@@ -62,6 +62,7 @@ pub struct FactoryFile {
     pub cloud_providers: Option<CloudProviders>,
     #[serde(default)]
     pub integrations: Vec<Integration>,
+    #[serde(default)]
     pub worker_defaults: WorkerDefaults,
     #[serde(default)]
     pub scorer_defaults: Option<ScorerDefaults>,
@@ -160,7 +161,7 @@ pub enum AuthSource {
 }
 
 /// `workerDefaults` in `factory.yaml`.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkerDefaults {
     #[serde(default)]

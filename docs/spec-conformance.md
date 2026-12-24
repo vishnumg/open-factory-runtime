@@ -1,17 +1,36 @@
 # Spec conformance
 
 ofr implements the [Open Factory Spec](https://github.com/warpdotdev/open-factory-spec)
-v0.1. Conformance to the spec is ofr's first priority. Where the spec is silent,
+v0.1 and v0.2.0. Conformance to the spec is ofr's first priority. Where the spec is silent,
 ofr follows [Warp's Factories documentation](https://docs.warp.dev/factories), and
 where neither says anything, ofr makes its own choice. Every such choice is listed
 on this page.
 
 ## Spec version
 
-ofr reads `schemaVersion: "0.1"` only. The JSON Schemas are vendored byte for byte
-from open-factory-spec commit
-[`a2e08ab`](https://github.com/warpdotdev/open-factory-spec/tree/a2e08ab586c0c962b19a74cec89781c8bd6f88fa)
-in [`crates/ofr-ofs/schemas`](../crates/ofr-ofs/schemas).
+ofr reads two versions, and `schemaVersion` in `factory.yaml` says which one a
+factory uses. The JSON Schemas of each are vendored byte for byte in
+[`crates/ofr-ofs/schemas`](../crates/ofr-ofs/schemas):
+
+| `schemaVersion` | open-factory-spec commit |
+| --- | --- |
+| `"0.1"` | [`a2e08ab`](https://github.com/warpdotdev/open-factory-spec/tree/a2e08ab586c0c962b19a74cec89781c8bd6f88fa) |
+| `"0.2.0"` | [`131a6e0`](https://github.com/warpdotdev/open-factory-spec/tree/131a6e04ef01c287967a0470a55a9cf48b05b907) |
+
+A factory without the new parts of 0.2.0 means the same in both. `ofr init` still
+writes a 0.1 factory. Of what 0.2.0 adds:
+
+- **Hooks are refused.** The spec wants a runtime that cannot run a declared hook
+  to reject the factory, not to leave the hook out (§4), so a `hooks` list that is
+  not empty is a validation error.
+- **Shared components are refused.** Resolving them is optional for a runtime, but
+  leaving one out silently is not allowed (§4.1). `extends`, files in `imports/`,
+  `routers/`, folders and files named `@<alias>`, and `model: router:<alias>/<name>`
+  are validation errors.
+- **`agentDefaults`**, the deprecated name of `workerDefaults`, works and gives a
+  warning.
+- **`workerDefaults` may leave out `model` and `harness`** when every worker has its
+  own. A worker without either is a validation error.
 
 Warp Factories' own `v1alpha1` format is a different format: ofr identifies it and
 exits with code 2.

@@ -1,0 +1,6 @@
+schemaVersion: "0.2.0"
+name: case
+repositories: []
+agentDefaults:
+  secrets: [KEY]
+  hooks: []

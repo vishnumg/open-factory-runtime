@@ -1,0 +1,51 @@
+{
+  "name": "case",
+  "schemaVersion": "0.2.0",
+  "workers": {
+    "coder": {
+      "worker": "coder",
+      "workerRole": "custom",
+      "harness": {
+        "type": "codex",
+        "model": "g"
+      },
+      "secrets": [
+        "KEY"
+      ],
+      "mcpServers": {},
+      "repositories": [],
+      "skills": [],
+      "prompt": "Coder.\n",
+      "origins": {
+        "harness.model": "workers/coder/worker.md:3",
+        "harness.type": "workers/coder/worker.md:3",
+        "prompt": "workers/coder/worker.md",
+        "secrets": "factory.yaml:5",
+        "worker": "workers/coder/worker.md"
+      }
+    },
+    "foreman": {
+      "worker": "foreman",
+      "workerRole": "foreman",
+      "harness": {
+        "type": "claude-code",
+        "model": "m"
+      },
+      "secrets": [
+        "KEY"
+      ],
+      "mcpServers": {},
+      "repositories": [],
+      "skills": [],
+      "prompt": "Foreman.\n",
+      "origins": {
+        "harness.model": "workers/foreman/worker.md:3",
+        "harness.type": "workers/foreman/worker.md:3 (bare model: runs on the default harness)",
+        "prompt": "workers/foreman/worker.md",
+        "secrets": "factory.yaml:5",
+        "worker": "workers/foreman/worker.md"
+      }
+    }
+  },
+  "stages": {}
+}

@@ -76,8 +76,9 @@ starter factory written by `ofr init` validates.
 
 The schemas in `crates/ofr-ofs/schemas` are copied from
 [warpdotdev/open-factory-spec](https://github.com/warpdotdev/open-factory-spec).
-To move to a new spec commit, copy the new files, update `SPEC_COMMIT` in
-`crates/ofr-ofs/src/lib.rs`, and run the conformance corpus.
+To move a version to a new spec commit, copy the new files, update
+`SpecVersion::commit` in `crates/ofr-ofs/src/lib.rs`, and run the conformance
+corpus. A new version gets a folder and a `SpecVersion` of its own.
 
 ## Pull requests
 

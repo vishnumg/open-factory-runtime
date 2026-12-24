@@ -20,6 +20,7 @@ use crate::yaml::escape;
 pub(crate) fn check(f: &mut Factory) -> Vec<Diagnostic> {
     let mut c = Checker { f, out: Vec::new() };
     c.workers();
+    c.models();
     c.runners();
     c.repositories();
     c.network_policies();
@@ -73,6 +74,31 @@ impl Checker<'_> {
         )
         .help = Some(format!("workers in this factory: {known}"));
         false
+    }
+
+    /// §4: since 0.2.0 `workerDefaults` may leave the model to every worker.
+    fn models(&mut self) {
+        let Some(m) = &self.f.manifest else { return };
+        let d = &m.worker_defaults;
+        if d.model.is_some() || d.harness.is_some() {
+            return;
+        }
+        let has = |h: &Option<Harness>| h.as_ref().is_some_and(|h| h.model.value().is_some());
+        let without = self
+            .f
+            .workers
+            .values()
+            .filter(|w| w.file.model.value().is_none() && !has(&w.file.harness));
+        let without: Vec<String> = without.map(|w| w.name.clone()).collect();
+        for name in without {
+            self.error(
+                &worker_file(&name),
+                "",
+                "§4",
+                "this worker has no model: neither it nor `workerDefaults` names one",
+            )
+            .help = Some("add `model` here, or to `workerDefaults` in factory.yaml".into());
+        }
     }
 
     /// §5.2: exactly one foreman, at least one worker, `spawnableBy`.

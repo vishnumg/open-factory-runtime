@@ -188,6 +188,15 @@ enum Command {
         #[arg(long, value_name = "NAME")]
         by: Option<String>,
     },
+    /// List what a task handed over: files and links.
+    Deliverables {
+        /// The task id, or a unique prefix of it.
+        task: String,
+        /// Save the newest version of each file in this directory. A file that is there already is
+        /// not replaced.
+        #[arg(short, long, value_name = "DIR")]
+        output: Option<PathBuf>,
+    },
     /// Judge a task with the factory's scorers now, whatever their sampling
     /// rates (§5.7). A new score of a unit replaces the earlier one.
     Score {
@@ -514,6 +523,7 @@ fn main() -> ExitCode {
                     }
                     Command::Attach { task } => daemon::attach(&ctx, task).await,
                     Command::Cancel { task } => daemon::cancel(&ctx, task).await,
+                    Command::Deliverables { task, output } => daemon::deliverables(&ctx, task, output.as_deref()).await,
                     Command::Score { task, run, scorer } => {
                         daemon::score(&ctx, task, run.as_deref(), scorer.as_deref()).await
                     }

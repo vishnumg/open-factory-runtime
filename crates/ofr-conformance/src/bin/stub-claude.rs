@@ -31,6 +31,8 @@
 //! - `finish: TO | OUTPUTS | INPUTS`: the agent calls `finish_stage`; empty parts are left out.
 //! - `gate: NAME | NOTE`: the agent calls `open_gate`.
 //! - `end: SUMMARY`: the agent calls `end_task`.
+//! - `deliver: PATH-OR-URL | TITLE`: the agent calls `deliver`.
+//! - `shell: COMMAND`: the agent runs COMMAND, writing nothing.
 //! - `score: LABEL | REASONING`: the agent, as a scorer's judge, calls `submit_score`.
 //! - `visit`: the agent writes `visit N`, counting the messages that asked so in
 //!   this process, which shows a session was continued.
@@ -386,6 +388,18 @@ async fn turn(session: &str, mcp: &Value, prompt: &str, n: &mut u32) -> (String,
             }
             "end" => {
                 last = tool(session, mcp, n, "end_task", json!({"summary": unescape(rest)})).await;
+            }
+            "deliver" => {
+                let (what, title) = rest
+                    .split_once('|')
+                    .map(|(a, b)| (a.trim(), b.trim()))
+                    .unwrap_or((rest, rest));
+                let key = if what.contains("://") { "url" } else { "path" };
+                last = tool(session, mcp, n, "deliver", json!({key: what, "title": title})).await;
+            }
+            "shell" => {
+                let out = std::process::Command::new("sh").args(["-c", rest]).output().unwrap();
+                last = String::from_utf8_lossy(&out.stdout).trim().to_string();
             }
             "score" => {
                 let (label, reasoning) = rest

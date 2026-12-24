@@ -95,6 +95,11 @@ id!(
     /// A benchmark run: one start of a suite's trials (§5.8).
     BenchmarkRunId
 );
+
+id!(
+    /// Identifies something a task handed over.
+    DeliverableId
+);
 id!(
     /// A question put to a person: a gate opening or a missing decision.
     QuestionId
@@ -694,6 +699,37 @@ pub struct TaskView {
     /// What it may spend before it asks a person; absent without a limit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit_usd: Option<f64>,
+    /// What its runs handed over, oldest first. A later one with the same
+    /// title is a newer version.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deliverables: Vec<DeliverableView>,
+}
+
+/// A file or a link a run handed over with the `deliver` tool.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeliverableView {
+    pub id: DeliverableId,
+    /// The run that delivered it.
+    pub run: RunId,
+    pub title: String,
+    /// The file, which `GET /v1/tasks/{id}/deliverables/{d}` returns.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<DeliveredFile>,
+    /// The link, when it is not a file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    pub delivered_at: Timestamp,
+}
+
+/// A delivered file, as it was in the sandbox at that moment.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeliveredFile {
+    pub name: String,
+    /// Guessed from the name.
+    pub media_type: String,
+    pub size_bytes: u64,
 }
 
 /// Which benchmark trial a task is.
@@ -1520,6 +1556,8 @@ pub enum ActivityKind {
         reason: String,
         limit: SpendingLimit,
     },
+    /// A run handed over a file or a link.
+    Delivered { deliverable: Box<DeliverableView> },
     /// A person answered a gate, a decision, or whether to go on.
     Answered {
         question: QuestionId,

@@ -13,9 +13,9 @@ use axum::{Json, Router};
 use futures::{Stream, StreamExt};
 use ofr_core::{ActivityFilter, Runtime, RuntimeError, ScoreFilter, TaskFilter};
 use ofr_types::{
-    API_VERSION, AddFactory, Answer, ChangeSettings, CheckStart, ErrorBody, FactoryChanges, FactorySettingsView,
-    FireAutomation, FolderEntry, FolderListing, QuestionView, SecretScope, SecretStatus, SecretView, SetSecret,
-    StartCheck, SubmitTask, SystemView, ValidateFactory, Validation, VersionView,
+    API_VERSION, AddFactory, Answer, ChangeSettings, CheckStart, DeliveredFile, ErrorBody, FactoryChanges,
+    FactorySettingsView, FireAutomation, FolderEntry, FolderListing, QuestionView, SecretScope, SecretStatus,
+    SecretView, SetSecret, StartCheck, SubmitTask, SystemView, ValidateFactory, Validation, VersionView,
 };
 use serde::Deserialize;
 use subtle::ConstantTimeEq;
@@ -72,6 +72,7 @@ pub fn router(rt: Runtime, system: SystemView) -> Router {
         .route("/v1/tasks/{id}/stages/{stage}/decision", post(answer_decision))
         .route("/v1/tasks/{id}/messages", post(send_message))
         .route("/v1/tasks/{id}/end", post(end_task))
+        .route("/v1/tasks/{id}/deliverables/{d}", get(deliverable))
         .route("/v1/tasks/{id}/scores", get(task_scores).post(score_task))
         .route("/v1/activity", get(activity))
         .with_state(rt)
@@ -274,6 +275,42 @@ async fn factory_secrets(
     Query(q): Query<SecretsQuery>,
 ) -> ApiResult<Vec<SecretStatus>> {
     Ok(Json(rt.factory_secrets(&f, q.project.as_deref()).await?))
+}
+
+/// An agent wrote the file, so a browser is told to save it, and not to run
+/// what is in it as part of this site.
+fn file_headers(info: &DeliveredFile) -> [(HeaderName, String); 5] {
+    let name: String = info
+        .name
+        .bytes()
+        .map(|b| match b {
+            b if b.is_ascii_alphanumeric() || b"-._~".contains(&b) => (b as char).to_string(),
+            b => format!("%{b:02X}"),
+        })
+        .collect();
+    [
+        (header::CONTENT_TYPE, info.media_type.clone()),
+        (header::CONTENT_LENGTH, info.size_bytes.to_string()),
+        (
+            header::CONTENT_DISPOSITION,
+            format!("attachment; filename*=UTF-8''{name}"),
+        ),
+        (header::X_CONTENT_TYPE_OPTIONS, "nosniff".into()),
+        (header::CONTENT_SECURITY_POLICY, "sandbox".into()),
+    ]
+}
+
+async fn deliverable(
+    State(rt): State<Runtime>,
+    Path((task, id)): Path<(String, String)>,
+) -> Result<Response, ApiError> {
+    let (d, path) = rt.deliverable(&task, &id)?;
+    let file = tokio::fs::File::open(&path)
+        .await
+        .map_err(|e| RuntimeError::Internal(anyhow::anyhow!("reading {}: {e}", path.display())))?;
+    let headers = file_headers(&d.file.unwrap_or_default());
+    let body = axum::body::Body::from_stream(tokio_util::io::ReaderStream::new(file));
+    Ok((headers, body).into_response())
 }
 
 async fn factory_settings(State(rt): State<Runtime>, Path(f): Path<String>) -> ApiResult<FactorySettingsView> {

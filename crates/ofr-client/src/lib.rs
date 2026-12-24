@@ -16,10 +16,10 @@ use hyper::body::Incoming;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use ofr_types::{
-    Activity, AddFactory, Answer, AutomationView, ChangeSettings, CheckStart, DeliveryView, ErrorBody, FactoryChanges,
-    FactoryConfig, FactoryFileContent, FactoryFileView, FactorySettingsView, FactoryView, FireAutomation, InitFactory,
-    QuestionView, RepoRequest, RunState, SecretScope, SecretStatus, SecretView, SetSecret, StartCheck, SubmitTask,
-    SystemView, TaskView, ValidateFactory, Validation, VersionView,
+    Activity, AddFactory, Answer, AutomationView, ChangeSettings, CheckStart, DeliverableId, DeliveryView, ErrorBody,
+    FactoryChanges, FactoryConfig, FactoryFileContent, FactoryFileView, FactorySettingsView, FactoryView,
+    FireAutomation, InitFactory, QuestionView, RepoRequest, RunState, SecretScope, SecretStatus, SecretView, SetSecret,
+    StartCheck, SubmitTask, SystemView, TaskView, ValidateFactory, Validation, VersionView,
 };
 use serde::de::DeserializeOwned;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -419,6 +419,20 @@ impl Client {
             None,
         )
         .await
+    }
+
+    /// `GET /v1/tasks/{id}/deliverables/{d}`: a delivered file.
+    pub async fn deliverable(&self, task: &str, id: DeliverableId) -> Result<Bytes> {
+        let path = format!("/v1/tasks/{}/deliverables/{id}", encode(task));
+        let resp = self.send(Method::GET, &path, None).await?;
+        if !resp.status().is_success() {
+            Self::read::<serde_json::Value>(resp).await?;
+            return Err(Error::Other("ofrd sent no file".into()));
+        }
+        let body = resp.into_body().collect().await;
+        Ok(body
+            .map_err(|e| Error::Other(format!("reading the file: {e}")))?
+            .to_bytes())
     }
 
     /// `GET /v1/factories/{f}/settings`

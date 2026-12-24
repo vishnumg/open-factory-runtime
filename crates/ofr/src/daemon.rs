@@ -882,6 +882,53 @@ pub async fn factory_rm(ctx: &Ctx, name: &str) -> u8 {
     OK
 }
 
+/// List what a task handed over, or save its files in `output`.
+pub async fn deliverables(ctx: &Ctx, id: &str, output: Option<&Path>) -> u8 {
+    let client = match connect(ctx).await {
+        Ok(c) => c,
+        Err(e) => return ctx.fail(&e),
+    };
+    let task = match client.task(id).await {
+        Ok(t) => t,
+        Err(e) => return ctx.api_fail(&e),
+    };
+    if ctx.json {
+        outln!("{}", serde_json::to_string(&task.deliverables).unwrap());
+    } else if task.deliverables.is_empty() {
+        eprintln!("task {} has delivered nothing", task.id.short());
+    }
+    let mut code = OK;
+    for (i, d) in task.deliverables.iter().enumerate() {
+        let Some(file) = &d.file else {
+            if !ctx.json {
+                outln!("{}  {}", d.title, d.url.as_deref().unwrap_or_default());
+            }
+            continue;
+        };
+        if !ctx.json {
+            outln!("{}  {} ({})", d.title, file.name, size_text(file.size_bytes));
+        }
+        // Only the newest version of each is saved.
+        let newer = task.deliverables[i + 1..].iter().any(|later| later.title == d.title);
+        let Some(dir) = output.filter(|_| !newer) else {
+            continue;
+        };
+        let to = dir.join(&file.name);
+        let body = match client.deliverable(&task.id.to_string(), d.id).await {
+            Ok(b) => b,
+            Err(e) => return ctx.api_fail(&e),
+        };
+        let saved = std::fs::create_dir_all(dir)
+            .and_then(|_| std::fs::File::create_new(&to))
+            .and_then(|mut f| std::io::Write::write_all(&mut f, &body));
+        match saved {
+            Ok(()) => eprintln!("saved {}", to.display()),
+            Err(e) => code = ctx.fail(&format!("could not save {}: {e}", to.display())),
+        }
+    }
+    code
+}
+
 /// Show a factory's spending limits, after changing those given.
 pub async fn factory_limits(ctx: &Ctx, name: &str, change: &ofr_types::ChangeSettings) -> u8 {
     let client = match connect(ctx).await {
@@ -1237,6 +1284,16 @@ impl Printer {
                 reason.trim(),
                 self.task
             ),
+            ActivityKind::Delivered { deliverable: d } => format!(
+                "{} {} {}",
+                self.bold("delivered:"),
+                d.title,
+                self.dim(&match (&d.url, &d.file) {
+                    (Some(url), _) => url.clone(),
+                    (_, Some(f)) => format!("({}, {})", f.name, size_text(f.size_bytes)),
+                    _ => String::new(),
+                })
+            ),
             ActivityKind::LimitReached { reason, .. } => format!(
                 "{} {}\nset a new limit in dollars and go on, or end it: ofr answer {} \"{RAISE} 20\" (or {STOP})",
                 self.bold("a spending limit is reached:"),
@@ -1550,6 +1607,7 @@ mod tests {
             repos: vec![],
             factory_commit: None,
             cost_usd: None,
+            deliverables: vec![],
             limit_usd: None,
         };
         let short = t.id.short();

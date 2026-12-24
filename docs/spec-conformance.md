@@ -65,6 +65,8 @@ These follow directly from the spec and are not choices:
   (§5.2). With one it offers `finish_stage` and `open_gate`, and the core starts
   every child run. A factory's own MCP server named `ofr` is replaced, with a
   notice.
+- **Every run but a judge's has a `deliver` tool**, which hands a file or a link to
+  the person. ofr keeps the file after the sandbox is gone, and judges get it.
 - **`${NAME}` in MCP server settings expands only declared secrets.**
 - **Where secret values come from** is left to the runtime. A value set in ofr
   belongs to a project (a repository the task was started with, or its GitHub

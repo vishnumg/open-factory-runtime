@@ -214,6 +214,25 @@ you had said `stop`.
 A run started with `spawn_worker` does not ask: its failure goes back to the agent
 that started it. Benchmark trials and judges do not ask either.
 
+## Deliverables
+
+An agent hands over a finished file or a link with the `deliver` tool of the `ofr`
+MCP server, under a title. ofr copies a file out of the sandbox at that moment, at
+most 100 MB, and keeps it after the sandbox is gone. Every worker has the tool; say
+in a worker's instructions what it should deliver.
+
+```sh
+ofr deliverables TASK          # list them
+ofr deliverables TASK -o DIR   # and save the files there
+```
+
+A task lists them as `deliverables`, each with its `id`, `run`, `title`,
+`deliveredAt` and either `file` (`name`, `mediaType`, `sizeBytes`) or `url`.
+`GET /v1/tasks/{id}/deliverables/{d}` returns the file. One delivered again under the
+same title is a newer version; the earlier ones stay. A task delivers at most 100
+things. Judges get the newest version of each; see
+[Evaluation](evaluation.md).
+
 ## Spending limits
 
 A factory has two limits, both on until you change them:

@@ -142,6 +142,14 @@ impl Outbox {
                 };
                 self.post(format!("**The work was cut off**{at}: {reason}\n{RETRY_HOW}"));
             }
+            ActivityKind::Delivered { deliverable: d } => {
+                let what = match (&d.url, &d.file) {
+                    (Some(url), _) => url.clone(),
+                    (_, Some(f)) => format!("`{}`, kept with the task in ofr", f.name),
+                    _ => String::new(),
+                };
+                self.post(format!("**Delivered**: {}\n{what}", d.title));
+            }
             ActivityKind::LimitReached { reason, limit, .. } => {
                 let whose = match limit.on {
                     LimitOn::Task => "",

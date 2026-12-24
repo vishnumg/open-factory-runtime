@@ -10,8 +10,8 @@ use anyhow::Context;
 use jiff::Timestamp;
 use ofr_core::{ActivityFilter, ScoreFilter, Store, TaskFilter};
 use ofr_types::{
-    Activity, BenchmarkRunId, DeliveryView, FactorySettings, FactoryView, QuestionView, RunId, RunState, RunView,
-    ScoreView, SendMessage, Target, TaskId, TaskView,
+    Activity, BenchmarkRunId, DeliverableView, DeliveryView, FactorySettings, FactoryView, QuestionView, RunId,
+    RunState, RunView, ScoreView, SendMessage, Target, TaskId, TaskView,
 };
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde_json::Value;
@@ -145,6 +145,14 @@ CREATE TABLE factory_settings (
     body TEXT NOT NULL
 );
 "#,
+    r#"
+CREATE TABLE deliverables (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    task TEXT NOT NULL REFERENCES tasks (id),
+    body TEXT NOT NULL
+);
+CREATE INDEX deliverables_task ON deliverables (task, seq);
+"#,
 ];
 
 /// Deliveries kept per factory and source; older ones are dropped (ofr's choice).
@@ -256,6 +264,7 @@ fn task_from_row(r: &Row<'_>) -> rusqlite::Result<TaskView> {
         factory_commit: r.get("factory_commit")?,
         cost_usd: None,
         limit_usd: r.get("limit_usd")?,
+        deliverables: vec![],
     })
 }
 
@@ -264,8 +273,15 @@ impl SqliteStore {
     fn fill(conn: &Connection, task: &mut TaskView) -> anyhow::Result<()> {
         task.runs = Self::runs_of(conn, task.id)?;
         task.questions = Self::questions_of(conn, task.id)?;
+        task.deliverables = Self::deliverables_of(conn, task.id)?;
         task.cost_usd = task.runs.iter().filter_map(|r| r.cost_usd).reduce(|a, b| a + b);
         Ok(())
+    }
+
+    fn deliverables_of(conn: &Connection, task: TaskId) -> anyhow::Result<Vec<DeliverableView>> {
+        let mut stmt = conn.prepare_cached("SELECT body FROM deliverables WHERE task = ?1 ORDER BY seq")?;
+        let rows = stmt.query_map([task.to_string()], |r| r.get::<_, String>(0))?;
+        rows.map(|b| Ok(serde_json::from_str(&b?)?)).collect()
     }
 
     fn runs_of(conn: &Connection, task: TaskId) -> rusqlite::Result<Vec<RunView>> {
@@ -344,6 +360,14 @@ impl Store for SqliteStore {
                 t.factory_commit,
                 t.limit_usd,
             ],
+        )?;
+        Ok(())
+    }
+
+    fn put_deliverable(&self, task: TaskId, deliverable: &DeliverableView) -> anyhow::Result<()> {
+        self.conn.lock().unwrap().execute(
+            "INSERT INTO deliverables (task, body) VALUES (?1, ?2)",
+            params![task.to_string(), serde_json::to_string(deliverable)?],
         )?;
         Ok(())
     }
@@ -826,6 +850,7 @@ mod tests {
             factory_commit: None,
             cost_usd: None,
             limit_usd: None,
+            deliverables: vec![],
         }
     }
 

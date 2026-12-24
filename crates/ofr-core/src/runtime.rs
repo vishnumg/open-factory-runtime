@@ -154,7 +154,7 @@ pub(crate) struct TaskCtx {
     pub cancel: CancellationToken,
     sandboxes: Mutex<Vec<Arc<dyn Sandbox>>>,
     /// Secret values seen by any of its runs, redacted from activity.
-    secret_values: RwLock<HashSet<String>>,
+    pub(crate) secret_values: RwLock<HashSet<String>>,
     /// Runs waiting for a person, by question.
     pub waiters: Mutex<HashMap<QuestionId, tokio::sync::oneshot::Sender<QuestionView>>>,
     /// After a restart, answers to questions that were open, taken before
@@ -217,7 +217,7 @@ pub(crate) struct TaskCtx {
     /// keeps no journal and never changes its task's row (see `scoring`).
     pub judge: Option<Vec<String>>,
     /// Files written into every run's sandbox before its session starts.
-    pub files: Vec<(String, Vec<u8>)>,
+    pub files: Vec<(String, crate::deliverables::Evidence)>,
     /// The benchmark trial the task is: its configuration's overrides apply
     /// to every run, and its pinned commits are checked out (§5.8).
     pub trial: Option<crate::benchmarks::Trial>,
@@ -859,6 +859,7 @@ impl Runtime {
                 Some(usd) => Some(usd),
                 None => store.factory_settings(&loaded.view.name)?.task_limit_usd,
             },
+            deliverables: vec![],
         };
         if let Some((key, asked)) = &request.submission {
             store.put_submission(&task.factory, key, task_id, asked)?;
@@ -1489,7 +1490,7 @@ pub(crate) fn judge_ctx(
     factory: Arc<LoadedFactory>,
     projects: Vec<String>,
     labels: Vec<String>,
-    files: Vec<(String, Vec<u8>)>,
+    files: Vec<(String, crate::deliverables::Evidence)>,
 ) -> Arc<TaskCtx> {
     let ctx = new_ctx(inner, id, factory, projects, vec![], None, None, None, false);
     let mut ctx = Arc::into_inner(ctx).expect("a new context has one owner");
@@ -3656,8 +3657,9 @@ async fn prepare(
             .map_err(|e| Stop::error(format!("could not write the event payload: {e:#}")))?;
     }
     for (path, body) in &ctx.files {
+        let body = body.read().map_err(|e| Stop::error(format!("{e:#}")))?;
         sandbox
-            .write_file(path, body, 0o644, Some(&user.name))
+            .write_file(path, &body, 0o644, Some(&user.name))
             .await
             .map_err(|e| Stop::error(format!("could not write {path}: {e:#}")))?;
     }
@@ -3734,6 +3736,11 @@ async fn start_session(
             blueprint: ctx.factory.factory.manifest().blueprint.is_some(),
             conversation: ctx.conversation && run.parent.is_none(),
             labels: ctx.judge.clone(),
+            place: crate::deliverables::Place {
+                sandbox: sandbox.clone(),
+                user: user.name.clone(),
+                workdir: workdir.clone(),
+            },
             point,
         },
     );

@@ -15,8 +15,8 @@ use futures::Stream;
 use ofr_ofs::RunSpec;
 use ofr_ofs::model::{InstanceShape, RunnerFile};
 use ofr_types::{
-    Activity, ActivityKind, BenchmarkRunId, DeliveryView, FactorySettings, FactoryView, QuestionView, RepoRequest,
-    RunId, RunState, RunView, ScoreView, SecretSource, SendMessage, TaskId, TaskView,
+    Activity, ActivityKind, BenchmarkRunId, DeliverableView, DeliveryView, FactorySettings, FactoryView, QuestionView,
+    RepoRequest, RunId, RunState, RunView, ScoreView, SecretSource, SendMessage, TaskId, TaskView,
 };
 use serde_json::{Map, Value};
 use tokio::io::AsyncWrite;
@@ -32,6 +32,8 @@ pub trait Store: Send + Sync {
     fn delete_factory(&self, name: &str) -> anyhow::Result<()>;
     /// Insert or update a task row. `runs` is ignored: runs are rows of their own.
     fn put_task(&self, task: &TaskView) -> anyhow::Result<()>;
+    /// Add something a task handed over.
+    fn put_deliverable(&self, task: TaskId, deliverable: &DeliverableView) -> anyhow::Result<()>;
     /// Change what a task may spend, which [`Store::put_task`] only sets for a new one.
     fn set_task_limit(&self, id: TaskId, limit_usd: Option<f64>) -> anyhow::Result<()>;
     /// What the factory's runs have cost that ended since then or still run.

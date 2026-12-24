@@ -3924,6 +3924,7 @@ async fn a_queued_task_survives_a_restart() {
         labels: Default::default(),
         repos: vec![],
         factory_commit: None,
+        deliverables: vec![],
         limit_usd: None,
         cost_usd: None,
     };
@@ -3988,6 +3989,7 @@ async fn a_task_without_a_journal_ends_in_error() {
         labels: Default::default(),
         repos: vec![],
         factory_commit: None,
+        deliverables: vec![],
         limit_usd: None,
         cost_usd: None,
     };
@@ -6244,6 +6246,106 @@ async fn run_activity(client: &Client, task: &TaskView, run: ofr_types::RunId) -
     })
     .await;
     all.into_iter().filter(|a| a.run == Some(run)).collect()
+}
+
+/// Deliverables (ofr's choice): a run hands over files and links, which stay
+/// after its sandbox is gone. A judge gets the last version of each.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_delivers_files_and_links() {
+    if !docker_available().await {
+        return;
+    }
+    let ofrd = Ofrd::start(&[("DEPLOY_TOKEN", "deploy-abcdef123")]).await;
+    let c = &ofrd.client;
+    let f = basic(
+        "secrets: [DEPLOY_TOKEN]\nscorerDefaults:\n  model: judge-model\n",
+        "description: helps\nsecrets: [DEPLOY_TOKEN]",
+    );
+    let p = f.path().join("scorers/quality/scorer.md");
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    let script = "file: /ofr/evidence/deliverables/list.md\nfile: /ofr/evidence/deliverables/2-The book.txt\nscore: good | read it";
+    std::fs::write(p, scorer("name: Quality\nworkers: [helper]", script)).unwrap();
+
+    let task = submit(
+        c,
+        f.path(),
+        Some("helper"),
+        "shell: mkdir out && printf draft > 'out/The book.txt'\n\
+         deliver: out/The book.txt | The book\n\
+         deliver: https://example.com/pull/1 | The pull request deploy-abcdef123\n\
+         shell: printf final > 'out/The book.txt'\n\
+         deliver: /workspace/out/The book.txt | The book\n\
+         deliver: out/nothing.txt | Nothing\n\
+         deliver: out | A folder\n\
+         deliver: ftp://example.com/a | A link\n\
+         shell: truncate -s 105906176 big.bin\n\
+         deliver: big.bin | Too big",
+    )
+    .await;
+    let id = task.id.to_string();
+    let (task, activity) = finish(c, &task).await;
+    assert_eq!(task.state, RunState::Succeeded, "{activity:#?}");
+    let list: Vec<_> = task
+        .deliverables
+        .iter()
+        .map(|d| {
+            (
+                d.title.as_str(),
+                d.file.as_ref().map(|f| f.name.as_str()),
+                d.url.as_deref(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        list,
+        [
+            ("The book", Some("The book.txt"), None),
+            ("The pull request [redacted]", None, Some("https://example.com/pull/1")),
+            ("The book", Some("The book.txt"), None),
+        ]
+    );
+    assert_eq!(kinds(&activity).iter().filter(|k| *k == "delivered").count(), 3);
+    let refused: Vec<String> = activity
+        .iter()
+        .filter_map(|a| match &a.kind {
+            ActivityKind::ToolResult {
+                output, is_error: true, ..
+            } => Some(output.clone()),
+            _ => None,
+        })
+        .collect();
+    let why = ["no such file", "make an archive", "http(s) link", "larger than 100 MB"];
+    assert_eq!(refused.len(), why.len(), "{refused:#?}");
+    for (said, why) in refused.iter().zip(why) {
+        assert!(said.contains(why), "{said}");
+    }
+
+    scores(c, &task, 1).await;
+    assert!(containers_gone(&format!("label=ofr.task={id}")).await);
+    let file = task.deliverables[2].file.as_ref().unwrap();
+    assert_eq!(
+        (file.media_type.as_str(), file.size_bytes),
+        ("text/plain; charset=utf-8", 5)
+    );
+    assert_eq!(c.deliverable(&id, task.deliverables[2].id).await.unwrap(), "final");
+    assert_eq!(c.deliverable(&id, task.deliverables[0].id).await.unwrap(), "draft");
+    let status = async |d| match c.deliverable(&id, d).await {
+        Err(ofr_client::Error::Api { status, .. }) => status.as_u16(),
+        x => panic!("{x:?}"),
+    };
+    assert_eq!(status(task.deliverables[1].id).await, 400);
+    assert_eq!(status(ofr_types::DeliverableId::new()).await, 404);
+
+    let task = c.task(&id).await.unwrap();
+    let judge = task.runs.iter().find(|r| r.scorer.is_some()).unwrap();
+    let said = messages(&run_activity(c, &task, judge.id).await);
+    assert!(
+        said[0].contains("- The pull request [redacted]: https://example.com/pull/1")
+            && said[0].contains("- The book: the file `2-The book.txt`"),
+        "{said:#?}"
+    );
+    assert_eq!(said[1], "final");
+    ofrd.stop().await;
 }
 
 /// §5.7 scorers, §4 scorer chain: a scorer that targets a worker judges each

@@ -33,6 +33,7 @@ mod blueprint;
 mod chat;
 mod control;
 mod conversation;
+mod deliverables;
 pub mod egress;
 mod files;
 pub mod identity;

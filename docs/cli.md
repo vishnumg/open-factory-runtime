@@ -6,7 +6,7 @@ command talks to the `ofrd` daemon.
 
 - [Global options](#global-options)
 - [Authoring](#authoring): `init`, `validate`, `config`
-- [Tasks](#tasks): `run`, `ps`, `attach`, `answer`, `say`, `end`, `cancel`
+- [Tasks](#tasks): `run`, `ps`, `attach`, `answer`, `say`, `end`, `deliverables`, `cancel`
 - [Factories](#factories): `factory add`, `factory ls`, `factory new`, `factory limits`, `factory rm`
 - [Secrets](#secrets): `secret ls`, `secret set`, `secret rm`
 - [Automations](#automations): `automation ls`, `automation fire`, `deliveries`
@@ -127,6 +127,12 @@ stage that is running returns.
 ### `ofr end TASK [--by NAME]`
 
 Ends a conversation with the foreman. The task ends SUCCEEDED.
+
+### `ofr deliverables TASK [-o DIR]`
+
+Lists what a task [handed over](running-tasks.md#deliverables): files and links.
+With `-o`, saves the newest version of each file in `DIR`. A file that is there already is not
+replaced.
 
 ### `ofr cancel TASK`
 

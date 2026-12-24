@@ -103,6 +103,13 @@ allows (§5.2). With a blueprint, agents cannot start runs at all: they name edg
 and open gates, and `ofrd` checks both against the blueprint and starts every child
 run itself.
 
+## Deliverables
+
+Files that agents deliver are kept in `ofrd`'s data directory and are not redacted,
+since a file can be anything. Titles and links are. An agent wrote them, so treat
+them like a download: the API serves every file as an attachment, with a
+`sandbox` content security policy.
+
 ## Secrets
 
 - Secret values come by name from those set in ofr (for a project, a factory or

@@ -71,6 +71,7 @@ The judge finds the evidence in `/ofr/evidence/`:
 | `transcript.md` | What the agents wrote and did: messages, tool calls and results (each result cut to 8 KB), stages, gates and answers. For a run, that run's activity; for a stage visit, the task's activity from the stage's start to its finish; for a task, the whole task |
 | `result.md` | The run's result, the stage's outputs, or the root run's result |
 | `diffs/<repo>.diff` | What changed in each repository the judged runs checked out, from the commit it was checked out at to what was in the sandbox at the end, untracked files included and `.gitignore` respected. Cut to 200 KB. For a task scorer the files are named `<run>-<repo>.diff` |
+| `deliverables/` | The files the judged runs [delivered](running-tasks.md#deliverables), the newest version of each, and `list.md`, which names them and the links. Absent when they delivered nothing |
 
 `ofrd` reads the diffs from the sandbox when a run ends, before the sandbox is
 removed, and when a stage finishes, and keeps a run's last diffs in

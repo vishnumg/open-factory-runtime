@@ -20,8 +20,8 @@ use futures::StreamExt;
 use ofr_client::{ActivityQuery, Client, TaskQuery};
 use ofr_core::{Adapters, Forge, Harness, Integration, Mount, Runtime, RuntimeConfig};
 use ofr_types::{
-    Activity, ActivityKind, Answer, EndTask, QuestionKind, RunState, SecretRole, SecretSource, SendMessage, SubmitTask,
-    Target, TaskView,
+    Activity, ActivityKind, Answer, CheckStart, EndTask, QuestionKind, RunState, SecretRole, SecretSource, SendMessage,
+    SubmitTask, Target, TaskView,
 };
 
 /// The image cases run in. The stub is built on the host, so the image's glibc
@@ -528,7 +528,7 @@ async fn submit(client: &Client, dir: &Path, worker: Option<&str>, prompt: &str)
                     stage: None,
                 },
                 prompt: prompt.into(),
-                repos: vec![],
+                ..Default::default()
             },
         )
         .await
@@ -1407,6 +1407,7 @@ async fn repositories_are_checked_out_before_setup() {
         },
         prompt: "file: /workspace/docs/README.md".into(),
         repos,
+        ..Default::default()
     };
     let task = ofrd
         .client
@@ -1655,6 +1656,180 @@ async fn tasks_are_listed_newest_first_by_state() {
     ofrd.stop().await;
 }
 
+/// A task shows what it works on: the caller's labels, its repositories, its
+/// factory's commit and its cost. Labels and repositories find it again, and
+/// one `Idempotency-Key` starts one task (ofr's API; the spec has none of these).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_task_shows_what_it_works_on() {
+    if !docker_available().await {
+        return;
+    }
+    let ofrd = Ofrd::start(&[]).await;
+    let c = &ofrd.client;
+    let f = repos_factory("case", &git_image().await, "", "description: writes");
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(["-c", "user.name=stub", "-c", "user.email=stub@example.com"])
+            .args(args)
+            .current_dir(f.path())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    let add = || async { c.add_factory(&f.path().to_string_lossy()).await.unwrap() };
+    assert_eq!(add().await.commit, None, "not in a Git checkout");
+    git(&["init", "-q"]);
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "first"]);
+    let head = git(&["rev-parse", "HEAD"]);
+    std::fs::write(f.path().join("notes.txt"), "not part of the factory").unwrap();
+    assert_eq!(add().await.commit.as_deref(), Some(head.as_str()));
+
+    let request = SubmitTask {
+        target: Target {
+            worker: Some("helper".into()),
+            stage: None,
+        },
+        prompt: "say: hi".into(),
+        repos: vec!["acme/docs".parse().unwrap()],
+        labels: [("project".to_string(), "web = 1, two".to_string())].into(),
+    };
+    let task = c.submit_once("case", &request, "key-1").await.unwrap();
+    let again = c.submit_once("case", &request, "key-1").await.unwrap();
+    assert_eq!(again.id, task.id, "the same key starts nothing new");
+    let other = SubmitTask {
+        prompt: "say: other".into(),
+        ..request.clone()
+    };
+    match c.submit_once("case", &other, "key-1").await {
+        Err(ofr_client::Error::Api { status, .. }) => assert_eq!(status, 409),
+        x => panic!("a used key with another request should be 409, got {x:?}"),
+    }
+    let second = c.submit_once("case", &request, "key-2").await.unwrap();
+    assert_ne!(second.id, task.id);
+    finish(c, &second).await;
+
+    let (task, _) = finish(c, &task).await;
+    assert_eq!(task.state, RunState::Succeeded);
+    assert_eq!(task.labels, request.labels);
+    let repos: Vec<String> = task.repos.iter().map(|r| r.to_string()).collect();
+    assert_eq!(
+        repos,
+        ["stub:acme/docs", "stub:acme/app"],
+        "requested ones, then the worker's own"
+    );
+    assert_eq!(task.factory_commit.as_deref(), Some(head.as_str()));
+    assert!(task.cost_usd.is_some());
+
+    // An edited factory no longer is its commit.
+    std::fs::write(f.path().join("workers/helper/extra.md"), "new").unwrap();
+    assert_eq!(add().await.commit, None);
+    let plain = submit(c, f.path(), Some("helper"), "say: hi").await;
+    let (plain, _) = finish(c, &plain).await;
+    assert!(plain.labels.is_empty() && plain.factory_commit.is_none());
+
+    let found = |labels: &[&str], repo: Option<&str>| {
+        let query = TaskQuery {
+            labels: labels.iter().map(|l| l.to_string()).collect(),
+            repo: repo.map(|r| r.parse().unwrap()),
+            ..Default::default()
+        };
+        async move {
+            let list = c.tasks(&query).await.unwrap();
+            list.iter().map(|t| t.id).collect::<Vec<_>>()
+        }
+    };
+    assert_eq!(found(&["project=web = 1, two"], None).await, [second.id, task.id]);
+    assert_eq!(found(&["project", "missing"], None).await, []);
+    assert_eq!(found(&["project=else"], None).await, []);
+    assert_eq!(found(&[], Some("acme/docs")).await, [second.id, task.id]);
+    assert_eq!(found(&[], Some("acme/app")).await, [plain.id, second.id, task.id]);
+
+    let bad = SubmitTask {
+        labels: [("a=b".to_string(), "x".to_string())].into(),
+        ..request
+    };
+    match c.submit("case", &bad).await {
+        Err(ofr_client::Error::Api { status, .. }) => assert_eq!(status, 400),
+        x => panic!("a label name with `=` should be 400, got {x:?}"),
+    }
+    ofrd.stop().await;
+}
+
+/// Before a task starts, `check` lists the secrets it would miss: those its
+/// own runs read are required, those of workers it may spawn are not.
+#[tokio::test(flavor = "multi_thread")]
+async fn check_lists_the_secrets_a_task_would_miss() {
+    if !docker_available().await {
+        return;
+    }
+    let f = basic(
+        "codeForges: [stub]\nsecrets: [DEPLOY_TOKEN, SET_ONE, UNUSED]\n",
+        "secrets: [DEPLOY_TOKEN, SET_ONE]",
+    );
+    let ofrd = Ofrd::start_with_login(&[("SET_ONE", "x")], &[]).await;
+    let name = ofrd.client.add_factory(&f.path().to_string_lossy()).await.unwrap().name;
+    let check = |worker: Option<&str>, repo: &str| {
+        let start = CheckStart {
+            target: Target {
+                worker: worker.map(String::from),
+                stage: None,
+            },
+            repos: vec![repo.parse().unwrap()],
+        };
+        let (c, name) = (ofrd.client.clone(), name.clone());
+        async move { c.check(&name, &start).await }
+    };
+    let got = check(Some("helper"), "acme/app").await.unwrap();
+    assert!(!got.ready);
+    let rows: Vec<_> = got
+        .missing
+        .iter()
+        .map(|m| {
+            (
+                m.names[0].as_str(),
+                m.names.len(),
+                m.role,
+                m.required,
+                m.workers.join(","),
+            )
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            (
+                "CLAUDE_CODE_OAUTH_TOKEN",
+                3,
+                SecretRole::HarnessLogin,
+                true,
+                "foreman,helper".to_string()
+            ),
+            ("DEPLOY_TOKEN", 1, SecretRole::Declared, true, "helper".to_string()),
+        ]
+    );
+    match check(None, "github:acme/app").await {
+        Err(ofr_client::Error::Api { status, .. }) => assert_eq!(status, 400, "a forge the factory does not list"),
+        x => panic!("{x:?}"),
+    }
+    match check(Some("nobody"), "acme/app").await {
+        Err(ofr_client::Error::Api { status, .. }) => assert_eq!(status, 404),
+        x => panic!("{x:?}"),
+    }
+    assert!(ofrd.client.tasks(&TaskQuery::default()).await.unwrap().is_empty());
+    ofrd.stop().await;
+
+    // The foreman's own runs need only a login; its helper is spawned or not.
+    let ofrd = Ofrd::start(&[]).await;
+    ofrd.client.add_factory(&f.path().to_string_lossy()).await.unwrap();
+    let got = ofrd.client.check(&name, &CheckStart::default()).await.unwrap();
+    assert!(got.ready, "{got:?}");
+    let rows: Vec<_> = got.missing.iter().map(|m| (m.names[0].as_str(), m.required)).collect();
+    assert_eq!(rows, [("DEPLOY_TOKEN", false), ("SET_ONE", false)]);
+    ofrd.stop().await;
+}
+
 /// Stopping ofrd while a client follows a run interrupts its turn: the run
 /// ends as ERROR (ofr's choice, as Warp ends infrastructure-killed tasks), the
 /// stream ends, and the sandbox is removed.
@@ -1824,7 +1999,7 @@ async fn submit_to(client: &Client, dir: &Path, target: Target, prompt: &str) ->
             &SubmitTask {
                 target,
                 prompt: prompt.into(),
-                repos: vec![],
+                ..Default::default()
             },
         )
         .await
@@ -2343,7 +2518,7 @@ async fn a_stage_target_starts_there_and_unconditional_gates_open() {
                     stage: Some("nope".into()),
                 },
                 prompt: "x".into(),
-                repos: vec![],
+                ..Default::default()
             },
         )
         .await
@@ -2896,6 +3071,10 @@ async fn a_queued_task_survives_a_restart() {
         questions: vec![],
         trigger: None,
         trial: None,
+        labels: Default::default(),
+        repos: vec![],
+        factory_commit: None,
+        cost_usd: None,
     };
     store.put_task(&task).unwrap();
     let root = ofr_types::RunView {
@@ -2955,6 +3134,10 @@ async fn a_task_without_a_journal_ends_in_error() {
         questions: vec![],
         trigger: None,
         trial: None,
+        labels: Default::default(),
+        repos: vec![],
+        factory_commit: None,
+        cost_usd: None,
     };
     store.put_task(&task).unwrap();
     let run = ofr_types::RunView {
@@ -3257,6 +3440,8 @@ async fn a_github_event_starts_its_automation() {
     let (task, activity) = finish(&ofrd.client, &task).await;
     assert_eq!(task.state, RunState::Succeeded, "{activity:#?}");
     assert_eq!(task.trigger.as_ref().unwrap().event.as_deref(), Some("issue_labeled"));
+    // The task shows the repository the event came from, though no run checks it out.
+    assert_eq!(task.repos, ["github:acme/app".parse().unwrap()]);
     assert!(messages(&activity)[0].contains("\"number\": 12"));
 
     let (_, other) = send_github(&ofrd, labeled("wip", "User"), "d2", None).await;

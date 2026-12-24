@@ -277,4 +277,5 @@ the file system:
   `factory.yaml`, so a control surface can offer a folder picker for the paths
   that `POST /v1/factories` takes. It returns names only, never file contents.
 
-The directory remains the source of truth. ofr does no git work.
+The directory remains the source of truth. ofr does no git work beyond reading the
+commit the factory is at, shown as its `commit`.

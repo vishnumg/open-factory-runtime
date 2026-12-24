@@ -12,7 +12,8 @@ use std::path::{Path, PathBuf};
 
 use ofr_ofs::model::AuthSource;
 use ofr_types::{
-    FactoryChanges, FactoryConfig, FactoryFileContent, FactoryFileView, FactoryView, SecretRole, SecretStatus,
+    CheckStart, FactoryChanges, FactoryConfig, FactoryFileContent, FactoryFileView, FactoryView, MissingSecret,
+    SecretRole, SecretStatus, StartCheck,
 };
 use sha2::{Digest, Sha256};
 
@@ -281,6 +282,101 @@ impl Runtime {
             });
         }
         Ok(out)
+    }
+
+    /// The secrets a task with this target and these repositories would miss.
+    /// Nothing is started, and no value is returned.
+    pub async fn check_start(&self, name: &str, start: &CheckStart) -> Result<StartCheck, RuntimeError> {
+        let loaded = self.loaded(name)?;
+        let a = &self.inner.adapters;
+        let (root, entry) = crate::runtime::plan(&loaded, &start.target, "")?;
+        let repos = crate::runtime::launch_repos(&loaded.factory, &start.repos)?;
+        let resolved = loaded.factory.resolve();
+
+        // Every secret some worker's run reads, with the names that would do.
+        let mut wanted: Vec<MissingSecret> = vec![];
+        let mut want = |names: Vec<String>, role: SecretRole, worker: Option<&str>, required: bool| {
+            let i = wanted.iter().position(|w| w.names == names).unwrap_or_else(|| {
+                wanted.push(MissingSecret {
+                    names,
+                    role,
+                    required: false,
+                    workers: vec![],
+                    error: None,
+                });
+                wanted.len() - 1
+            });
+            wanted[i].required |= required;
+            if let Some(w) = worker
+                && !wanted[i].workers.iter().any(|x| x == w)
+            {
+                wanted[i].workers.push(w.to_string());
+            }
+        };
+        // The task's own runs are the root's and, in a blueprint, its stages';
+        // any other worker runs only if an agent spawns it.
+        let stages: HashSet<&str> = resolved
+            .stages
+            .values()
+            .filter(|_| entry.is_some())
+            .map(|s| s.worker.as_str())
+            .collect();
+        for spec in resolved.workers.values() {
+            let worker = spec.worker.as_str();
+            let own = worker == root || stages.contains(worker);
+            for n in &spec.secrets {
+                want(vec![n.clone()], SecretRole::Declared, Some(worker), own);
+            }
+            let login: Vec<String> = match &spec.harness.auth {
+                Some(auth) if auth.source == AuthSource::Secret => auth.secret_name.iter().cloned().collect(),
+                _ => a
+                    .harnesses
+                    .get(&spec.harness.kind)
+                    .map(|h| h.login_secrets().iter().map(|n| n.to_string()).collect())
+                    .unwrap_or_default(),
+            };
+            if !login.is_empty() {
+                want(login, SecretRole::HarnessLogin, Some(worker), own);
+            }
+            if let Some(n) = spec
+                .runner
+                .as_ref()
+                .and_then(|r| r.spec.platform.as_ref())
+                .and_then(|p| p.linux.as_ref())
+                .and_then(|l| l.registry_credential_secret_name.as_ref())
+            {
+                want(vec![n.clone()], SecretRole::RegistryCredential, Some(worker), own);
+            }
+        }
+        for r in repos
+            .iter()
+            .chain(resolved.workers.get(&root).into_iter().flat_map(|s| &s.repositories))
+        {
+            let forge = r.code_forge.as_deref().unwrap_or(DEFAULT_FORGE).to_ascii_lowercase();
+            if let Some(t) = a.forges.get(&forge).and_then(|f| f.token_secret()) {
+                want(vec![t.to_string()], SecretRole::CloneToken, None, false);
+            }
+        }
+
+        let mut missing = vec![];
+        for mut w in wanted {
+            let mut set = false;
+            for n in &w.names {
+                match a.secrets.source(name, n).await {
+                    Ok(source) => set |= source.is_some(),
+                    // A run that cannot read the store ends, whatever else is set.
+                    Err(e) => w.error = Some(format!("{e:#}")),
+                }
+            }
+            if !set || w.error.is_some() {
+                missing.push(w);
+            }
+        }
+        missing.sort_by_key(|m| !m.required);
+        Ok(StartCheck {
+            ready: !missing.iter().any(|m| m.required),
+            missing,
+        })
     }
 
     /// factory.yaml as parsed, and the resolved factory (`ofr config`).

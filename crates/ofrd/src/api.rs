@@ -13,12 +13,15 @@ use axum::{Json, Router};
 use futures::{Stream, StreamExt};
 use ofr_core::{ActivityFilter, Runtime, RuntimeError, ScoreFilter, TaskFilter};
 use ofr_types::{
-    API_VERSION, AddFactory, Answer, ErrorBody, FactoryChanges, FireAutomation, FolderEntry, FolderListing,
-    QuestionView, SecretStatus, SubmitTask, SystemView, VersionView,
+    API_VERSION, AddFactory, Answer, CheckStart, ErrorBody, FactoryChanges, FireAutomation, FolderEntry, FolderListing,
+    QuestionView, SecretStatus, StartCheck, SubmitTask, SystemView, VersionView,
 };
 use serde::Deserialize;
 use subtle::ConstantTimeEq;
 use tower_http::cors::{AllowOrigin, CorsLayer};
+
+/// The header that makes a submission safe to send again.
+const IDEMPOTENCY_KEY: &str = "idempotency-key";
 
 /// The router for the control socket. `system` says how ofrd is reached
 /// from outside; its ingress URL completes automations' URLs.
@@ -39,6 +42,7 @@ pub fn router(rt: Runtime, system: SystemView) -> Router {
         .route("/v1/factories/{f}/config", get(factory_config))
         .route("/v1/factories/{f}/identity", get(factory_identity))
         .route("/v1/factories/{f}/tasks", post(submit))
+        .route("/v1/factories/{f}/check", post(check_start))
         .route(
             "/v1/factories/{f}/automations",
             get(move |state, path| automations(state, path, automations_url.clone())),
@@ -109,6 +113,7 @@ pub fn tcp_router(api: Router, token: String, cors_origins: &[String]) -> anyhow
             header::AUTHORIZATION,
             header::CONTENT_TYPE,
             HeaderName::from_static("last-event-id"),
+            HeaderName::from_static(IDEMPOTENCY_KEY),
         ])
         .max_age(std::time::Duration::from_secs(600));
     Ok(app.layer(cors))
@@ -260,9 +265,23 @@ async fn factory_config(State(rt): State<Runtime>, Path(f): Path<String>) -> Api
 async fn submit(
     State(rt): State<Runtime>,
     Path(f): Path<String>,
+    headers: HeaderMap,
     Json(body): Json<SubmitTask>,
 ) -> Result<(StatusCode, Json<ofr_types::TaskView>), ApiError> {
-    Ok((StatusCode::CREATED, Json(rt.submit(&f, body)?)))
+    let key = headers
+        .get(IDEMPOTENCY_KEY)
+        .map(|v| v.to_str())
+        .transpose()
+        .map_err(|_| RuntimeError::Invalid("the Idempotency-Key is not plain text".into()))?;
+    Ok((StatusCode::CREATED, Json(rt.submit(&f, body, key)?)))
+}
+
+async fn check_start(
+    State(rt): State<Runtime>,
+    Path(f): Path<String>,
+    Json(body): Json<CheckStart>,
+) -> ApiResult<StartCheck> {
+    Ok(Json(rt.check_start(&f, &body).await?))
 }
 
 async fn automations(
@@ -308,6 +327,8 @@ struct TasksQuery {
     /// Only tasks created before this one: a task id or a unique prefix.
     before: Option<String>,
     limit: Option<usize>,
+    /// `owner/name` or `forge:owner/name`.
+    repo: Option<String>,
 }
 
 async fn sandboxes(State(rt): State<Runtime>) -> ApiResult<Vec<ofr_types::SandboxView>> {
@@ -319,7 +340,20 @@ async fn slack(State(rt): State<Runtime>) -> Json<ofr_types::SlackView> {
     Json(rt.slack().await)
 }
 
-async fn tasks(State(rt): State<Runtime>, Query(q): Query<TasksQuery>) -> ApiResult<Vec<ofr_types::TaskView>> {
+async fn tasks(
+    State(rt): State<Runtime>,
+    Query(q): Query<TasksQuery>,
+    Query(all): Query<Vec<(String, String)>>,
+) -> ApiResult<Vec<ofr_types::TaskView>> {
+    // `label` may be given more than once: `name=value`, or `name` for any value.
+    let labels = all
+        .into_iter()
+        .filter(|(k, _)| k == "label")
+        .map(|(_, l)| match l.split_once('=') {
+            Some((k, v)) => (k.to_string(), Some(v.to_string())),
+            None => (l, None),
+        })
+        .collect();
     let states = q
         .state
         .iter()
@@ -335,6 +369,8 @@ async fn tasks(State(rt): State<Runtime>, Query(q): Query<TasksQuery>) -> ApiRes
         states,
         before,
         limit: q.limit.unwrap_or(50).clamp(1, 500),
+        labels,
+        repo: q.repo.map(|r| r.parse()).transpose().map_err(RuntimeError::Invalid)?,
     };
     Ok(Json(rt.tasks(&filter)?))
 }

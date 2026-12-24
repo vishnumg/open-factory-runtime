@@ -5,6 +5,7 @@
 //! activity schema. It has no behaviour beyond serde, so clients such as the
 //! `ofr` CLI never link the runtime.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::str::FromStr;
 
@@ -427,7 +428,7 @@ pub struct FactoryConfig {
 
 /// `POST /v1/factories/{f}/tasks`: a manual trigger, a target and a prompt,
 /// plus any repositories requested at launch (§5.1).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SubmitTask {
     #[serde(flatten)]
@@ -438,6 +439,50 @@ pub struct SubmitTask {
     /// one of the factory's `codeForges`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub repos: Vec<RepoRequest>,
+    /// The caller's own names and values, kept with the task and returned as
+    /// given. ofr reads nothing into them; `GET /v1/tasks?label=` finds tasks by them.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub labels: BTreeMap<String, String>,
+}
+
+/// `POST /v1/factories/{f}/check`: what a task with this target and these
+/// repositories would miss, without starting it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckStart {
+    #[serde(flatten)]
+    pub target: Target,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub repos: Vec<RepoRequest>,
+}
+
+/// What [`CheckStart`] found.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StartCheck {
+    /// Whether no `required` secret is missing.
+    pub ready: bool,
+    /// Required ones first.
+    pub missing: Vec<MissingSecret>,
+}
+
+/// A secret without a value.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MissingSecret {
+    /// Its name, or for a harness login every name that would do: one is enough.
+    pub names: Vec<String>,
+    pub role: SecretRole,
+    /// Whether a run the task makes itself cannot start without it. False for
+    /// secrets only other workers read, which matter when one of them is
+    /// spawned, and for a clone token, which only private repositories need.
+    pub required: bool,
+    /// The workers whose runs read it; empty for a clone token.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workers: Vec<String>,
+    /// Why the store could not be read, when it could not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// A repository requested at launch: `owner`, `name` and, when the same
@@ -473,6 +518,16 @@ impl std::str::FromStr for RepoRequest {
     }
 }
 
+impl fmt::Display for RepoRequest {
+    /// The form [`FromStr`] reads.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(forge) = &self.code_forge {
+            write!(f, "{forge}:")?;
+        }
+        write!(f, "{}/{}", self.owner, self.name)
+    }
+}
+
 /// A factory hosted by ofrd.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -487,6 +542,10 @@ pub struct FactoryView {
     pub foreman: String,
     pub has_blueprint: bool,
     pub added_at: Timestamp,
+    /// The Git commit the factory was at when it was last loaded. Absent when
+    /// its directory is not in a Git checkout, or its files differ from the commit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
 }
 
 /// A task: its root run and every child run.
@@ -519,6 +578,21 @@ pub struct TaskView {
     /// The benchmark trial the task is, when a benchmark run started it (§5.8).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trial: Option<TrialRef>,
+    /// The labels the task was submitted with.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub labels: BTreeMap<String, String>,
+    /// The repositories the task works on: those requested at launch or by its
+    /// automation, the one its GitHub event came from, then those its root run
+    /// checks out anyway.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub repos: Vec<RepoRequest>,
+    /// The Git commit of the factory the task runs, as in [`FactoryView::commit`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub factory_commit: Option<String>,
+    /// What its runs have cost so far, judging included. Absent until a run
+    /// has reported a cost.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_usd: Option<f64>,
 }
 
 /// Which benchmark trial a task is.

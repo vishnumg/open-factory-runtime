@@ -156,10 +156,8 @@ impl Harness for Uhp {
         } else {
             Value::Null
         };
-        let harness = match saved.get("harness").and_then(Value::as_str) {
-            Some(id) => id.to_string(),
-            None => open_harness(server, &client, &discovery, &s).await?,
-        };
+        let harness = saved.get("harness").and_then(Value::as_str);
+        let harness = open_harness(server, &client, &discovery, &s, harness).await?;
         (s.emit)(ActivityKind::HarnessStarted {
             harness: kind.into(),
             model: Some(s.spec.harness.model.clone()).filter(|m| !m.is_empty()),
@@ -183,12 +181,15 @@ fn text_list(values: &[Value]) -> String {
 }
 
 /// The server's harness for this run: one configured with the worker's prompt,
-/// MCP servers and skills when the server lets ofr, or the one it has.
+/// MCP servers and skills when the server lets ofr, or the one it has. A
+/// resumed run keeps its harness, `current`, brought up to date: ofr's own MCP
+/// server has a new address after ofrd restarts.
 async fn open_harness(
     server: &UhpServer,
     client: &Client,
     discovery: &Value,
     s: &HarnessSession,
+    current: Option<&str>,
 ) -> anyhow::Result<String> {
     let kind = server.agent.kind.as_str();
     let notice = |message: String| (s.emit)(ActivityKind::Notice { message });
@@ -198,6 +199,9 @@ async fn open_harness(
             "`[uhp.{kind}]` names no base, so this worker has only the tools its UHP server was set up with: none of \
              the run's MCP servers, and none of ofr's tools, such as spawn_worker and finish_stage"
         ));
+        if let Some(id) = current {
+            return Ok(id.to_string());
+        }
         let listed = client.get("/v1/harnesses").await?;
         let ids: Vec<&str> = listed
             .get("harnesses")
@@ -245,6 +249,10 @@ async fn open_harness(
     });
     if !s.spec.harness.model.is_empty() {
         body["default_model"] = json!(s.spec.harness.model);
+    }
+    if let Some(id) = current {
+        client.put(&format!("/v1/harnesses/{id}"), &body).await?;
+        return Ok(id.to_string());
     }
     let made = client.post("/v1/harnesses", &body).await?;
     made.get("id")
@@ -299,10 +307,11 @@ async fn stop_server(s: &HarnessSession) -> anyhow::Result<()> {
 async fn ready(client: &Client, process: &mut JsonProcess) -> anyhow::Result<Value> {
     let began = Instant::now();
     loop {
-        match client.get("/v1/uhp").await {
+        let answer = tokio::time::timeout(START, client.get("/v1/uhp"));
+        match answer.await.unwrap_or_else(|_| Err(anyhow!("no answer"))) {
             Ok(v) => return Ok(v),
             Err(_) if process.finished() => return Err(process.exited("answering").await),
-            Err(e) if began.elapsed() > START => {
+            Err(e) if began.elapsed() >= START => {
                 let said = process.stderr();
                 return Err(e.context(format!(
                     "the UHP server did not answer within {}s{}{said}",

@@ -21,8 +21,9 @@ use tokio_util::io::StreamReader;
 pub const VERSION: &str = "2026-10-19";
 
 /// Connects stdin and stdout to a port. The write side ends with stdin, which
-/// stays open until the response has been read.
-const TUNNEL: &str = r#"exec 3<>"/dev/tcp/127.0.0.1/$1" || exit 1; cat >&3 & cat <&3; kill $! 2>/dev/null"#;
+/// stays open until the response has been read. A shell gives a background
+/// command no stdin of its own accord, so it is passed as another descriptor.
+const TUNNEL: &str = r#"exec 3<>"/dev/tcp/127.0.0.1/$1" 4<&0 || exit 1; cat <&4 >&3 & cat <&3; kill $! 2>/dev/null"#;
 
 #[derive(Clone)]
 pub struct Client {
@@ -95,6 +96,10 @@ impl Client {
 
     pub async fn post(&self, path: &str, body: &Value) -> anyhow::Result<Value> {
         self.call(Method::POST, path, Some(body)).await
+    }
+
+    pub async fn put(&self, path: &str, body: &Value) -> anyhow::Result<Value> {
+        self.call(Method::PUT, path, Some(body)).await
     }
 
     /// POST and give each server-sent event to `on`. Returns when the stream

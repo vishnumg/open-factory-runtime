@@ -3832,7 +3832,7 @@ async fn a_retry_without_its_session_starts_over() {
     let label = format!("label=ofr.task={id}");
     let sandbox = docker_lines(&["ps", "-q", "--filter", &label]).remove(0);
     let dir = ofrd.crash().await;
-    let forget = "rm -rf /home/*/.stub-claude /root/.stub-claude";
+    let forget = "rm -rf /home/*/.stub-agent /root/.stub-agent";
     docker_lines(&["exec", &sandbox, "sh", "-c", forget]);
     let ofrd = Ofrd::start_in(dir, &[], STUB_LOGIN).await;
     let c = &ofrd.client;

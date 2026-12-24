@@ -235,8 +235,10 @@ The spec has no follow-ups; Warp's follow-ups continue the same conversation.
 - The foreman ends the task with the `end_task` tool (its summary becomes the
   result); `POST /v1/tasks/{id}/end` ends it at once, or when the current turn
   ends. Both end `SUCCEEDED`; cancel still cancels.
-- After `conversation_sleep_minutes` with no message the session ends and the
-  container stops (kept); the next message starts it and resumes the session.
+- After `conversation_sleep_minutes` with no message and no output from the task's
+  agents, background subagents included, the session ends and the container stops
+  (kept); the next message starts it and resumes the session. A task waiting at a
+  gate follows the same rule.
   The containers of the task's finished runs stop too (kept until the task
   ends, not started again).
   After `conversation_end_days` the task ends `SUCCEEDED`.

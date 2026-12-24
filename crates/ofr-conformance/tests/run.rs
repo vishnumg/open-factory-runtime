@@ -4898,6 +4898,51 @@ async fn the_foreman_sends_work_on_in_a_turn_of_its_own() {
     ofrd.stop().await;
 }
 
+/// A task's sandboxes stay awake while an agent in them still writes, and
+/// sleep once it has been quiet for the whole period (ofr's choice). One that
+/// works in silence counts as idle.
+#[tokio::test(flavor = "multi_thread")]
+async fn background_work_keeps_a_conversation_awake() {
+    if !docker_available().await {
+        return;
+    }
+    let ofrd = Ofrd::start_tuned(DataDir::new(), &[], STUB_LOGIN, |c| {
+        c.conversation_sleep = Duration::from_secs(2);
+    })
+    .await;
+    let c = &ofrd.client;
+    let f = basic("", "description: helps");
+    let loud = submit(c, f.path(), None, "mutter: 5\nsay: hi").await;
+    let silent = submit(c, f.path(), None, "background: 6 | Think | thought\nsay: hi").await;
+    let (loud, silent) = tokio::join!(until(c, &loud, 0, sleeps), until(c, &silent, 0, sleeps));
+    assert!(messages(&loud).contains(&"still going 10".to_string()), "{loud:#?}");
+    assert!(!messages(&silent).contains(&"thought".to_string()), "{silent:#?}");
+    ofrd.stop().await;
+}
+
+/// The same holds for a task waiting at a gate.
+#[tokio::test(flavor = "multi_thread")]
+async fn background_work_keeps_a_task_at_a_gate_awake() {
+    if !docker_available().await {
+        return;
+    }
+    let ofrd = Ofrd::start_tuned(DataDir::new(), &[], STUB_LOGIN, |c| {
+        c.conversation_sleep = Duration::from_secs(2);
+    })
+    .await;
+    let c = &ofrd.client;
+    let f = gated();
+    let task = submit_to(c, f.path(), Target::default(), "finish: review | | mutter: 5").await;
+    let seen = until(c, &task, 0, sleeps).await;
+    assert!(seen.iter().any(is_question), "{seen:#?}");
+    assert!(messages(&seen).contains(&"still going 10".to_string()), "{seen:#?}");
+    ofrd.stop().await;
+}
+
+fn sleeps(a: &Activity) -> bool {
+    matches!(&a.kind, ActivityKind::Notice { message } if message.contains("sandbox sleeps"))
+}
+
 /// A stand-in OTLP/HTTP collector: it keeps every span it receives, with the
 /// request's `Authorization` header.
 /// A received span, with the `Authorization` header it came with.

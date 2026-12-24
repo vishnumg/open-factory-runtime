@@ -317,7 +317,7 @@ fn take_waiting(inner: &Inner, ctx: &TaskCtx, q: &mut QuestionView) -> anyhow::R
         answered.answer = Some(text.to_string());
         answered.answered_by = by;
         answered.answered_at = Some(Timestamp::now());
-        inner.adapters.store.put_question(&answered)?;
+        inner.adapters.store.answer_with_messages(&answered)?;
         *q = answered;
         Ok(())
     })

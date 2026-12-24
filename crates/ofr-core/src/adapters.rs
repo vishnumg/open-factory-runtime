@@ -74,6 +74,17 @@ pub trait Store: Send + Sync {
     fn queued_messages(&self, task: TaskId) -> anyhow::Result<Vec<SendMessage>>;
     /// Forget a task's waiting messages: the foreman has them, or the task ended.
     fn clear_messages(&self, task: TaskId) -> anyhow::Result<()>;
+    /// Save the answer the waiting messages make up, and forget them.
+    fn answer_with_messages(&self, question: &QuestionView) -> anyhow::Result<()>;
+    /// Remember a pull request a task follows. Following it twice is once.
+    fn follow_pull_request(&self, task: TaskId, url: &str) -> anyhow::Result<()>;
+    /// Every pull request followed, with the task that follows it.
+    fn followed_pull_requests(&self) -> anyhow::Result<Vec<(TaskId, String)>>;
+    /// Forget a follow and keep `message` for the task's foreman, in one
+    /// write. Returns `false`, keeping nothing, when it was not followed.
+    fn deliver_pull_request(&self, task: TaskId, url: &str, message: &SendMessage) -> anyhow::Result<bool>;
+    /// Forget everything a task follows.
+    fn unfollow_pull_requests(&self, task: TaskId) -> anyhow::Result<()>;
     /// Where run blobs, such as raw harness output, are kept.
     fn blob_dir(&self) -> PathBuf;
     /// Insert a score, or replace the one with the same task, scorer and unit.
@@ -191,7 +202,9 @@ pub(crate) async fn secret_or_none(secrets: &dyn Secrets, factory: &str, name: &
 ///
 /// ofr only prepares the repositories a run spec lists (§5.1): it clones each
 /// one's default branch into the workspace. Branches, pushes and pull requests
-/// are the agents' business, so a forge needs nothing more than this.
+/// are the agents' business. A forge can also be asked whether a pull request
+/// has merged, for the tasks that follow one (ofr's choice).
+#[async_trait]
 pub trait Forge: Send + Sync {
     /// The URL `git clone` uses for `owner/name`.
     fn clone_url(&self, owner: &str, name: &str) -> String;
@@ -216,11 +229,45 @@ pub trait Forge: Send + Sync {
     fn mounts(&self) -> Vec<Mount> {
         vec![]
     }
+    /// The one URL this forge gives the pull request `url` points at, or
+    /// `None` when it is not a pull request here.
+    fn pull_request(&self, url: &str) -> Option<String> {
+        let _ = url;
+        None
+    }
+    /// The state of a pull request, by a URL from `pull_request`. `None` when
+    /// nothing changed since the check that gave `tag`.
+    async fn check_pull_request(
+        &self,
+        url: &str,
+        token: Option<&str>,
+        tag: Option<&str>,
+    ) -> anyhow::Result<Option<PullRequestCheck>> {
+        let _ = (url, token, tag);
+        anyhow::bail!("this code forge cannot be asked about pull requests")
+    }
     /// The hosts a clone from this forge connects to. A run with a network
     /// policy may always reach them for its repositories (platform egress).
     fn hosts(&self) -> Vec<String> {
         vec![]
     }
+}
+
+/// What a forge says about a pull request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PullRequestCheck {
+    pub state: PullRequestState,
+    /// Passed to the next check, so an unchanged pull request costs little,
+    /// such as an HTTP `ETag`.
+    pub tag: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PullRequestState {
+    /// Open, or closed without merging, which can still be opened again.
+    Unmerged,
+    /// Merged into `branch` as `commit`.
+    Merged { branch: String, commit: String },
 }
 
 /// A host path mounted into a sandbox.

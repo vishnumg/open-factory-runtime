@@ -1,6 +1,6 @@
 [package]
 name = "ofr-forge-github"
-description = "ofr's GitHub code forge: clones a run's repositories from github.com"
+description = "ofr's GitHub code forge: clones a run's repositories from github.com and checks followed pull requests"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,5 +8,13 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
 base64.workspace = true
 ofr-core.workspace = true
+reqwest.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+tokio.workspace = true

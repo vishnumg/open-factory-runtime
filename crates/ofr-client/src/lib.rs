@@ -18,8 +18,8 @@ use hyper_util::rt::TokioIo;
 use ofr_types::{
     Activity, AddFactory, Answer, AutomationView, ChangeSettings, CheckStart, DeliverableId, DeliveryView, ErrorBody,
     FactoryChanges, FactoryConfig, FactoryFileContent, FactoryFileView, FactorySettingsView, FactoryView,
-    FireAutomation, InitFactory, QuestionView, RepoRequest, RunState, SecretScope, SecretStatus, SecretView, SetSecret,
-    StartCheck, SubmitTask, SystemView, TaskView, ValidateFactory, Validation, VersionView,
+    FireAutomation, GitHubFolder, InitFactory, QuestionView, RepoRequest, RunState, SecretScope, SecretStatus,
+    SecretView, SetSecret, StartCheck, SubmitTask, SystemView, TaskView, ValidateFactory, Validation, VersionView,
 };
 use serde::de::DeserializeOwned;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -344,10 +344,31 @@ impl Client {
             "/v1/factories",
             Self::json(&AddFactory {
                 path: path.into(),
+                github: None,
                 init: None,
             }),
         )
         .await
+    }
+
+    /// `POST /v1/factories` with `github`: add a factory from GitHub.
+    pub async fn add_github_factory(&self, place: &GitHubFolder) -> Result<FactoryView> {
+        self.call(
+            Method::POST,
+            "/v1/factories",
+            Self::json(&AddFactory {
+                path: String::new(),
+                github: Some(place.clone()),
+                init: None,
+            }),
+        )
+        .await
+    }
+
+    /// `POST /v1/factories/{f}/update`: use the newest version on GitHub now.
+    pub async fn update_factory(&self, name: &str) -> Result<FactoryView> {
+        self.call(Method::POST, &format!("/v1/factories/{}/update", encode(name)), None)
+            .await
     }
 
     /// `POST /v1/validate`: check a factory without adding it.
@@ -364,6 +385,7 @@ impl Client {
             "/v1/factories",
             Self::json(&AddFactory {
                 path: path.into(),
+                github: None,
                 init: Some(InitFactory { name: name.into() }),
             }),
         )

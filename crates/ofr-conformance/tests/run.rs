@@ -261,7 +261,10 @@ async fn runtime(
                     Arc::new(claude) as Arc<dyn Harness>,
                 )])
                 .collect(),
-            forges: HashMap::from([("stub".to_string(), Arc::new(StubForge) as Arc<dyn Forge>)]),
+            forges: HashMap::from([
+                ("stub".to_string(), Arc::new(StubForge) as Arc<dyn Forge>),
+                ("github".to_string(), Arc::new(StubGitHub) as Arc<dyn Forge>),
+            ]),
             integrations: HashMap::from([(
                 "slack".to_string(),
                 Arc::new(ofr_integration_slack::Slack::new(slack)) as Arc<dyn Integration>,
@@ -524,6 +527,76 @@ impl Forge for StubForge {
             container: "/forge".into(),
             read_only: true,
         }]
+    }
+}
+
+/// A stand-in for github.com: repositories in a directory of this process,
+/// read by ofrd itself. The owner `private` needs the token `gh-token-123`.
+struct StubGitHub;
+
+impl StubGitHub {
+    fn root() -> &'static Path {
+        static ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+        ROOT.get_or_init(|| tempfile::tempdir().unwrap().keep())
+    }
+
+    fn git(repo: &str, args: &[&str]) -> String {
+        let dir = Self::root().join(format!("{repo}.git"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = std::process::Command::new("git")
+            .args(["-c", "user.name=stub", "-c", "user.email=stub@example.com"])
+            .args(args)
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    /// Commit the files of `from` as `folder` of `repo`, on the branch it is
+    /// at, and return the commit.
+    fn push(repo: &str, folder: &str, from: &Path) -> String {
+        let dir = Self::root().join(format!("{repo}.git"));
+        if !dir.join(".git").exists() {
+            Self::git(repo, &["init", "-q", "-b", "trunk"]);
+        }
+        let to = dir.join(folder);
+        if !folder.is_empty() {
+            let _ = std::fs::remove_dir_all(&to);
+        }
+        std::fs::create_dir_all(&to).unwrap();
+        let copied = std::process::Command::new("cp")
+            .args(["-a", &format!("{}/.", from.display())])
+            .arg(&to)
+            .status()
+            .unwrap();
+        assert!(copied.success());
+        Self::git(repo, &["add", "-A"]);
+        Self::git(repo, &["commit", "-q", "-m", "change"]);
+        Self::git(repo, &["rev-parse", "HEAD"])
+    }
+}
+
+impl Forge for StubGitHub {
+    fn clone_url(&self, owner: &str, name: &str) -> String {
+        format!("file://{}/{owner}/{name}.git", Self::root().display())
+    }
+    fn token_secret(&self) -> Option<&str> {
+        Some("GITHUB_TOKEN")
+    }
+    fn clone_env(&self, token: Option<&str>) -> Vec<(String, String)> {
+        let private = format!(
+            "url.file:///not-allowed/.insteadOf=file://{}/private/",
+            Self::root().display()
+        );
+        match token {
+            Some("gh-token-123") => vec![],
+            _ => vec![("GIT_CONFIG_PARAMETERS".into(), format!("'{private}'"))],
+        }
     }
 }
 
@@ -2372,6 +2445,7 @@ async fn limits(c: &Client, dir: &Path, task: Option<f64>, month: Option<f64>) -
     let change = ofr_types::ChangeSettings {
         task_limit_usd: Some(task),
         month_limit_usd: Some(month),
+        ..Default::default()
     };
     c.change_settings(&name, &change).await.unwrap();
     name
@@ -5086,6 +5160,248 @@ fn sha(dir: &Path, rel: &str) -> String {
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect()
+}
+
+fn at(place: &str) -> ofr_types::GitHubFolder {
+    place.parse().unwrap()
+}
+
+fn edit(dir: &Path, file: &str, from: &str, to: &str) {
+    let text = std::fs::read_to_string(dir.join(file)).unwrap();
+    assert!(text.contains(from), "{text}");
+    std::fs::write(dir.join(file), text.replace(from, to)).unwrap();
+}
+
+/// Factories from GitHub (ofr's choice): ofrd keeps a copy, a new version is
+/// used for the next task, and one that is not valid is not used.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_factory_from_github_updates_itself() {
+    if !docker_available().await {
+        return;
+    }
+    let ofrd = Ofrd::start(&[]).await;
+    let c = &ofrd.client;
+    let f = basic("description: one\n", "description: helps");
+    let first = StubGitHub::push("acme/plants", "case", f.path());
+    let view = c.add_github_factory(&at("acme/plants/case")).await.unwrap();
+    let github = view.github.clone().unwrap();
+    assert_eq!(github.place, at("acme/plants/case@trunk"), "the default branch by name");
+    assert_eq!(
+        (view.name.as_str(), view.commit.as_deref()),
+        ("case", Some(first.as_str()))
+    );
+    assert!(github.checked_at.is_some() && github.problem.is_none());
+
+    // Its files can be read, and only GitHub changes them.
+    let file = c.factory_file("case", "factory.yaml").await.unwrap();
+    assert!(file.content.contains("description: one"));
+    let change = ofr_types::FactoryChanges {
+        writes: vec![ofr_types::FileWrite {
+            path: "factory.yaml".into(),
+            content: file.content,
+            base: Some(file.sha256),
+        }],
+        ..Default::default()
+    };
+    let err = c.change_factory("case", &change).await.unwrap_err().to_string();
+    assert!(err.contains("acme/plants/case@trunk"), "{err}");
+
+    let run = async || {
+        let request = SubmitTask {
+            target: Target {
+                worker: Some("helper".into()),
+                stage: None,
+            },
+            prompt: "say hi".into(),
+            ..Default::default()
+        };
+        c.submit("case", &request).await.unwrap()
+    };
+    let old = run().await;
+    assert_eq!(old.factory_commit.as_deref(), Some(first.as_str()));
+
+    // The next task takes the new version.
+    edit(f.path(), "factory.yaml", "description: one", "description: two");
+    let second = StubGitHub::push("acme/plants", "case", f.path());
+    let new = run().await;
+    assert_eq!(new.factory_commit.as_deref(), Some(second.as_str()));
+    let view = c.factory("case").await.unwrap();
+    assert_eq!(view.description.as_deref(), Some("two"));
+    assert_eq!(std::fs::read_dir(ofrd.data.join("blobs/github")).unwrap().count(), 1);
+
+    // One that is not valid is not used, and the factory says why.
+    edit(f.path(), "factory.yaml", "model: stub-model", "model: [1]");
+    let broken = StubGitHub::push("acme/plants", "case", f.path());
+    assert_eq!(run().await.factory_commit.as_deref(), Some(second.as_str()));
+    let github = c.factory("case").await.unwrap().github.unwrap();
+    assert_eq!(github.new_commit.as_deref(), Some(broken.as_str()));
+    let problem = github.problem.unwrap();
+    assert_eq!(problem.commit.as_deref(), Some(broken.as_str()));
+    assert!(problem.diagnostics.iter().any(|d| d.contains("model")), "{problem:?}");
+    assert!(matches!(
+        c.update_factory("case").await,
+        Err(ofr_client::Error::Api { status, .. }) if status.as_u16() == 422
+    ));
+
+    // Nor is one that is another factory.
+    edit(f.path(), "factory.yaml", "model: [1]", "model: stub-model");
+    edit(f.path(), "factory.yaml", "name: case", "name: other");
+    StubGitHub::push("acme/plants", "case", f.path());
+    let err = c.update_factory("case").await.unwrap_err().to_string();
+    assert!(err.contains("`other`"), "{err}");
+    assert_eq!(c.factories().await.unwrap().len(), 1);
+
+    // Switched off, a new version waits until a person takes it.
+    let off = ofr_types::ChangeSettings {
+        auto_update: Some(false),
+        ..Default::default()
+    };
+    assert!(!c.change_settings("case", &off).await.unwrap().settings.auto_update);
+    edit(f.path(), "factory.yaml", "name: other", "name: case");
+    edit(f.path(), "factory.yaml", "description: two", "description: three");
+    let third = StubGitHub::push("acme/plants", "case", f.path());
+    assert_eq!(run().await.factory_commit.as_deref(), Some(second.as_str()));
+    let github = c.factory("case").await.unwrap().github.unwrap();
+    assert_eq!(github.new_commit.as_deref(), Some(third.as_str()));
+    let view = c.update_factory("case").await.unwrap();
+    assert_eq!(view.commit.as_deref(), Some(third.as_str()));
+    let github = view.github.unwrap();
+    assert!(github.new_commit.is_none() && github.problem.is_none(), "{github:?}");
+
+    for t in c.tasks(&Default::default()).await.unwrap() {
+        finish(c, &t).await;
+    }
+
+    // A restart needs no GitHub: the copy is still there.
+    let dir = ofrd.stop().await;
+    let place = StubGitHub::root().join("acme/plants.git");
+    let gone = StubGitHub::root().join("acme/gone.git");
+    std::fs::rename(&place, &gone).unwrap();
+    let ofrd = Ofrd::start_in(dir, &[], STUB_LOGIN).await;
+    let c = &ofrd.client;
+    let view = c.factory("case").await.unwrap();
+    assert_eq!(view.commit.as_deref(), Some(third.as_str()));
+    let err = c.update_factory("case").await.unwrap_err().to_string();
+    assert!(err.contains("acme/plants"), "{err}");
+    let problem = c.factory("case").await.unwrap().github.unwrap().problem.unwrap();
+    assert_eq!(problem.commit, None);
+    std::fs::rename(&gone, &place).unwrap();
+
+    c.remove_factory("case").await.unwrap();
+    assert_eq!(std::fs::read_dir(ofrd.data.join("blobs/github")).unwrap().count(), 0);
+    ofrd.stop().await;
+}
+
+/// The tasks of automations take the new version too.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_event_starts_the_newest_version_from_github() {
+    if !docker_available().await {
+        return;
+    }
+    let ofrd = Ofrd::start(&[("CI_TOKEN", "tok-ci-123456")]).await;
+    let c = &ofrd.client;
+    let f = basic("secrets: [CI_TOKEN]\n", "description: helps");
+    std::fs::create_dir_all(f.path().join("webhooks")).unwrap();
+    std::fs::create_dir_all(f.path().join("automations/on-ci")).unwrap();
+    std::fs::write(f.path().join("webhooks/ci.yaml"), "secretName: CI_TOKEN\n").unwrap();
+    let front =
+        "worker: helper\ntriggers:\n  - provider: webhook\n    event: received\n    filter:\n      webhook_ids: [ci]";
+    std::fs::write(
+        f.path().join("automations/on-ci/automation.md"),
+        automation(front, "say: one"),
+    )
+    .unwrap();
+    StubGitHub::push("acme/events", "case", f.path());
+    c.add_github_factory(&at("acme/events/case")).await.unwrap();
+
+    edit(f.path(), "automations/on-ci/automation.md", "say: one", "say: two");
+    let second = StubGitHub::push("acme/events", "case", f.path());
+    let bearer = ("authorization", "Bearer tok-ci-123456");
+    let (_, answer) = hook(&ofrd, "/hooks/case/webhooks/ci", &[bearer], b"{}").await;
+    let started = started_by(&ofrd, "case", &answer["deliveryId"]).await;
+    let task = c.task(&started[0].task.to_string()).await.unwrap();
+    assert_eq!(task.factory_commit.as_deref(), Some(second.as_str()));
+    assert_eq!(messages(&finish(c, &task).await.1), ["two"]);
+
+    edit(f.path(), "automations/on-ci/automation.md", "say: two", "say: three");
+    StubGitHub::push("acme/events", "case", f.path());
+    let task = c.fire("case", "on-ci", &Default::default()).await.unwrap();
+    assert_eq!(messages(&finish(c, &task).await.1), ["three"]);
+    ofrd.stop().await;
+}
+
+/// ofrd also looks by itself.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_factory_from_github_is_checked_now_and_then() {
+    if !docker_available().await {
+        return;
+    }
+    let often = |c: &mut RuntimeConfig| c.update_every = Duration::from_millis(300);
+    let ofrd = Ofrd::start_tuned(DataDir::new(), &[], STUB_LOGIN, often).await;
+    let c = &ofrd.client;
+    let f = basic("description: one\n", "description: helps");
+    StubGitHub::push("acme/looked-at", "", f.path());
+    c.add_github_factory(&at("acme/looked-at@trunk")).await.unwrap();
+    edit(f.path(), "factory.yaml", "description: one", "description: two");
+    let second = StubGitHub::push("acme/looked-at", "", f.path());
+    let mut commit = None;
+    for _ in 0..100 {
+        commit = c.factory("case").await.unwrap().commit;
+        if commit.as_deref() == Some(second.as_str()) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(commit.as_deref(), Some(second.as_str()));
+    ofrd.stop().await;
+}
+
+/// What cannot be added from GitHub, and which token reads a private one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_factory_from_github_is_added_only_when_it_can_be_read() {
+    if !docker_available().await {
+        return;
+    }
+    let ofrd = Ofrd::start(&[]).await;
+    let c = &ofrd.client;
+    let f = basic("", "description: helps");
+    StubGitHub::push("private/plants", "case", f.path());
+    std::os::unix::fs::symlink("/etc", StubGitHub::root().join("private/plants.git/link")).unwrap();
+    StubGitHub::push("private/plants", "case2", f.path());
+
+    let refused = async |place: &str| c.add_github_factory(&at(place)).await.unwrap_err().to_string();
+    let err = refused("private/plants/case").await;
+    assert!(err.contains("GITHUB_TOKEN"), "{err}");
+    let token = |project: &str| ofr_types::SecretScope {
+        project: Some(project.into()),
+        factory: None,
+    };
+    c.set_secret("GITHUB_TOKEN", &token("private/plants"), "gh-token-123")
+        .await
+        .unwrap();
+    for (place, why) in [
+        ("private/plants/nowhere", "nowhere"),
+        ("private/plants/case@nothing", "nothing"),
+        ("private/plants/link", "symlink"),
+        ("private/plants/../../etc", "folder"),
+        ("private/plants/case@--upload-pack=x", "branch"),
+        ("private/--x", "repository"),
+    ] {
+        let err = refused(place).await;
+        assert!(err.contains(why), "{place}: {err}");
+    }
+    assert_eq!(
+        std::fs::read_dir(ofrd.data.join("blobs/github")).map_or(0, |d| d.count()),
+        0
+    );
+    c.add_github_factory(&at("private/plants/case")).await.unwrap();
+    // The name is taken, by the same repository's other folder.
+    let err = refused("private/plants/case2").await;
+    assert!(err.contains("already added"), "{err}");
+    // Added again, it is updated.
+    c.add_github_factory(&at("private/plants/case@trunk")).await.unwrap();
+    assert_eq!(std::fs::read_dir(ofrd.data.join("blobs/github")).unwrap().count(), 1);
+    ofrd.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

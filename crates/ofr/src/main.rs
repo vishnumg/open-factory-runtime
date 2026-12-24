@@ -402,6 +402,17 @@ enum FactoryCommand {
     Add {
         #[arg(default_value = ".")]
         dir: PathBuf,
+        /// Add it from GitHub instead: a folder of a repository's branch.
+        #[arg(long, value_name = "OWNER/NAME/FOLDER@BRANCH", conflicts_with = "dir")]
+        github: Option<ofr_types::GitHubFolder>,
+    },
+    /// Use the newest version of a factory from GitHub now, or switch its
+    /// automatic updates on or off.
+    Update {
+        name: String,
+        /// Whether ofrd takes new versions by itself.
+        #[arg(long, value_name = "on|off", value_parser = on_off)]
+        auto: Option<bool>,
     },
     /// List the factories ofrd hosts.
     Ls,
@@ -426,6 +437,14 @@ enum FactoryCommand {
         #[arg(long, value_name = "USD", value_parser = limit)]
         month: Option<Limit>,
     },
+}
+
+fn on_off(s: &str) -> Result<bool, String> {
+    match s {
+        "on" => Ok(true),
+        "off" => Ok(false),
+        _ => Err("write `on` or `off`".into()),
+    }
 }
 
 /// A spending limit in dollars, or none.
@@ -554,7 +573,13 @@ fn main() -> ExitCode {
                         gate,
                         by,
                     } => daemon::answer(&ctx, task, answer, stage.as_deref(), gate.as_deref(), by.as_deref()).await,
-                    Command::Factory(FactoryCommand::Add { dir }) => daemon::factory_add(&ctx, dir).await,
+                    Command::Factory(FactoryCommand::Add { dir, github }) => match github {
+                        Some(place) => daemon::factory_add_github(&ctx, place).await,
+                        None => daemon::factory_add(&ctx, dir).await,
+                    },
+                    Command::Factory(FactoryCommand::Update { name, auto }) => {
+                        daemon::factory_update(&ctx, name, *auto).await
+                    }
                     Command::Factory(FactoryCommand::Ls) => daemon::factory_ls(&ctx).await,
                     Command::Factory(FactoryCommand::New { dir, name }) => {
                         daemon::factory_new(&ctx, dir, name.as_deref()).await
@@ -563,6 +588,7 @@ fn main() -> ExitCode {
                         let change = ofr_types::ChangeSettings {
                             task_limit_usd: task.map(|l| l.0),
                             month_limit_usd: month.map(|l| l.0),
+                            auto_update: None,
                         };
                         daemon::factory_limits(&ctx, name, &change).await
                     }

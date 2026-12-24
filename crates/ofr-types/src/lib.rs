@@ -194,7 +194,11 @@ impl fmt::Display for Target {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AddFactory {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub path: String,
+    /// The factory's place on GitHub, instead of `path`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub github: Option<GitHubFolder>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub init: Option<InitFactory>,
 }
@@ -649,6 +653,91 @@ pub struct FactoryView {
     /// its directory is not in a Git checkout, or its files differ from the commit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commit: Option<String>,
+    /// Where on GitHub the factory is from. Its files here are ofrd's copy
+    /// then, and change only by an update.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub github: Option<GitHubFactory>,
+}
+
+/// A folder of a branch of a GitHub repository, written
+/// `owner/name/folder@branch`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitHubFolder {
+    /// `owner/name`.
+    pub repo: String,
+    /// Absent: the repository's top.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
+    /// Absent in a request: the repository's default branch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+}
+
+impl std::fmt::Display for GitHubFolder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.repo)?;
+        if let Some(folder) = &self.folder {
+            write!(f, "/{folder}")?;
+        }
+        if let Some(branch) = &self.branch {
+            write!(f, "@{branch}")?;
+        }
+        Ok(())
+    }
+}
+
+impl FromStr for GitHubFolder {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, String> {
+        let (place, branch) = match s.split_once('@') {
+            Some((p, b)) => (p, Some(b.to_string())),
+            None => (s, None),
+        };
+        let mut parts = place.trim_end_matches('/').splitn(3, '/');
+        match (parts.next(), parts.next(), parts.next()) {
+            (Some(owner), Some(name), folder) if !owner.is_empty() && !name.is_empty() => Ok(Self {
+                repo: format!("{owner}/{name}"),
+                folder: folder.map(String::from),
+                branch,
+            }),
+            _ => Err(format!(
+                "`{s}` is not a place on GitHub; write owner/name/folder@branch, of which the folder and the branch may be left out"
+            )),
+        }
+    }
+}
+
+/// Where a factory is from on GitHub, and what ofrd last saw there.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitHubFactory {
+    #[serde(flatten)]
+    pub place: GitHubFolder,
+    /// When ofrd last asked GitHub for the branch's commit and got it. Absent
+    /// until it has since it started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checked_at: Option<Timestamp>,
+    /// The branch's commit, when it is not the one in use.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_commit: Option<String>,
+    /// Why the last check or update did not work. The factory goes on with
+    /// the version it has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<UpdateProblem>,
+}
+
+/// Why a factory could not be updated.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateProblem {
+    /// The version that cannot be used. Absent when GitHub could not be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+    pub message: String,
+    /// The version's errors, as `ofr validate` shows them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub diagnostics: Vec<String>,
 }
 
 /// A task: its root run and every child run.
@@ -1225,6 +1314,13 @@ pub struct FactorySettings {
     /// What all the factory's tasks may spend in a calendar month.
     #[serde(default = "month_limit")]
     pub month_limit_usd: Option<f64>,
+    /// Whether a factory from GitHub takes new versions by itself.
+    #[serde(default = "yes")]
+    pub auto_update: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 fn task_limit() -> Option<f64> {
@@ -1240,6 +1336,7 @@ impl Default for FactorySettings {
         Self {
             task_limit_usd: task_limit(),
             month_limit_usd: month_limit(),
+            auto_update: true,
         }
     }
 }
@@ -1263,6 +1360,8 @@ pub struct ChangeSettings {
     pub task_limit_usd: Option<Option<f64>>,
     #[serde(default, deserialize_with = "given", skip_serializing_if = "Option::is_none")]
     pub month_limit_usd: Option<Option<f64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_update: Option<bool>,
 }
 
 /// A field that is there, `null` included.

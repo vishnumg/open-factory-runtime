@@ -39,6 +39,7 @@ mod deliverables;
 pub mod egress;
 mod files;
 mod follow;
+mod github;
 pub mod identity;
 pub mod ingress;
 mod journal;

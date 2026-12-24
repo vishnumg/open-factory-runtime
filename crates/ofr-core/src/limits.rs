@@ -252,7 +252,7 @@ impl Runtime {
     /// Change a factory's settings. A task's own limit is set when it starts,
     /// so a new one is for later tasks.
     pub fn change_settings(&self, name: &str, change: ChangeSettings) -> Result<FactorySettingsView, RuntimeError> {
-        self.loaded(name)?;
+        let loaded = self.loaded(name)?;
         let store = &self.inner.adapters.store;
         let mut settings = store.factory_settings(name)?;
         if let Some(limit) = change.task_limit_usd {
@@ -262,6 +262,14 @@ impl Runtime {
         if let Some(limit) = change.month_limit_usd {
             check(limit)?;
             settings.month_limit_usd = limit;
+        }
+        if let Some(on) = change.auto_update {
+            if loaded.view.github.is_none() {
+                return Err(RuntimeError::Invalid(format!(
+                    "factory `{name}` is not from GitHub, so it has no automatic updates"
+                )));
+            }
+            settings.auto_update = on;
         }
         store.put_factory_settings(name, &settings)?;
         self.inner.release(None);

@@ -845,6 +845,63 @@ pub async fn factory_add(ctx: &Ctx, dir: &Path) -> u8 {
     }
 }
 
+pub async fn factory_add_github(ctx: &Ctx, place: &ofr_types::GitHubFolder) -> u8 {
+    let client = match connect(ctx).await {
+        Ok(c) => c,
+        Err(e) => return ctx.fail(&e),
+    };
+    match client.add_github_factory(place).await {
+        Ok(f) if ctx.json => outln!("{}", serde_json::to_string(&f).unwrap()),
+        Ok(f) => outln!("added factory `{}` from {}", f.name, factory_place(&f)),
+        Err(e) => return ctx.api_fail(&e),
+    }
+    OK
+}
+
+pub async fn factory_update(ctx: &Ctx, name: &str, auto: Option<bool>) -> u8 {
+    let client = match connect(ctx).await {
+        Ok(c) => c,
+        Err(e) => return ctx.fail(&e),
+    };
+    let done = match auto {
+        Some(_) => {
+            let change = ofr_types::ChangeSettings {
+                auto_update: auto,
+                ..Default::default()
+            };
+            match client.change_settings(name, &change).await {
+                Ok(_) => client.factory(name).await,
+                Err(e) => Err(e),
+            }
+        }
+        None => client.update_factory(name).await,
+    };
+    match (done, auto) {
+        (Ok(f), _) if ctx.json => outln!("{}", serde_json::to_string(&f).unwrap()),
+        (Ok(f), None) => outln!("`{}` uses {}", f.name, factory_place(&f)),
+        (Ok(_), Some(true)) => outln!("`{name}` takes new versions by itself"),
+        (Ok(_), Some(false)) => outln!("`{name}` stays as it is until `ofr factory update {name}`"),
+        (Err(e), _) => return ctx.api_fail(&e),
+    }
+    OK
+}
+
+/// Where a factory is from: its directory, or its place on GitHub and the
+/// version in use.
+fn factory_place(f: &FactoryView) -> String {
+    let Some(github) = &f.github else {
+        return f.path.clone();
+    };
+    let short = |c: &String| c.chars().take(7).collect::<String>();
+    let mut place = format!("{} at {}", github.place, f.commit.as_ref().map_or("?".into(), short));
+    if let Some(p) = &github.problem {
+        place.push_str(&format!(" (not updated: {})", p.message));
+    } else if let Some(new) = &github.new_commit {
+        place.push_str(&format!(" ({} is newer)", short(new)));
+    }
+    place
+}
+
 pub async fn factory_new(ctx: &Ctx, dir: &Path, name: Option<&str>) -> u8 {
     let abs = match std::path::absolute(dir) {
         Ok(p) => p,
@@ -982,7 +1039,13 @@ pub async fn factory_ls(ctx: &Ctx) -> u8 {
 /// factory has a blueprint, tab-separated.
 fn factory_line(f: &FactoryView) -> String {
     let blueprint = if f.has_blueprint { "blueprint" } else { "no blueprint" };
-    format!("{}\t{}\t{} workers\t{}", f.name, f.path, f.workers.len(), blueprint)
+    format!(
+        "{}\t{}\t{} workers\t{}",
+        f.name,
+        factory_place(f),
+        f.workers.len(),
+        blueprint
+    )
 }
 
 /// Stream a task's activity until its root run ends. Ctrl-C detaches. In a
@@ -1557,6 +1620,7 @@ mod tests {
             foreman: "foreman".into(),
             has_blueprint,
             added_at: jiff::Timestamp::now(),
+            github: None,
             commit: None,
         }
     }

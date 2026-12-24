@@ -13,6 +13,7 @@ use ofr_types::{SecretRole, SecretStatus, SlackListener, SlackRefusal, SlackView
 use serde_json::{Value, json};
 
 use crate::adapters::{Lookup, OFRD_SECRETS};
+use crate::github::{BEFORE_A_TASK, BEFORE_AN_EVENT};
 use crate::ingress::{self, Headers, MAX_BODY};
 use crate::runtime::{EVENT_PAYLOAD, Inner, LoadedFactory, Runtime, RuntimeError, Start};
 use crate::secrets::ReadFor;
@@ -162,7 +163,13 @@ impl Runtime {
 
     /// Start an automation's task now, as if a trigger had fired, with an
     /// optional event payload. A person testing an automation uses this.
-    pub fn fire(&self, factory: &str, automation: &str, request: FireAutomation) -> Result<TaskView, RuntimeError> {
+    pub async fn fire(
+        &self,
+        factory: &str,
+        automation: &str,
+        request: FireAutomation,
+    ) -> Result<TaskView, RuntimeError> {
+        self.freshen(factory, BEFORE_A_TASK).await;
         let loaded = self.loaded(factory)?;
         if !loaded.factory.automations.contains_key(automation) {
             return Err(RuntimeError::NotFound(format!(
@@ -232,14 +239,29 @@ impl Runtime {
         )
     }
 
+    /// Whether an enabled automation has a trigger that matches the event.
+    fn wants(loaded: &LoadedFactory, name: &str, ev: &Event) -> bool {
+        let triggers = loaded.triggers.get(name).into_iter().flatten();
+        loaded.factory.automations[name].file.enabled && triggers.into_iter().any(|t| triggers::matches(t, ev))
+    }
+
+    /// The factory to give an event to: a newer version from GitHub, when
+    /// this one would start a task for it.
+    async fn newest_for(&self, loaded: &Arc<LoadedFactory>, ev: &Event) -> Arc<LoadedFactory> {
+        let mut names = loaded.factory.automations.keys();
+        match names.any(|name| Self::wants(loaded, name, ev)) {
+            true => self.freshened(loaded, BEFORE_AN_EVENT).await,
+            false => loaded.clone(),
+        }
+    }
+
     /// Start a task for every enabled automation with a trigger that matches
     /// the event: one task per automation, as in Warp.
     fn dispatch(&self, loaded: &Arc<LoadedFactory>, ev: &Event, delivery: &str) -> (Vec<StartedTask>, Vec<String>) {
         let mut started = vec![];
         let mut errors = vec![];
-        for (name, a) in &loaded.factory.automations {
-            let triggers = loaded.triggers.get(name).into_iter().flatten();
-            if !a.file.enabled || !triggers.into_iter().any(|t| triggers::matches(t, ev)) {
+        for name in loaded.factory.automations.keys() {
+            if !Self::wants(loaded, name, ev) {
                 continue;
             }
             let trigger = TriggerView {
@@ -417,6 +439,7 @@ impl Runtime {
         if let Some(ev) = &event {
             d.provider = Some(ev.provider.clone());
             d.event = Some(ev.event.clone());
+            let loaded = self.newest_for(&loaded, ev).await;
             let (started, errors) = self.dispatch(&loaded, ev, &d.id);
             d.note = match (started.is_empty(), errors.is_empty()) {
                 (_, false) => Some(format!("could not start: {}", errors.join("; "))),
@@ -549,7 +572,8 @@ impl Runtime {
         for loaded in &factories {
             let ev = self.with_thread(loaded, ev.clone()).await;
             let mut d = delivery(&loaded.view.name, Some(&ev));
-            let (started, errors) = self.dispatch(loaded, &ev, &d.id);
+            let loaded = self.newest_for(loaded, &ev).await;
+            let (started, errors) = self.dispatch(&loaded, &ev, &d.id);
             if started.is_empty() && errors.is_empty() {
                 continue;
             }
@@ -811,9 +835,17 @@ pub(crate) async fn schedule_loop(inner: Arc<Inner>) {
                 schedule,
                 ..TriggerView::default()
             };
-            if let Err(e) = rt.start_automation(&lf, &automation, trigger, None) {
-                tracing::error!(factory = %lf.view.name, %automation, error = %e, "a schedule could not start its task");
-            }
+            let rt = rt.clone();
+            // Apart from the clock, which must not wait for GitHub.
+            tokio::spawn(async move {
+                let lf = rt.freshened(&lf, BEFORE_A_TASK).await;
+                if !lf.factory.automations.get(&automation).is_some_and(|a| a.file.enabled) {
+                    return;
+                }
+                if let Err(e) = rt.start_automation(&lf, &automation, trigger, None) {
+                    tracing::error!(factory = %lf.view.name, %automation, error = %e, "a schedule could not start its task");
+                }
+            });
         }
         // Wake for the next fire, at least once a minute so a changed clock is noticed.
         let wait = next

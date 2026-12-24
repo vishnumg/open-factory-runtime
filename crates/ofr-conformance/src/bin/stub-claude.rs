@@ -93,6 +93,19 @@ impl Agent for Claude {
             );
         });
     }
+
+    fn mutter(&self, secs: u64) {
+        let session = self.0.clone();
+        std::thread::spawn(move || {
+            for i in 1..=secs * 2 {
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                out(
+                    json!({"type": "assistant", "parent_tool_use_id": "toolu_mutter", "session_id": session,
+                           "message": {"role": "assistant", "content": [{"type": "text", "text": format!("still going {i}")}]}}),
+                );
+            }
+        });
+    }
 }
 
 #[tokio::main(flavor = "current_thread")]

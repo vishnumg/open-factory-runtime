@@ -16,9 +16,9 @@ use hyper::body::Incoming;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use ofr_types::{
-    Activity, AddFactory, Answer, AutomationView, DeliveryView, ErrorBody, FactoryChanges, FactoryConfig,
-    FactoryFileContent, FactoryFileView, FactoryView, FireAutomation, InitFactory, QuestionView, RunState,
-    SecretStatus, SubmitTask, SystemView, TaskView, VersionView,
+    Activity, AddFactory, Answer, AutomationView, CheckStart, DeliveryView, ErrorBody, FactoryChanges, FactoryConfig,
+    FactoryFileContent, FactoryFileView, FactoryView, FireAutomation, InitFactory, QuestionView, RepoRequest, RunState,
+    SecretStatus, StartCheck, SubmitTask, SystemView, TaskView, ValidateFactory, Validation, VersionView,
 };
 use serde::de::DeserializeOwned;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -151,6 +151,10 @@ pub struct TaskQuery {
     pub before: Option<String>,
     /// Default 50, at most 500.
     pub limit: Option<usize>,
+    /// Only tasks with all of these: `key=value`, or `key` for any value.
+    pub labels: Vec<String>,
+    /// Only tasks that work on this repository.
+    pub repo: Option<RepoRequest>,
 }
 
 impl TaskQuery {
@@ -168,6 +172,12 @@ impl TaskQuery {
         }
         if let Some(n) = self.limit {
             parts.push(format!("limit={n}"));
+        }
+        for l in &self.labels {
+            parts.push(format!("label={}", encode(l)));
+        }
+        if let Some(r) = &self.repo {
+            parts.push(format!("repo={}", encode(&r.to_string())));
         }
         if parts.is_empty() {
             String::new()
@@ -243,6 +253,16 @@ impl Client {
     }
 
     async fn send(&self, method: Method, path: &str, body: Option<Vec<u8>>) -> Result<Response<Incoming>> {
+        self.send_with(method, path, &[], body).await
+    }
+
+    async fn send_with(
+        &self,
+        method: Method,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: Option<Vec<u8>>,
+    ) -> Result<Response<Incoming>> {
         let (stream, authority) = self.open().await?;
         let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
             .await
@@ -257,6 +277,9 @@ impl Client {
         if body.is_some() {
             req = req.header("content-type", "application/json");
         }
+        for (name, value) in headers {
+            req = req.header(*name, *value);
+        }
         let req = req
             .body(Full::new(Bytes::from(body.unwrap_or_default())))
             .map_err(|e| Error::Other(e.to_string()))?;
@@ -267,7 +290,10 @@ impl Client {
     }
 
     async fn call<T: DeserializeOwned>(&self, method: Method, path: &str, body: Option<Vec<u8>>) -> Result<T> {
-        let resp = self.send(method, path, body).await?;
+        Self::read(self.send(method, path, body).await?).await
+    }
+
+    async fn read<T: DeserializeOwned>(resp: Response<Incoming>) -> Result<T> {
         let status = resp.status();
         let bytes = resp
             .into_body()
@@ -310,6 +336,12 @@ impl Client {
             }),
         )
         .await
+    }
+
+    /// `POST /v1/validate`: check a factory without adding it.
+    pub async fn validate(&self, path: &str) -> Result<Validation> {
+        let body = ValidateFactory { path: path.into() };
+        self.call(Method::POST, "/v1/validate", Self::json(&body)).await
     }
 
     /// `POST /v1/factories` with `init`: write the starter factory into an
@@ -411,6 +443,28 @@ impl Client {
             Method::POST,
             &format!("/v1/factories/{}/tasks", encode(factory)),
             Self::json(request),
+        )
+        .await
+    }
+
+    /// The same with an `Idempotency-Key`: sending it again with the same key
+    /// returns the task the first one started.
+    pub async fn submit_once(&self, factory: &str, request: &SubmitTask, key: &str) -> Result<TaskView> {
+        let path = format!("/v1/factories/{}/tasks", encode(factory));
+        let headers = [("idempotency-key", key)];
+        Self::read(
+            self.send_with(Method::POST, &path, &headers, Self::json(request))
+                .await?,
+        )
+        .await
+    }
+
+    /// `POST /v1/factories/{f}/check`: the secrets such a task would miss.
+    pub async fn check(&self, factory: &str, start: &CheckStart) -> Result<StartCheck> {
+        self.call(
+            Method::POST,
+            &format!("/v1/factories/{}/check", encode(factory)),
+            Self::json(start),
         )
         .await
     }

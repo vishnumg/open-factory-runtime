@@ -486,6 +486,8 @@ fn start_trial(rt: &Runtime, loaded: &Arc<LoadedFactory>, r: &Record, t: &TrialR
             trigger: None,
             payload: None,
             trial: Some(trial),
+            labels: Default::default(),
+            submission: None,
         },
     )?;
     Ok(view.id)

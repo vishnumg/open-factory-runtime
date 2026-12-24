@@ -30,6 +30,8 @@
 //!   SECONDS later; the agent then takes a turn by itself, as claude does
 //!   when a background task ends, writing REPORT and then following SCRIPT,
 //!   when there is one.
+//! - `mutter: SECONDS`: the agent starts a background subagent that writes
+//!   `still going N` twice a second for SECONDS.
 //!
 //! In `say`, `spawn` and `finish` text, `;` stands for a line break and `~` for
 //! a `;`, so one instruction can carry a script for the next stage, and that
@@ -54,6 +56,8 @@ pub trait Agent {
     fn result(&self, id: &str, name: &str, text: &str, is_error: bool);
     /// Start a background subagent, for an agent that has them.
     fn background(&self, _script: &str, _mcp: &Value, _calls: &mut u32) {}
+    /// Start a background subagent that only writes, for an agent that has them.
+    fn mutter(&self, _secs: u64) {}
 }
 
 /// Print one JSON value on a line.
@@ -167,6 +171,7 @@ pub async fn turn(agent: &dyn Agent, mcp: &Value, prompt: &str, n: &mut u32) -> 
             "sleep" => tokio::time::sleep(std::time::Duration::from_secs(rest.parse().unwrap_or(1))).await,
             "fail" => is_error = true,
             "background" => agent.background(rest, mcp, n),
+            "mutter" => agent.mutter(rest.parse().unwrap_or(1)),
             "exit" => std::process::exit(rest.parse().unwrap_or(1)),
             "spawn" => {
                 let (worker, child_prompt) = rest

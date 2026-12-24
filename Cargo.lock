@@ -1826,6 +1826,7 @@ dependencies = [
  "ofr-core",
  "ofr-types",
  "rusqlite",
+ "serde",
  "serde_json",
  "tempfile",
  "uuid",

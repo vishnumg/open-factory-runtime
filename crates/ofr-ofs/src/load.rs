@@ -188,6 +188,9 @@ pub struct Report {
     pub diagnostics: Vec<Diagnostic>,
     /// The factory, when it has no errors.
     pub factory: Option<Factory>,
+    /// factory.yaml as parsed, also when the factory has errors, unless it is
+    /// not YAML.
+    pub manifest: Option<serde_json::Value>,
 }
 
 impl Report {
@@ -249,6 +252,7 @@ pub fn load(root: &Path) -> Result<Report, LoadError> {
     diags.sort_by(|a, b| (&a.file, a.line, a.column).cmp(&(&b.file, b.line, b.column)));
     let ok = !diags.iter().any(Diagnostic::is_error) && f.manifest.is_some();
     Ok(Report {
+        manifest: f.document("factory.yaml").cloned(),
         diagnostics: diags,
         factory: ok.then_some(f),
     })

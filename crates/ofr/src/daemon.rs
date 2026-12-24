@@ -160,6 +160,7 @@ pub struct RunArgs {
     pub factory: Option<String>,
     pub detach: bool,
     pub repos: Vec<ofr_types::RepoRequest>,
+    pub labels: Vec<(String, String)>,
 }
 
 pub async fn run(ctx: &Ctx, args: RunArgs) -> u8 {
@@ -178,6 +179,7 @@ pub async fn run(ctx: &Ctx, args: RunArgs) -> u8 {
         },
         prompt: args.prompt,
         repos: args.repos,
+        labels: args.labels.into_iter().collect(),
     };
     let task = match client.submit(&name, &request).await {
         Ok(t) => t,
@@ -477,21 +479,14 @@ fn delivery_line(d: &DeliveryView) -> String {
     format!("{when}\t{}\t{}\t{}\t{event}\t{what}", d.id, d.source, d.status)
 }
 
-pub async fn ps(ctx: &Ctx, all: bool, factory: Option<&str>, limit: usize, size: bool) -> u8 {
+pub async fn ps(ctx: &Ctx, mut query: TaskQuery, all: bool, size: bool) -> u8 {
     let client = match connect(ctx).await {
         Ok(c) => c,
         Err(e) => return ctx.fail(&e),
     };
-    let query = TaskQuery {
-        factory: factory.map(String::from),
-        states: if all {
-            vec![]
-        } else {
-            vec![RunState::Queued, RunState::Inprogress, RunState::Blocked]
-        },
-        before: None,
-        limit: Some(limit),
-    };
+    if !all {
+        query.states = vec![RunState::Queued, RunState::Inprogress, RunState::Blocked];
+    }
     let list = match client.tasks(&query).await {
         Ok(l) => l,
         Err(e) => return ctx.api_fail(&e),
@@ -1392,6 +1387,7 @@ mod tests {
             foreman: "foreman".into(),
             has_blueprint,
             added_at: jiff::Timestamp::now(),
+            commit: None,
         }
     }
 
@@ -1437,6 +1433,10 @@ mod tests {
             questions: vec![],
             trigger: None,
             trial: None,
+            labels: Default::default(),
+            repos: vec![],
+            factory_commit: None,
+            cost_usd: None,
         };
         let short = t.id.short();
         assert_eq!(

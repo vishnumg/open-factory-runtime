@@ -10,7 +10,8 @@
 //! the foreman may send a follow-up back to the stage it concerns: the work
 //! goes on from there, and the conversation resumes at the next `end`.
 //!
-//! While it waits, the sandbox sleeps after a while: its session ends and its
+//! While it waits, the sandbox sleeps after a while with no message and no
+//! output from its agents, background subagents included: its session ends and its
 //! container stops, and the next message starts both again. The containers of
 //! the task's runs that have finished, such as its blueprint's stages, stop
 //! too; they stay stopped and are removed when the task ends.
@@ -206,7 +207,8 @@ async fn your_turn(inner: &Arc<Inner>, ctx: &Arc<TaskCtx>, live: &mut Live) -> R
     // Waiting for a person: whatever follows is live.
     ctx.go_live();
 
-    let sleep_at = tokio::time::Instant::now() + inner.config.conversation_sleep;
+    let since = tokio::time::Instant::now();
+    let mut sleep_at = since + inner.config.conversation_sleep;
     let mut end_at = tokio::time::Instant::now() + inner.config.conversation_end;
     let mut slept = false;
     let answered = loop {
@@ -264,12 +266,17 @@ async fn your_turn(inner: &Arc<Inner>, ctx: &Arc<TaskCtx>, live: &mut Live) -> R
                 }
             }
             _ = tokio::time::sleep_until(sleep_at), if !slept => {
+                // An agent that still works in the background keeps it awake.
+                sleep_at = ctx.idle_at(since, inner.config.conversation_sleep);
+                if sleep_at > tokio::time::Instant::now() {
+                    continue;
+                }
                 slept = true;
                 sleep_idle(
                     inner,
                     ctx,
                     live,
-                    "nobody has written for a while, so the sandbox sleeps, with the finished runs' sandboxes; your next message wakes it",
+                    "nobody has written or worked for a while, so the sandbox sleeps, with the finished runs' sandboxes; your next message wakes it",
                 )
                 .await;
             }

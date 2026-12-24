@@ -224,6 +224,8 @@ impl Runtime {
                 trigger: Some(trigger),
                 payload,
                 trial: None,
+                labels: Default::default(),
+                submission: None,
             },
         )
     }

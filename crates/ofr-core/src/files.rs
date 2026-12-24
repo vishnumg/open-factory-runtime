@@ -12,7 +12,8 @@ use std::path::{Path, PathBuf};
 
 use ofr_ofs::model::AuthSource;
 use ofr_types::{
-    FactoryChanges, FactoryConfig, FactoryFileContent, FactoryFileView, FactoryView, SecretRole, SecretStatus,
+    CheckStart, DiagnosticSeverity, DiagnosticView, FactoryChanges, FactoryConfig, FactoryFileContent, FactoryFileView,
+    FactoryView, MissingSecret, SecretRole, SecretStatus, StartCheck, Validation,
 };
 use sha2::{Digest, Sha256};
 
@@ -280,6 +281,127 @@ impl Runtime {
         Ok(out)
     }
 
+    /// Check the factory at `path` as adding it would: the spec's rules, then
+    /// ofr's event sources and the names in alias keys. Nothing is added.
+    pub async fn validate(&self, path: &str) -> Result<Validation, RuntimeError> {
+        let root = std::path::absolute(path).map_err(|e| RuntimeError::Invalid(format!("{path}: {e}")))?;
+        let mut report = ofr_ofs::load(&root).map_err(|e| RuntimeError::Invalid(e.to_string()))?;
+        if let Some(f) = &report.factory {
+            let mut own = crate::triggers::check(f);
+            if own.is_empty() {
+                own = self.look_up_aliases(f, true).await.err().unwrap_or_default();
+            }
+            report.diagnostics.extend(own);
+        }
+        let valid = report.errors() == 0;
+        Ok(Validation {
+            valid,
+            resolved: report
+                .factory
+                .filter(|_| valid)
+                .map(|f| serde_json::to_value(f.resolve()))
+                .transpose()
+                .map_err(anyhow::Error::from)?,
+            manifest: report.manifest,
+            diagnostics: report.diagnostics.iter().map(diagnostic_view).collect(),
+        })
+    }
+
+    /// The secrets a task with this target and these repositories would miss.
+    /// Nothing is started, and no value is returned.
+    pub async fn check_start(&self, name: &str, start: &CheckStart) -> Result<StartCheck, RuntimeError> {
+        let loaded = self.loaded(name)?;
+        let a = &self.inner.adapters;
+        let (root, entry) = crate::runtime::plan(&loaded, &start.target, "")?;
+        let repos = crate::runtime::launch_repos(&loaded.factory, &start.repos)?;
+        let resolved = loaded.factory.resolve();
+
+        // Every secret some worker's run reads, with the names that would do.
+        let mut wanted: Vec<MissingSecret> = vec![];
+        let mut want = |names: Vec<String>, role: SecretRole, worker: Option<&str>, required: bool| {
+            let i = wanted.iter().position(|w| w.names == names).unwrap_or_else(|| {
+                wanted.push(MissingSecret {
+                    names,
+                    role,
+                    required: false,
+                    workers: vec![],
+                    error: None,
+                });
+                wanted.len() - 1
+            });
+            wanted[i].required |= required;
+            if let Some(w) = worker
+                && !wanted[i].workers.iter().any(|x| x == w)
+            {
+                wanted[i].workers.push(w.to_string());
+            }
+        };
+        // The task's own runs are the root's and, in a blueprint, its stages';
+        // any other worker runs only if an agent spawns it.
+        let stages: HashSet<&str> = resolved
+            .stages
+            .values()
+            .filter(|_| entry.is_some())
+            .map(|s| s.worker.as_str())
+            .collect();
+        for spec in resolved.workers.values() {
+            let worker = spec.worker.as_str();
+            let own = worker == root || stages.contains(worker);
+            for n in &spec.secrets {
+                want(vec![n.clone()], SecretRole::Declared, Some(worker), own);
+            }
+            let login: Vec<String> = match &spec.harness.auth {
+                Some(auth) if auth.source == AuthSource::Secret => auth.secret_name.iter().cloned().collect(),
+                _ => a
+                    .harnesses
+                    .get(&spec.harness.kind)
+                    .map(|h| h.login_secrets(&spec.harness))
+                    .unwrap_or_default(),
+            };
+            if !login.is_empty() {
+                want(login, SecretRole::HarnessLogin, Some(worker), own);
+            }
+            if let Some(n) = spec
+                .runner
+                .as_ref()
+                .and_then(|r| r.spec.platform.as_ref())
+                .and_then(|p| p.linux.as_ref())
+                .and_then(|l| l.registry_credential_secret_name.as_ref())
+            {
+                want(vec![n.clone()], SecretRole::RegistryCredential, Some(worker), own);
+            }
+        }
+        for r in repos
+            .iter()
+            .chain(resolved.workers.get(&root).into_iter().flat_map(|s| &s.repositories))
+        {
+            let forge = r.code_forge.as_deref().unwrap_or(DEFAULT_FORGE).to_ascii_lowercase();
+            if let Some(t) = a.forges.get(&forge).and_then(|f| f.token_secret()) {
+                want(vec![t.to_string()], SecretRole::CloneToken, None, false);
+            }
+        }
+
+        let mut missing = vec![];
+        for mut w in wanted {
+            let mut set = false;
+            for n in &w.names {
+                match a.secrets.source(name, n).await {
+                    Ok(source) => set |= source.is_some(),
+                    // A run that cannot read the store ends, whatever else is set.
+                    Err(e) => w.error = Some(format!("{e:#}")),
+                }
+            }
+            if !set || w.error.is_some() {
+                missing.push(w);
+            }
+        }
+        missing.sort_by_key(|m| !m.required);
+        Ok(StartCheck {
+            ready: !missing.iter().any(|m| m.required),
+            missing,
+        })
+    }
+
     /// factory.yaml as parsed, and the resolved factory (`ofr config`).
     pub fn factory_config(&self, name: &str) -> Result<FactoryConfig, RuntimeError> {
         let loaded = self.loaded(name)?;
@@ -288,6 +410,22 @@ impl Runtime {
             manifest: f.document("factory.yaml").cloned().unwrap_or_default(),
             resolved: serde_json::to_value(f.resolve()).map_err(anyhow::Error::from)?,
         })
+    }
+}
+
+fn diagnostic_view(d: &ofr_ofs::Diagnostic) -> DiagnosticView {
+    DiagnosticView {
+        severity: if d.is_error() {
+            DiagnosticSeverity::Error
+        } else {
+            DiagnosticSeverity::Warning
+        },
+        file: d.file.to_string_lossy().replace('\\', "/"),
+        line: d.line,
+        column: d.column,
+        rule: d.rule.clone(),
+        message: d.message.clone(),
+        help: d.help.clone(),
     }
 }
 

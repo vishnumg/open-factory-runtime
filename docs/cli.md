@@ -80,6 +80,7 @@ Submits a task, as a manual trigger does (§5.4): a target and a prompt.
 | `--worker W` | Run worker `W`. Default: the foreman. |
 | `--stage S` | Start the blueprint at stage `S`. |
 | `--repo REPO` | Also prepare this repository for every run of the task. `OWNER/NAME` or `FORGE:OWNER/NAME`. Repeatable. |
+| `--label NAME=VALUE` | Keep a name and value of your own with the task, to find it by. Repeatable. |
 | `-f, --file DIR` | The factory directory. Default: the current directory. |
 | `--factory NAME` | A factory ofrd already hosts, by name. |
 | `-d, --detach` | Print the task id and return at once, like `docker run -d`. |
@@ -96,11 +97,12 @@ forge the factory does not list is refused.
 
 See [Running tasks](running-tasks.md) for blueprints, gates and conversations.
 
-### `ofr ps [-a] [--factory NAME] [-n N] [-s]`
+### `ofr ps [-a] [--factory NAME] [--label NAME[=VALUE]] [--repo REPO] [-n N] [-s]`
 
 Lists unfinished tasks (queued, in progress or blocked), newest first. `-a` lists
-every task, `--factory` limits the list to one factory, and `-n` sets how many to
-show (default 50). `-s` (`--size`) adds the disk each task's sandboxes hold and
+every task, `--factory` limits the list to one factory, `--label` (repeatable) to
+tasks with a label, `--repo` to tasks that work on a repository, and `-n` sets how
+many to show (default 50). `-s` (`--size`) adds the disk each task's sandboxes hold and
 whether they are awake or asleep, then a total, like `docker ps --size`; it is
 slower because Docker measures every sandbox.
 

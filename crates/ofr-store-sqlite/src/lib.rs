@@ -125,6 +125,19 @@ CREATE TABLE messages (
 );
 CREATE INDEX messages_task ON messages (task, seq);
 "#,
+    r#"
+ALTER TABLE tasks ADD COLUMN labels TEXT NOT NULL DEFAULT '{}';
+ALTER TABLE tasks ADD COLUMN repos TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE tasks ADD COLUMN factory_commit TEXT;
+UPDATE tasks SET repos = COALESCE(json_extract(recovery, '$.launchRepos'), '[]') WHERE recovery IS NOT NULL;
+CREATE TABLE submissions (
+    factory TEXT NOT NULL,
+    key TEXT NOT NULL,
+    task TEXT NOT NULL,
+    request TEXT NOT NULL,
+    PRIMARY KEY (factory, key)
+);
+"#,
 ];
 
 /// Deliveries kept per factory and source; older ones are dropped (ofr's choice).
@@ -201,6 +214,12 @@ fn run_from_row(r: &Row<'_>) -> rusqlite::Result<RunView> {
     })
 }
 
+fn json_column<T: serde::de::DeserializeOwned>(r: &Row<'_>, name: &str) -> rusqlite::Result<T> {
+    let text: String = r.get(name)?;
+    serde_json::from_str(&text).map_err(|e| conv_err(format!("bad {name} `{text}`: {e}")))
+}
+
+/// A task's row. `fill` adds what other tables hold.
 fn task_from_row(r: &Row<'_>) -> rusqlite::Result<TaskView> {
     let id: String = r.get("id")?;
     let target: String = r.get("target")?;
@@ -225,10 +244,22 @@ fn task_from_row(r: &Row<'_>) -> rusqlite::Result<TaskView> {
             .get::<_, Option<String>>("trial")?
             .map(|t| serde_json::from_str(&t).map_err(|e| conv_err(e.to_string())))
             .transpose()?,
+        labels: json_column(r, "labels")?,
+        repos: json_column(r, "repos")?,
+        factory_commit: r.get("factory_commit")?,
+        cost_usd: None,
     })
 }
 
 impl SqliteStore {
+    /// Add a task's runs, its questions and what its runs cost together.
+    fn fill(conn: &Connection, task: &mut TaskView) -> anyhow::Result<()> {
+        task.runs = Self::runs_of(conn, task.id)?;
+        task.questions = Self::questions_of(conn, task.id)?;
+        task.cost_usd = task.runs.iter().filter_map(|r| r.cost_usd).reduce(|a, b| a + b);
+        Ok(())
+    }
+
     fn runs_of(conn: &Connection, task: TaskId) -> rusqlite::Result<Vec<RunView>> {
         let mut stmt =
             conn.prepare_cached("SELECT * FROM runs WHERE task = ?1 ORDER BY parent IS NOT NULL, created_at, id")?;
@@ -283,8 +314,8 @@ impl Store for SqliteStore {
 
     fn put_task(&self, t: &TaskView) -> anyhow::Result<()> {
         self.conn.lock().unwrap().execute(
-            "INSERT INTO tasks (id, hex, factory, target, prompt, state, created_at, finished_at, stage, stage_display, trigger, trial)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+            "INSERT INTO tasks (id, hex, factory, target, prompt, state, created_at, finished_at, stage, stage_display, trigger, trial, labels, repos, factory_commit)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
              ON CONFLICT (id) DO UPDATE SET state = excluded.state, finished_at = excluded.finished_at,
                 stage = excluded.stage, stage_display = excluded.stage_display",
             params![
@@ -300,6 +331,9 @@ impl Store for SqliteStore {
                 t.stage_display,
                 t.trigger.as_ref().map(serde_json::to_string).transpose()?,
                 t.trial.as_ref().map(serde_json::to_string).transpose()?,
+                serde_json::to_string(&t.labels)?,
+                serde_json::to_string(&t.repos)?,
+                t.factory_commit,
             ],
         )?;
         Ok(())
@@ -336,8 +370,7 @@ impl Store for SqliteStore {
             .query_row("SELECT * FROM tasks WHERE id = ?1", [id.to_string()], task_from_row)
             .optional()?;
         let Some(mut task) = task else { return Ok(None) };
-        task.runs = Self::runs_of(&conn, id)?;
-        task.questions = Self::questions_of(&conn, id)?;
+        Self::fill(&conn, &mut task)?;
         Ok(Some(task))
     }
 
@@ -377,6 +410,15 @@ impl Store for SqliteStore {
              WHERE (?1 IS NULL OR factory = ?1)
                AND (?2 IS NULL OR state IN (SELECT value FROM json_each(?2)))
                AND (?3 IS NULL OR rowid < (SELECT rowid FROM tasks WHERE id = ?3))
+               AND NOT EXISTS (
+                   SELECT 1 FROM json_each(?5) AS want WHERE NOT EXISTS (
+                       SELECT 1 FROM json_each(tasks.labels) AS has
+                       WHERE has.key = want.value ->> 0
+                         AND (want.value ->> 1 IS NULL OR has.value = want.value ->> 1)))
+               AND (?6 IS NULL OR EXISTS (
+                   SELECT 1 FROM json_each(tasks.repos) AS r
+                   WHERE lower(r.value ->> 'owner') = lower(?6) AND lower(r.value ->> 'name') = lower(?7)
+                     AND (?8 IS NULL OR lower(r.value ->> 'codeForge') = lower(?8))))
              ORDER BY rowid DESC LIMIT ?4",
         )?;
         let mut tasks = stmt
@@ -385,16 +427,40 @@ impl Store for SqliteStore {
                     filter.factory,
                     states,
                     filter.before.map(|t| t.to_string()),
-                    filter.limit as i64
+                    filter.limit as i64,
+                    serde_json::to_string(&filter.labels)?,
+                    filter.repo.as_ref().map(|r| &r.owner),
+                    filter.repo.as_ref().map(|r| &r.name),
+                    filter.repo.as_ref().and_then(|r| r.code_forge.as_ref()),
                 ],
                 task_from_row,
             )?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         for t in &mut tasks {
-            t.runs = Self::runs_of(&conn, t.id)?;
-            t.questions = Self::questions_of(&conn, t.id)?;
+            Self::fill(&conn, t)?;
         }
         Ok(tasks)
+    }
+
+    fn put_submission(&self, factory: &str, key: &str, task: TaskId, request: &str) -> anyhow::Result<()> {
+        self.conn.lock().unwrap().execute(
+            "INSERT OR REPLACE INTO submissions (factory, key, task, request) VALUES (?1, ?2, ?3, ?4)",
+            params![factory, key, task.to_string(), request],
+        )?;
+        Ok(())
+    }
+
+    fn submission(&self, factory: &str, key: &str) -> anyhow::Result<Option<(TaskId, String)>> {
+        let conn = self.conn.lock().unwrap();
+        let row: Option<(String, String)> = conn
+            .query_row(
+                "SELECT s.task, s.request FROM submissions s JOIN tasks t ON t.id = s.task
+                 WHERE s.factory = ?1 AND s.key = ?2",
+                params![factory, key],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        row.map(|(task, request)| Ok((task.parse()?, request))).transpose()
     }
 
     fn append_activity(&self, a: &mut Activity) -> anyhow::Result<()> {
@@ -703,6 +769,10 @@ mod tests {
                 ..Default::default()
             }),
             trial: None,
+            labels: Default::default(),
+            repos: vec![],
+            factory_commit: None,
+            cost_usd: None,
         }
     }
 
@@ -895,6 +965,131 @@ mod tests {
             }),
             vec![made[1], made[0]]
         );
+    }
+
+    #[test]
+    fn tasks_filter_by_label_and_repository() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteStore::open(&dir.path().join("ofr.db"), &dir.path().join("blobs")).unwrap();
+        let put = |labels: &[(&str, &str)], repos: &[&str]| {
+            let mut t = task("f");
+            t.labels = labels.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            t.repos = repos.iter().map(|r| r.parse().unwrap()).collect();
+            t.factory_commit = Some("abc123".into());
+            store.put_task(&t).unwrap();
+            let got = store.task(t.id).unwrap().unwrap();
+            assert_eq!(got, t);
+            t.id
+        };
+        let plain = put(&[], &[]);
+        let web = put(
+            &[("project", "web"), ("by", "7")],
+            &["github:acme/web", "github:acme/docs"],
+        );
+        let app = put(&[("project", "app")], &["gitlab:acme/App"]);
+        let ids = |filter: TaskFilter| -> Vec<TaskId> { store.tasks(&filter).unwrap().iter().map(|t| t.id).collect() };
+        let labelled = |wanted: &[(&str, Option<&str>)]| {
+            ids(TaskFilter {
+                labels: wanted
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.map(String::from)))
+                    .collect(),
+                ..Default::default()
+            })
+        };
+        assert_eq!(labelled(&[]), [app, web, plain]);
+        assert_eq!(labelled(&[("project", None)]), [app, web]);
+        assert_eq!(labelled(&[("project", Some("web"))]), [web]);
+        assert_eq!(labelled(&[("project", None), ("by", Some("7"))]), [web]);
+        assert_eq!(labelled(&[("project", Some("app")), ("by", Some("7"))]), []);
+        let on = |repo: &str| {
+            ids(TaskFilter {
+                repo: Some(repo.parse().unwrap()),
+                ..Default::default()
+            })
+        };
+        assert_eq!(on("acme/docs"), [web]);
+        assert_eq!(on("Acme/app"), [app], "names match in any letter case");
+        assert_eq!(on("gitlab:acme/app"), [app]);
+        assert_eq!(on("github:acme/app"), []);
+    }
+
+    #[test]
+    fn a_task_costs_what_its_runs_cost() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteStore::open(&dir.path().join("ofr.db"), &dir.path().join("blobs")).unwrap();
+        let t = task("f");
+        store.put_task(&t).unwrap();
+        let mut root = run(t.id, None);
+        store.put_run(&root).unwrap();
+        assert_eq!(
+            store.task(t.id).unwrap().unwrap().cost_usd,
+            None,
+            "nothing reported yet"
+        );
+        root.cost_usd = Some(0.5);
+        store.put_run(&root).unwrap();
+        let mut child = run(t.id, Some(root.id));
+        child.cost_usd = Some(0.25);
+        store.put_run(&child).unwrap();
+        assert_eq!(store.task(t.id).unwrap().unwrap().cost_usd, Some(0.75));
+        assert_eq!(store.tasks(&TaskFilter::default()).unwrap()[0].cost_usd, Some(0.75));
+    }
+
+    /// Tasks from before tasks showed their repositories get the ones they
+    /// were launched with, which ofr kept for recovery.
+    #[test]
+    fn older_tasks_get_their_launch_repositories() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ofr.db");
+        let (with, without) = (TaskId::new(), TaskId::new());
+        {
+            let conn = Connection::open(&path).unwrap();
+            for m in &MIGRATIONS[..7] {
+                conn.execute_batch(m).unwrap();
+            }
+            conn.pragma_update(None, "user_version", 7).unwrap();
+            for (id, recovery) in [
+                (
+                    with,
+                    Some(r#"{"factory":"/f","launchRepos":[{"owner":"acme","name":"app","codeForge":"github"}]}"#),
+                ),
+                (without, None),
+            ] {
+                conn.execute(
+                    "INSERT INTO tasks (id, hex, factory, target, prompt, state, created_at, recovery)
+                     VALUES (?1, ?2, 'f', '{}', 'p', 'SUCCEEDED', '2026-12-01T00:00:00Z', ?3)",
+                    params![id.to_string(), id.0.simple().to_string(), recovery],
+                )
+                .unwrap();
+            }
+        }
+        let store = SqliteStore::open(&path, &dir.path().join("blobs")).unwrap();
+        assert_eq!(
+            store.task(with).unwrap().unwrap().repos,
+            ["github:acme/app".parse().unwrap()]
+        );
+        let bare = store.task(without).unwrap().unwrap();
+        assert!(bare.repos.is_empty() && bare.labels.is_empty());
+    }
+
+    #[test]
+    fn a_submission_is_found_by_its_key_while_its_task_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteStore::open(&dir.path().join("ofr.db"), &dir.path().join("blobs")).unwrap();
+        let t = task("f");
+        // Kept before the task's row, so a crash in between leaves no task twice.
+        store.put_submission("f", "k", t.id, "one").unwrap();
+        assert_eq!(store.submission("f", "k").unwrap(), None);
+        store.put_task(&t).unwrap();
+        assert_eq!(store.submission("f", "k").unwrap(), Some((t.id, "one".into())));
+        assert_eq!(store.submission("g", "k").unwrap(), None);
+        // A key whose task never came to be is taken over.
+        let u = task("f");
+        store.put_submission("f", "lost", TaskId::new(), "x").unwrap();
+        store.put_submission("f", "lost", u.id, "y").unwrap();
+        store.put_task(&u).unwrap();
+        assert_eq!(store.submission("f", "lost").unwrap(), Some((u.id, "y".into())));
     }
 
     fn delivery(key: &str, outcome: ofr_types::DeliveryOutcome) -> DeliveryView {

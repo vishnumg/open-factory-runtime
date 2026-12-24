@@ -268,6 +268,12 @@ the file system:
   and checked as `ofr factory add` checks a factory. Only then are the files
   written in place and the factory reloaded; if the reload fails, they are
   restored. A factory cannot be renamed this way.
+- `POST /v1/validate` with `{"path"}` checks a factory's directory as adding it
+  would, and adds nothing. It returns `valid`, every problem (`diagnostics`, each
+  with `severity`, `file`, `line`, `column`, `rule`, `message` and `help`),
+  `factory.yaml` as parsed (`manifest`, also while the factory has errors) and,
+  once there are none, the resolved factory (`resolved`). On top of `ofr validate`,
+  it checks triggers against ofr's event sources and looks up Slack names.
 - `GET /v1/factories/{f}/files` and `/files/{path}` read the factory's files.
 - `GET /v1/factories/{f}/secrets` lists the secrets as set or missing, never
   their values; see [Secrets](#secrets).
@@ -277,4 +283,5 @@ the file system:
   `factory.yaml`, so a control surface can offer a folder picker for the paths
   that `POST /v1/factories` takes. It returns names only, never file contents.
 
-The directory remains the source of truth. ofr does no git work.
+The directory remains the source of truth. ofr does no git work beyond reading the
+commit the factory is at, shown as its `commit`.

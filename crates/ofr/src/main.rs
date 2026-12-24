@@ -116,6 +116,9 @@ enum Command {
         /// factory's codeForges. OWNER/NAME or FORGE:OWNER/NAME.
         #[arg(long = "repo", value_name = "REPO")]
         repos: Vec<ofr_types::RepoRequest>,
+        /// A name and value of your own to keep with the task and find it by.
+        #[arg(long = "label", value_name = "NAME=VALUE", value_parser = label)]
+        labels: Vec<(String, String)>,
     },
     /// List tasks, newest first: unfinished ones (queued, in progress or
     /// blocked) unless --all.
@@ -126,6 +129,12 @@ enum Command {
         /// Only this factory's tasks, by name.
         #[arg(long)]
         factory: Option<String>,
+        /// Only tasks with this label, whatever its value or with this one.
+        #[arg(long = "label", value_name = "NAME[=VALUE]")]
+        labels: Vec<String>,
+        /// Only tasks that work on this repository. OWNER/NAME or FORGE:OWNER/NAME.
+        #[arg(long, value_name = "REPO")]
+        repo: Option<ofr_types::RepoRequest>,
         /// How many to show.
         #[arg(short = 'n', long, default_value_t = 50)]
         limit: usize,
@@ -359,6 +368,14 @@ enum FactoryCommand {
     Rm { name: String },
 }
 
+/// `NAME=VALUE`, for `--label`.
+fn label(s: &str) -> Result<(String, String), String> {
+    match s.split_once('=') {
+        Some((k, v)) if !k.is_empty() => Ok((k.into(), v.into())),
+        _ => Err(format!("`{s}` is not a label: write NAME=VALUE")),
+    }
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let code = match &cli.command {
@@ -397,6 +414,7 @@ fn main() -> ExitCode {
                         factory,
                         detach,
                         repos,
+                        labels,
                     } => {
                         let args = daemon::RunArgs {
                             prompt: prompt.clone(),
@@ -406,15 +424,27 @@ fn main() -> ExitCode {
                             factory: factory.clone(),
                             detach: *detach,
                             repos: repos.clone(),
+                            labels: labels.clone(),
                         };
                         daemon::run(&ctx, args).await
                     }
                     Command::Ps {
                         all,
                         factory,
+                        labels,
+                        repo,
                         limit,
                         size,
-                    } => daemon::ps(&ctx, *all, factory.as_deref(), *limit, *size).await,
+                    } => {
+                        let query = ofr_client::TaskQuery {
+                            factory: factory.clone(),
+                            labels: labels.clone(),
+                            repo: repo.clone(),
+                            limit: Some(*limit),
+                            ..Default::default()
+                        };
+                        daemon::ps(&ctx, query, *all, *size).await
+                    }
                     Command::Attach { task } => daemon::attach(&ctx, task).await,
                     Command::Cancel { task } => daemon::cancel(&ctx, task).await,
                     Command::Score { task, run, scorer } => {

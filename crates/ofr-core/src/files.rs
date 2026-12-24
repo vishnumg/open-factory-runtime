@@ -12,8 +12,8 @@ use std::path::{Path, PathBuf};
 
 use ofr_ofs::model::AuthSource;
 use ofr_types::{
-    CheckStart, FactoryChanges, FactoryConfig, FactoryFileContent, FactoryFileView, FactoryView, MissingSecret,
-    SecretRole, SecretStatus, StartCheck,
+    CheckStart, DiagnosticSeverity, DiagnosticView, FactoryChanges, FactoryConfig, FactoryFileContent, FactoryFileView,
+    FactoryView, MissingSecret, SecretRole, SecretStatus, StartCheck, Validation,
 };
 use sha2::{Digest, Sha256};
 
@@ -284,6 +284,32 @@ impl Runtime {
         Ok(out)
     }
 
+    /// Check the factory at `path` as adding it would: the spec's rules, then
+    /// ofr's event sources and the names in alias keys. Nothing is added.
+    pub async fn validate(&self, path: &str) -> Result<Validation, RuntimeError> {
+        let root = std::path::absolute(path).map_err(|e| RuntimeError::Invalid(format!("{path}: {e}")))?;
+        let mut report = ofr_ofs::load(&root).map_err(|e| RuntimeError::Invalid(e.to_string()))?;
+        if let Some(f) = &report.factory {
+            let mut own = crate::triggers::check(f);
+            if own.is_empty() {
+                own = self.look_up_aliases(f, true).await.err().unwrap_or_default();
+            }
+            report.diagnostics.extend(own);
+        }
+        let valid = report.errors() == 0;
+        Ok(Validation {
+            valid,
+            resolved: report
+                .factory
+                .filter(|_| valid)
+                .map(|f| serde_json::to_value(f.resolve()))
+                .transpose()
+                .map_err(anyhow::Error::from)?,
+            manifest: report.manifest,
+            diagnostics: report.diagnostics.iter().map(diagnostic_view).collect(),
+        })
+    }
+
     /// The secrets a task with this target and these repositories would miss.
     /// Nothing is started, and no value is returned.
     pub async fn check_start(&self, name: &str, start: &CheckStart) -> Result<StartCheck, RuntimeError> {
@@ -387,6 +413,22 @@ impl Runtime {
             manifest: f.document("factory.yaml").cloned().unwrap_or_default(),
             resolved: serde_json::to_value(f.resolve()).map_err(anyhow::Error::from)?,
         })
+    }
+}
+
+fn diagnostic_view(d: &ofr_ofs::Diagnostic) -> DiagnosticView {
+    DiagnosticView {
+        severity: if d.is_error() {
+            DiagnosticSeverity::Error
+        } else {
+            DiagnosticSeverity::Warning
+        },
+        file: d.file.to_string_lossy().replace('\\', "/"),
+        line: d.line,
+        column: d.column,
+        rule: d.rule.clone(),
+        message: d.message.clone(),
+        help: d.help.clone(),
     }
 }
 

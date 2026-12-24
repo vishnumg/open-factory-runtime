@@ -18,7 +18,7 @@ use hyper_util::rt::TokioIo;
 use ofr_types::{
     Activity, AddFactory, Answer, AutomationView, CheckStart, DeliveryView, ErrorBody, FactoryChanges, FactoryConfig,
     FactoryFileContent, FactoryFileView, FactoryView, FireAutomation, InitFactory, QuestionView, RepoRequest, RunState,
-    SecretStatus, StartCheck, SubmitTask, SystemView, TaskView, VersionView,
+    SecretStatus, StartCheck, SubmitTask, SystemView, TaskView, ValidateFactory, Validation, VersionView,
 };
 use serde::de::DeserializeOwned;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -336,6 +336,12 @@ impl Client {
             }),
         )
         .await
+    }
+
+    /// `POST /v1/validate`: check a factory without adding it.
+    pub async fn validate(&self, path: &str) -> Result<Validation> {
+        let body = ValidateFactory { path: path.into() };
+        self.call(Method::POST, "/v1/validate", Self::json(&body)).await
     }
 
     /// `POST /v1/factories` with `init`: write the starter factory into an

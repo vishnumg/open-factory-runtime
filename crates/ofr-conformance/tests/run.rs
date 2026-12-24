@@ -20,8 +20,8 @@ use futures::StreamExt;
 use ofr_client::{ActivityQuery, Client, TaskQuery};
 use ofr_core::{Adapters, Forge, Harness, Integration, Mount, Runtime, RuntimeConfig};
 use ofr_types::{
-    Activity, ActivityKind, Answer, CheckStart, EndTask, QuestionKind, RunState, SecretRole, SecretSource, SendMessage,
-    SubmitTask, Target, TaskView,
+    Activity, ActivityKind, Answer, CheckStart, DiagnosticSeverity, EndTask, QuestionKind, RunState, SecretRole,
+    SecretSource, SendMessage, SubmitTask, Target, TaskView,
 };
 
 /// The image cases run in. The stub is built on the host, so the image's glibc
@@ -1754,6 +1754,88 @@ async fn a_task_shows_what_it_works_on() {
         Err(ofr_client::Error::Api { status, .. }) => assert_eq!(status, 400),
         x => panic!("a label name with `=` should be 400, got {x:?}"),
     }
+    ofrd.stop().await;
+}
+
+/// `POST /v1/validate` checks a draft factory as adding it would, says where
+/// each problem is, and adds nothing (ofr's API).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_draft_is_checked_without_adding_it() {
+    if !docker_available().await {
+        return;
+    }
+    let ofrd = Ofrd::start(&[]).await;
+    let c = &ofrd.client;
+    let f = basic("", "description: helps");
+    let path = f.path().to_string_lossy().into_owned();
+    let found = |v: &ofr_types::Validation| {
+        v.diagnostics
+            .iter()
+            .map(|d| (d.severity, d.file.clone(), d.rule.clone(), d.line.is_some()))
+            .collect::<Vec<_>>()
+    };
+
+    let good = c.validate(&path).await.unwrap();
+    assert!(good.valid && good.diagnostics.is_empty(), "{good:?}");
+    assert_eq!(good.manifest.unwrap()["name"], "case");
+    let resolved = good.resolved.unwrap();
+    assert_eq!(resolved["workers"]["helper"]["harness"]["model"], "stub-model");
+
+    // A rule of the spec: the files still show, nothing is resolved.
+    std::fs::write(
+        f.path().join("workers/helper/worker.md"),
+        worker("workerRole: foreman", "Another."),
+    )
+    .unwrap();
+    let bad = c.validate(&path).await.unwrap();
+    assert!(!bad.valid && bad.resolved.is_none());
+    assert_eq!(bad.manifest.as_ref().unwrap()["name"], "case");
+    assert_eq!(
+        found(&bad),
+        [(
+            DiagnosticSeverity::Error,
+            "workers/helper/worker.md".to_string(),
+            "§5.2".to_string(),
+            true
+        )],
+        "{bad:?}"
+    );
+    std::fs::write(
+        f.path().join("workers/helper/worker.md"),
+        worker("description: helps", "Helper."),
+    )
+    .unwrap();
+
+    // A rule of ofr's own event catalog, which `ofr validate` does not know.
+    let automation_file = f.path().join("automations/x/automation.md");
+    std::fs::create_dir_all(automation_file.parent().unwrap()).unwrap();
+    std::fs::write(
+        &automation_file,
+        automation("triggers:\n  - provider: github\n    event: nope", "Go."),
+    )
+    .unwrap();
+    let bad = c.validate(&path).await.unwrap();
+    assert!(!bad.valid && bad.resolved.is_none());
+    assert!(
+        found(&bad).contains(&(
+            DiagnosticSeverity::Error,
+            "automations/x/automation.md".to_string(),
+            "§5.4".to_string(),
+            true
+        )),
+        "{bad:?}"
+    );
+
+    // Not YAML: there is no manifest to show.
+    std::fs::write(f.path().join("factory.yaml"), "name: [").unwrap();
+    let bad = c.validate(&path).await.unwrap();
+    assert!(!bad.valid && bad.manifest.is_none());
+
+    match c.validate("/nowhere/at/all").await {
+        Err(ofr_client::Error::Api { status, .. }) => assert_eq!(status, 400),
+        x => panic!("{x:?}"),
+    }
+    assert!(c.factories().await.unwrap().is_empty(), "nothing was added");
     ofrd.stop().await;
 }
 

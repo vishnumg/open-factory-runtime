@@ -298,6 +298,11 @@ impl TaskCtx {
         }
     }
 
+    /// Whether the task tries a factory that is not added.
+    pub fn is_try(&self) -> bool {
+        self.sealed.as_ref().is_some_and(|s| s.is_try)
+    }
+
     /// The commit a repository is pinned to in this trial, if it is.
     fn pin(&self, repo: &ofr_ofs::ResolvedRepo) -> Option<String> {
         let forge = |r: &ofr_ofs::ResolvedRepo| r.code_forge.as_deref().unwrap_or(DEFAULT_FORGE).to_ascii_lowercase();
@@ -422,7 +427,7 @@ pub(crate) struct Inner {
     /// Cancelled when ofrd stops: turns in progress end as ERROR (interrupted).
     pub(crate) interrupt: CancellationToken,
     /// Serializes making factory copies with removing unused ones.
-    copies: Mutex<()>,
+    pub(crate) copies: Mutex<()>,
     /// Serializes submissions that carry a key, so two at once start one task.
     submissions: Mutex<()>,
     /// Serializes changes to factories' files.
@@ -979,6 +984,7 @@ impl Runtime {
             trigger: request.trigger.clone(),
             trial: request.trial.as_ref().map(|t| t.r.clone()),
             sealed: request.sealed.is_some(),
+            is_try: request.sealed.as_ref().is_some_and(|s| s.is_try),
             labels: request.labels.clone(),
             repos: repos_of(loaded, &worker, &request),
             factory_commit: loaded.view.commit.clone(),
@@ -1073,13 +1079,14 @@ impl Runtime {
             })?;
         let view = match self.inner.factories.read().unwrap().get(&task.factory) {
             // Named as it is known here, with the workers of the version it runs.
-            Some(f) => FactoryView {
+            // A try has nothing to do with an added factory of its name.
+            Some(f) if !task.is_try => FactoryView {
                 name: task.factory.clone(),
                 github: f.view.github.clone(),
                 commit: task.factory_commit.clone(),
                 ..view_of(&factory, f.view.path.clone(), f.view.added_at)
             },
-            None => view_of(
+            _ => view_of(
                 &factory,
                 recovery.factory.to_string_lossy().into_owned(),
                 task.created_at,
@@ -3937,6 +3944,8 @@ async fn start_session(
             worker: run.worker.clone(),
             blueprint: ctx.factory.factory.manifest().blueprint.is_some(),
             conversation: ctx.conversation && run.parent.is_none(),
+            // A sealed task's pull requests are on no forge.
+            follows: ctx.sealed.is_none(),
             labels: ctx.judge.clone(),
             place: crate::deliverables::Place {
                 sandbox: sandbox.clone(),

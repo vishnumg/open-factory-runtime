@@ -46,6 +46,8 @@ pub(crate) struct RunControl {
     /// The run is a conversation's foreman, so it gets `end_task` and
     /// `follow_pull_request`.
     pub conversation: bool,
+    /// Whether that foreman can follow pull requests.
+    pub follows: bool,
     /// The run is a scorer's judge (§5.7): its only tool is `submit_score`,
     /// which takes one of these labels.
     pub labels: Option<Vec<String>>,
@@ -568,7 +570,9 @@ impl ServerHandler for RunTools {
         tools.push(deliver_tool());
         if self.control.conversation {
             tools.push(end_task_tool());
-            tools.push(follow_pull_request_tool());
+            if self.control.follows {
+                tools.push(follow_pull_request_tool());
+            }
         }
         Ok(ListToolsResult::with_all_items(tools))
     }
@@ -624,7 +628,7 @@ impl ServerHandler for RunTools {
                     Err(text) => tool_error(text),
                 });
             }
-            "follow_pull_request" if self.control.conversation => {
+            "follow_pull_request" if self.control.conversation && self.control.follows => {
                 let Some(url) = args.get("url").and_then(Value::as_str) else {
                     return Ok(tool_error("follow_pull_request needs a `url` string"));
                 };

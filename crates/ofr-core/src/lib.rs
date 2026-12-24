@@ -53,6 +53,7 @@ mod scoring;
 mod sealed;
 mod secrets;
 pub mod telemetry;
+mod tries;
 pub mod triggers;
 
 pub use adapters::*;

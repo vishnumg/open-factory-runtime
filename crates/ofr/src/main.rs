@@ -124,6 +124,28 @@ enum Command {
         #[arg(long, value_name = "USD")]
         limit: Option<f64>,
     },
+    /// Do one task with a factory without adding it, such as a draft. The task
+    /// is sealed: it works on private copies, and nothing it does reaches a
+    /// code forge. Streams the task's activity, as `ofr run` does.
+    Try {
+        /// The factory directory.
+        dir: PathBuf,
+        /// What to do.
+        prompt: String,
+        /// The repository to work on, as a private copy. OWNER/NAME or FORGE:OWNER/NAME.
+        #[arg(long, value_name = "REPO")]
+        repo: Option<ofr_types::RepoRequest>,
+        /// A secret of the factory's that this try may have, beside the
+        /// harness's login. It is used for real.
+        #[arg(long = "secret", value_name = "NAME")]
+        secrets: Vec<String>,
+        /// What the try may spend before it asks you. Default: $10.
+        #[arg(long, value_name = "USD")]
+        limit: Option<f64>,
+        /// Print the task id and return at once.
+        #[arg(short, long)]
+        detach: bool,
+    },
     /// List tasks, newest first: unfinished ones (queued, in progress or
     /// blocked) unless --all.
     Ps {
@@ -139,6 +161,9 @@ enum Command {
         /// Only tasks that work on this repository. OWNER/NAME or FORGE:OWNER/NAME.
         #[arg(long, value_name = "REPO")]
         repo: Option<ofr_types::RepoRequest>,
+        /// The tries (`ofr try`) in place of tasks.
+        #[arg(long)]
+        tries: bool,
         /// How many to show.
         #[arg(short = 'n', long, default_value_t = 50)]
         limit: usize,
@@ -583,11 +608,30 @@ fn main() -> ExitCode {
                         };
                         daemon::run(&ctx, args).await
                     }
+                    Command::Try {
+                        dir,
+                        prompt,
+                        repo,
+                        secrets,
+                        limit,
+                        detach,
+                    } => {
+                        let dir = std::path::absolute(dir).unwrap_or_else(|_| dir.clone());
+                        let request = ofr_types::TryFactory {
+                            path: dir.to_string_lossy().into_owned(),
+                            prompt: prompt.clone(),
+                            repo: repo.clone(),
+                            secrets: secrets.clone(),
+                            limit_usd: *limit,
+                        };
+                        daemon::try_factory(&ctx, &request, *detach).await
+                    }
                     Command::Ps {
                         all,
                         factory,
                         labels,
                         repo,
+                        tries,
                         limit,
                         size,
                     } => {
@@ -596,6 +640,7 @@ fn main() -> ExitCode {
                             labels: labels.clone(),
                             repo: repo.clone(),
                             limit: Some(*limit),
+                            tries: *tries,
                             ..Default::default()
                         };
                         daemon::ps(&ctx, query, *all, *size).await

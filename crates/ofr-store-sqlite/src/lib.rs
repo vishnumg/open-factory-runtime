@@ -186,6 +186,9 @@ CREATE TABLE rounds (
 );
 CREATE INDEX rounds_by_factory ON rounds (factory);
 "#,
+    r#"
+ALTER TABLE tasks ADD COLUMN try INTEGER NOT NULL DEFAULT 0;
+"#,
 ];
 
 /// Deliveries kept per factory and source; older ones are dropped (ofr's choice).
@@ -293,6 +296,7 @@ fn task_from_row(r: &Row<'_>) -> rusqlite::Result<TaskView> {
             .map(|t| serde_json::from_str(&t).map_err(|e| conv_err(e.to_string())))
             .transpose()?,
         sealed: r.get("sealed")?,
+        is_try: r.get("try")?,
         labels: json_column(r, "labels")?,
         repos: json_column(r, "repos")?,
         factory_commit: r.get("factory_commit")?,
@@ -396,8 +400,8 @@ impl Store for SqliteStore {
 
     fn put_task(&self, t: &TaskView) -> anyhow::Result<()> {
         self.conn.lock().unwrap().execute(
-            "INSERT INTO tasks (id, hex, factory, target, prompt, state, created_at, finished_at, stage, stage_display, trigger, trial, labels, repos, factory_commit, limit_usd, sealed)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+            "INSERT INTO tasks (id, hex, factory, target, prompt, state, created_at, finished_at, stage, stage_display, trigger, trial, labels, repos, factory_commit, limit_usd, sealed, try)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
              ON CONFLICT (id) DO UPDATE SET state = excluded.state, finished_at = excluded.finished_at,
                 stage = excluded.stage, stage_display = excluded.stage_display",
             params![
@@ -418,6 +422,7 @@ impl Store for SqliteStore {
                 t.factory_commit,
                 t.limit_usd,
                 t.sealed,
+                t.is_try,
             ],
         )?;
         Ok(())
@@ -446,7 +451,7 @@ impl Store for SqliteStore {
         let spent = self.conn.lock().unwrap().query_row(
             "SELECT TOTAL(r.cost_usd) FROM tasks t JOIN runs r ON r.task = t.id
              WHERE t.factory = ?1 AND (r.finished_at IS NULL OR r.finished_at >= ?2)
-                AND json_extract(t.trial, '$.round') IS NULL",
+                AND json_extract(t.trial, '$.round') IS NULL AND t.try = 0",
             params![factory, since],
             |r| r.get(0),
         )?;
@@ -626,6 +631,7 @@ impl Store for SqliteStore {
                    SELECT 1 FROM json_each(tasks.repos) AS r
                    WHERE lower(r.value ->> 'owner') = lower(?6) AND lower(r.value ->> 'name') = lower(?7)
                      AND (?8 IS NULL OR lower(r.value ->> 'codeForge') = lower(?8))))
+               AND try = ?9
              ORDER BY rowid DESC LIMIT ?4",
         )?;
         let mut tasks = stmt
@@ -639,6 +645,7 @@ impl Store for SqliteStore {
                     filter.repo.as_ref().map(|r| &r.owner),
                     filter.repo.as_ref().map(|r| &r.name),
                     filter.repo.as_ref().and_then(|r| r.code_forge.as_ref()),
+                    filter.tries,
                 ],
                 task_from_row,
             )?
@@ -924,7 +931,8 @@ impl Store for SqliteStore {
             .transpose()?;
         let mut stmt = conn.prepare(
             "SELECT body FROM scores
-             WHERE (?1 IS NULL OR factory = ?1) AND (?2 IS NULL OR task = ?2) AND (?3 IS NULL OR scorer = ?3)
+             WHERE (?1 IS NULL OR factory = ?1 AND task NOT IN (SELECT id FROM tasks WHERE try = 1))
+               AND (?2 IS NULL OR task = ?2) AND (?3 IS NULL OR scorer = ?3)
                AND (?4 IS NULL OR status = ?4) AND (?5 = 0 OR passed = 0)
              ORDER BY created_at DESC, rowid DESC LIMIT ?6",
         )?;
@@ -1025,6 +1033,7 @@ mod tests {
             }),
             trial: None,
             sealed: false,
+            is_try: false,
             labels: Default::default(),
             repos: vec![],
             factory_commit: None,
@@ -1295,6 +1304,33 @@ mod tests {
         }
         assert_eq!(store.spent("f", june).unwrap(), 6.0);
         assert_eq!(store.spent("nobody", june).unwrap(), 0.0);
+    }
+
+    #[test]
+    fn a_try_is_apart_from_the_factory_of_the_same_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteStore::in_memory(dir.path()).unwrap();
+        let mut made = vec![];
+        for (is_try, cost) in [(false, 1.0), (true, 2.0)] {
+            let t = TaskView { is_try, ..task("f") };
+            store.put_task(&t).unwrap();
+            assert_eq!(store.task(t.id).unwrap().unwrap().is_try, is_try);
+            let mut r = run(t.id, None);
+            r.cost_usd = Some(cost);
+            store.put_run(&r).unwrap();
+            made.push(t.id);
+        }
+        let ids = |tries| -> Vec<TaskId> {
+            let filter = TaskFilter {
+                factory: Some("f".into()),
+                tries,
+                ..Default::default()
+            };
+            store.tasks(&filter).unwrap().iter().map(|t| t.id).collect()
+        };
+        assert_eq!(ids(false), [made[0]]);
+        assert_eq!(ids(true), [made[1]]);
+        assert_eq!(store.spent("f", Timestamp::UNIX_EPOCH).unwrap(), 1.0);
     }
 
     #[test]

@@ -6,7 +6,7 @@ command talks to the `ofrd` daemon.
 
 - [Global options](#global-options)
 - [Authoring](#authoring): `init`, `validate`, `config`
-- [Tasks](#tasks): `run`, `ps`, `attach`, `answer`, `say`, `end`, `deliverables`, `cancel`
+- [Tasks](#tasks): `run`, `try`, `ps`, `attach`, `answer`, `say`, `end`, `deliverables`, `cancel`
 - [Factories](#factories): `factory add`, `factory ls`, `factory new`, `factory limits`, `factory tests`, `factory rounds`, `factory update`, `factory rm`
 - [Secrets](#secrets): `secret ls`, `secret set`, `secret rm`
 - [Automations](#automations): `automation ls`, `automation fire`, `automation pause`, `automation resume`, `missed`, `deliveries`
@@ -98,12 +98,24 @@ forge the factory does not list is refused.
 
 See [Running tasks](running-tasks.md) for blueprints, gates and conversations.
 
-### `ofr ps [-a] [--factory NAME] [--label NAME[=VALUE]] [--repo REPO] [-n N] [-s]`
+### `ofr try DIR PROMPT [OPTIONS]`
+
+Does one task with the factory in `DIR` without adding it, and follows it. See
+[Trying a factory](running-tasks.md#trying-a-factory).
+
+| Option | Description |
+| --- | --- |
+| `--repo REPO` | The repository to work on, as a private copy: `OWNER/NAME` or `FORGE:OWNER/NAME`. |
+| `--secret NAME` | A secret of the factory's that this try may have. Can be repeated. |
+| `--limit USD` | What the try may spend before it asks you. Default: $10. |
+| `-d`, `--detach` | Print the task id and return at once. |
+
+### `ofr ps [-a] [--factory NAME] [--label NAME[=VALUE]] [--repo REPO] [--tries] [-n N] [-s]`
 
 Lists unfinished tasks (queued, in progress or blocked), newest first. `-a` lists
 every task, `--factory` limits the list to one factory, `--label` (repeatable) to
 tasks with a label, `--repo` to tasks that work on a repository, and `-n` sets how
-many to show (default 50). `-s` (`--size`) adds the disk each task's sandboxes hold and
+many to show (default 50). `--tries` lists tries in place of tasks. `-s` (`--size`) adds the disk each task's sandboxes hold and
 whether they are awake or asleep, then a total, like `docker ps --size`; it is
 slower because Docker measures every sandbox.
 

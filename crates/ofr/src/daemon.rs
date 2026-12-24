@@ -191,6 +191,18 @@ pub async fn run(ctx: &Ctx, args: RunArgs) -> u8 {
     started(ctx, &client, &task, args.detach).await
 }
 
+/// `ofr try`
+pub async fn try_factory(ctx: &Ctx, request: &ofr_types::TryFactory, detach: bool) -> u8 {
+    let client = match connect(ctx).await {
+        Ok(c) => c,
+        Err(e) => return ctx.fail(&e),
+    };
+    match client.try_factory(request).await {
+        Ok(task) => started(ctx, &client, &task, detach).await,
+        Err(e) => ctx.api_fail(&e),
+    }
+}
+
 /// After a task starts: print its id when detached, else follow it.
 async fn started(ctx: &Ctx, client: &Client, task: &TaskView, detach: bool) -> u8 {
     if detach {
@@ -1845,6 +1857,7 @@ mod tests {
             trigger: None,
             trial: None,
             sealed: false,
+            is_try: false,
             labels: Default::default(),
             repos: vec![],
             factory_commit: None,

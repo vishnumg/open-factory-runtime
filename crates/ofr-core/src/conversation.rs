@@ -304,6 +304,7 @@ impl Runtime {
             q.gate.as_deref(),
             Answer {
                 answer: answer.to_string(),
+                choice: None,
                 by: Some(by),
             },
         ) {

@@ -132,6 +132,22 @@ ofr answer 3f9c0a1b2d4e "approved"
 Add `--stage` and `--gate` when several gates are open. The answer records who
 gave it: your user name, or `--by NAME`, such as `--by "claude for vishnu"`.
 
+A gate can name the answers a person chooses from, with ofr's extension
+`x-answers`:
+
+```yaml
+gates:
+  approval:
+    prompt: Read the pull request and the review.
+    outputs: "'approved' to hand off, or 'changes' with what to change"
+    x-answers: [approved, changes]
+```
+
+A program such as a web UI then shows a button for each. It answers with
+`POST /v1/tasks/{id}/questions/{question}` and `{"choice": "changes", "answer":
+"an optional comment", "by": "NAME"}`; the agent reads the choice, then the comment.
+Free text without a `choice` still answers any gate.
+
 A task waiting for an answer sleeps like an idle conversation: after
 `conversation_sleep_minutes` (default 30) with no output from an agent, its
 sandboxes stop, the blueprint's driver included, and keep their files. The

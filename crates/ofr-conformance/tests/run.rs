@@ -2126,6 +2126,7 @@ fn is_question(a: &Activity) -> bool {
 fn answer(text: &str) -> Answer {
     Answer {
         answer: text.into(),
+        choice: None,
         by: Some("tester".into()),
     }
 }
@@ -2793,6 +2794,94 @@ async fn a_case_leaves_no_containers_behind() {
         }
         assert_eq!(labelled_leftovers(&data).await, (0, 0), "stopped: {stopped}");
     }
+}
+
+/// A gate that names its answers in `x-answers` (ofr's extension) offers them
+/// as choices, each with an optional comment; free text still works.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_gate_offers_the_answers_it_names() {
+    if !docker_available().await {
+        return;
+    }
+    let ofrd = Ofrd::start(&[]).await;
+    let c = &ofrd.client;
+    let f = with_blueprint(
+        "  worker: foreman
+  start:
+    to: review
+  stages:
+    review:
+      worker: rev
+      prompt: |
+        gate: approval | look
+      gates:
+        approval:
+          prompt: Approve?
+          outputs: \"'approved', or 'changes'\"
+          x-answers: [approved, changes]
+      to: end
+",
+        &["rev"],
+    );
+    let start = "finish: review | | look";
+    let task = submit_to(c, f.path(), Target::default(), start).await;
+    let id = task.id.to_string();
+    let seen = until(c, &task, 0, is_question).await;
+    let Some(ActivityKind::GateOpened { answers, question, .. }) = seen.last().map(|a| &a.kind) else {
+        unreachable!()
+    };
+    assert_eq!(**answers, ["approved", "changes"]);
+    let question = *question;
+    let open = c.task(&id).await.unwrap().questions[0].clone();
+    assert_eq!(open.answers, ["approved", "changes"]);
+    assert_eq!(open.choice, None);
+
+    let choose = |choice: &str, comment: &str| Answer {
+        answer: comment.into(),
+        choice: Some(choice.into()),
+        by: None,
+    };
+    let status = |r: Result<ofr_types::QuestionView, ofr_client::Error>| match r {
+        Err(ofr_client::Error::Api { status, .. }) => status.as_u16(),
+        x => panic!("{x:?}"),
+    };
+    assert_eq!(
+        status(c.answer_question(&id, question, &choose("maybe", "")).await),
+        400
+    );
+    let nobody = ofr_types::QuestionId::new();
+    assert_eq!(
+        status(c.answer_question(&id, nobody, &choose("approved", "")).await),
+        404
+    );
+
+    let q = c
+        .answer_question(&id, question, &choose("changes", "gate: approval | again"))
+        .await
+        .unwrap();
+    assert_eq!(q.choice.as_deref(), Some("changes"));
+    assert_eq!(q.answer.as_deref(), Some("changes\n\ngate: approval | again"));
+    assert_eq!(
+        status(c.answer_question(&id, question, &choose("approved", "")).await),
+        409
+    );
+
+    // The agent read the comment as a script and opened the gate again.
+    let after = seen.last().unwrap().seq;
+    let seen = until(c, &task, after, is_question).await;
+    assert!(
+        seen.iter().any(|a| matches!(&a.kind,
+            ActivityKind::Answered { choice: Some(choice), .. } if choice == "changes")),
+        "{seen:#?}"
+    );
+    // A plain reply that is one of the answers, as from Slack, chooses it too.
+    let q = c
+        .answer_gate(&id, "review", "approval", &answer(" Approved "))
+        .await
+        .unwrap();
+    assert_eq!(q.choice.as_deref(), Some("approved"));
+    c.cancel(&id).await.unwrap();
+    ofrd.stop().await;
 }
 
 /// Restart recovery (ofr's choice; the spec is silent): a task waiting at a

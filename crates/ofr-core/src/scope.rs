@@ -361,8 +361,12 @@ async fn gates_asked(
         .into_iter()
         .map(|(name, note)| {
             let g = gates.iter().find(|(n, _)| *n == name).map(|(_, g)| g.clone());
+            let answers = g.as_ref().and_then(|g| g.answers().ok()).unwrap_or_default();
             let (prompt, outputs) = g.map(|g| (g.prompt, Some(g.outputs))).unwrap_or_default();
-            question(ctx, live, stage, Some(name), prompt, outputs, note)
+            QuestionView {
+                answers,
+                ..question(ctx, live, stage, Some(name), prompt, outputs, note)
+            }
         })
         .collect();
     let answers = ask(inner, ctx, live, questions).await?;
@@ -400,7 +404,9 @@ fn question(
         outputs,
         note,
         opened_at: Timestamp::now(),
+        answers: vec![],
         answer: None,
+        choice: None,
         answered_by: None,
         answered_at: None,
     }

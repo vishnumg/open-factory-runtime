@@ -622,6 +622,7 @@ mod tests {
             when: when.map(String::from),
             prompt: "ok?".into(),
             outputs: "'yes'".into(),
+            x_answers: None,
         }
     }
 

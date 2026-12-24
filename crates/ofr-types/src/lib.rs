@@ -1139,9 +1139,17 @@ pub struct QuestionView {
     /// What the agent added when it opened the gate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// The answers to choose from, such as one button each. Empty when the
+    /// question takes free text only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub answers: Vec<String>,
     pub opened_at: Timestamp,
+    /// The answer as the agent reads it: free text, or the choice with any comment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answer: Option<String>,
+    /// Which of `answers` was chosen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub choice: Option<String>,
     /// Who answered, as the caller named themselves.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answered_by: Option<String>,
@@ -1155,12 +1163,18 @@ impl QuestionView {
     }
 }
 
+/// `POST /v1/tasks/{id}/questions/{question}`,
 /// `POST /v1/tasks/{id}/gates/{stage}/{gate}` and
 /// `POST /v1/tasks/{id}/stages/{stage}/decision`: a person's answer.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Answer {
+    /// Free text, or with a `choice` an optional comment on it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub answer: String,
+    /// One of the question's `answers`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub choice: Option<String>,
     /// Who is answering. The control socket is owner-only, so this is a label.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub by: Option<String>,
@@ -1324,6 +1338,9 @@ pub enum ActivityKind {
         outputs: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         note: Option<String>,
+        /// The answers to choose from, when the gate names them.
+        #[serde(default, skip_serializing_if = "<[_]>::is_empty")]
+        answers: Box<[String]>,
     },
     /// No edge's condition held, so the run asks a person; it is BLOCKED until answered.
     DecisionAsked {
@@ -1338,6 +1355,8 @@ pub enum ActivityKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         gate: Option<String>,
         answer: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        choice: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         by: Option<String>,
     },

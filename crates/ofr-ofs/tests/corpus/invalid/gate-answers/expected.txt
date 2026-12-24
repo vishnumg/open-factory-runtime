@@ -1,0 +1,4 @@
+factory.yaml:16:39: error[x-answers]: `x-answers` of gate `text` must be a list of different, non-empty texts, such as [approved, changes]
+factory.yaml:17:40: error[x-answers]: `x-answers` of gate `empty` must be a list of different, non-empty texts, such as [approved, changes]
+factory.yaml:18:40: error[x-answers]: `x-answers` of gate `blank` must be a list of different, non-empty texts, such as [approved, changes]
+factory.yaml:19:40: error[x-answers]: `x-answers` of gate `twice` must be a list of different, non-empty texts, such as [approved, changes]

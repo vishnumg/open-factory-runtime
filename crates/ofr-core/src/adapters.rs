@@ -202,11 +202,15 @@ impl Default for TaskFilter {
 pub struct ActivityFilter {
     pub factory: Option<String>,
     pub task: Option<TaskId>,
+    /// Only these kinds, by the name in `kind`. Empty means every kind.
+    pub kinds: Vec<String>,
 }
 
 impl ActivityFilter {
     pub fn matches(&self, a: &Activity) -> bool {
-        self.factory.as_ref().is_none_or(|f| *f == a.factory) && self.task.is_none_or(|t| t == a.task)
+        self.factory.as_ref().is_none_or(|f| *f == a.factory)
+            && self.task.is_none_or(|t| t == a.task)
+            && (self.kinds.is_empty() || self.kinds.contains(&a.kind.name()))
     }
 }
 

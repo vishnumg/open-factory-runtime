@@ -142,6 +142,8 @@ pub struct ActivityQuery {
     pub factory: Option<String>,
     pub task: Option<String>,
     pub after: Option<u64>,
+    /// Only these kinds, such as `run_state`. Empty means every kind.
+    pub kinds: Vec<String>,
 }
 
 /// Which tasks to list. Empty `states` means every state.
@@ -796,6 +798,9 @@ impl Client {
         }
         if let Some(a) = q.after {
             params.push(format!("after={a}"));
+        }
+        if !q.kinds.is_empty() {
+            params.push(format!("kinds={}", encode(&q.kinds.join(","))));
         }
         let path = if params.is_empty() {
             "/v1/activity".to_string()

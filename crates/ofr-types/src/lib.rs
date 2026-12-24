@@ -2006,6 +2006,24 @@ pub enum ActivityKind {
     },
 }
 
+impl ActivityKind {
+    /// Its name in `kind`, such as `run_state`.
+    pub fn name(&self) -> String {
+        let v = serde_json::to_value(self).unwrap_or_default();
+        v["kind"].as_str().unwrap_or_default().into()
+    }
+
+    /// Whether a kind has this name. The error lists those that exist.
+    pub fn check_name(name: &str) -> Result<(), String> {
+        let read = serde_json::from_value::<Self>(serde_json::json!({"kind": name}));
+        match read.map_err(|e| e.to_string()) {
+            Err(e) if e.starts_with("unknown variant") => Err(format!("no such kind of activity: {e}")),
+            // The name is known, though its fields are missing.
+            _ => Ok(()),
+        }
+    }
+}
+
 /// `GET /v1/version`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

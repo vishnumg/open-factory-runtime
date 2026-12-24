@@ -50,13 +50,14 @@ factory's directory is in no Git checkout, or its files differ from the commit.
 ## What a run needs
 
 - **Docker** on the host running `ofrd`.
-- **The `claude` binary.** It is mounted read-only into the sandbox, so the image
-  needs no installation. Set `claude_path` in [ofrd.toml](ofrd.md) if it is not
-  on `PATH`.
-- **Claude credentials** as a [secret](ofrd.md#secrets): `CLAUDE_CODE_OAUTH_TOKEN`
-  (created with `claude setup-token`) or `ANTHROPIC_API_KEY`, unless the
-  harness's `auth` names a secret.
-  Your own `~/.claude` login is never copied into a sandbox.
+- **The harness's agent**, by default the `claude` binary. It is mounted read-only
+  into the sandbox, so the image needs no installation. Set its path in
+  [ofrd.toml](ofrd.md#harnesses) if it is not on `PATH`.
+- **The agent's credentials** as a [secret](ofrd.md#secrets), unless
+  the harness's `auth` names a secret. For Claude: `CLAUDE_CODE_OAUTH_TOKEN`
+  (created with `claude setup-token`) or `ANTHROPIC_API_KEY`. For other agents,
+  see [Harnesses](harnesses.md). Your own login, such as `~/.claude`, is never
+  copied into a sandbox.
 - **Secrets** the factory declares, set with `ofr secret set`, in `ofrd`'s
   environment or in Infisical ([Secrets](ofrd.md#secrets)).
 - **git** in the runner image, when the run spec lists repositories.
@@ -266,6 +267,10 @@ ends. So Claude Code is also told what is left (`--max-budget-usd`) and stops by
 itself in the middle of a turn. A task can still go past its limit: by one reply of
 the model, and more when several of its runs, or several tasks, work at the same
 time, since each is told the same rest.
+
+Other [harnesses](harnesses.md) take no budget, so with them a task stops only
+between turns. pi and some ACP agents say what a session costs. Codex, Gemini CLI and
+UHP servers do not, so what they spend does not count toward either limit.
 
 A run started with `spawn_worker` ends at the limit without asking, and so do
 benchmark trials and judges. A new limit for tasks applies to those started after

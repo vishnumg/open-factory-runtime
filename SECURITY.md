@@ -73,7 +73,7 @@ eliminate it.
   agent runs as a non-root `agent` user, with passwordless sudo inside the
   container when the image provides sudo, so it can still install tools.
 - The Docker socket is never mounted into a container.
-- The `claude` binary is mounted read-only.
+- The agent, such as the `claude` binary, is mounted read-only.
 - Each container receives the runner's CPU and memory limits (§5.5).
 - A runner's registry credential is used by `ofrd` to pull its image and never
   enters the sandbox. An image already on the host is not pulled again, so every

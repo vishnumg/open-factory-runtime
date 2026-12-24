@@ -3313,14 +3313,14 @@ async fn creds(inner: &Arc<Inner>, ctx: &Arc<TaskCtx>, run: &RunView, spec: &Run
             // key everyone uses, which claude would prefer.
             let mut login = inner
                 .secrets
-                .of_one_level(ctx.reads(), harness.login_secrets())
+                .of_one_level(ctx.reads(), &harness.login_secrets(&spec.harness))
                 .await
                 .map_err(|e| unreadable(&e.name, e.why))?;
             for n in harness.login_settings() {
-                let value = inner.secrets.get(ctx.reads(), n).await;
-                let value = value.map_err(|e| unreadable(n, e))?;
+                let value = inner.secrets.get(ctx.reads(), &n).await;
+                let value = value.map_err(|e| unreadable(&n, e))?;
                 if let Some(v) = value {
-                    login.push((n.to_string(), v));
+                    login.push((n, v));
                 }
             }
             ctx.secret_values
@@ -3366,7 +3366,7 @@ fn sandbox_network(inner: &Arc<Inner>, ctx: &Arc<TaskCtx>, run: &RunView, spec: 
             host_services,
         };
     };
-    let mut platform = c.harness.hosts(&c.auth);
+    let mut platform = c.harness.hosts(&spec.harness, &c.auth);
     if let Some(p) = &spec.cloud_providers {
         platform.extend(crate::identity::run_identity(p, &run.id.short()).hosts);
     }

@@ -241,22 +241,19 @@ impl Runtime {
         let mut wanted: Vec<(String, SecretRole)> =
             m.secrets.iter().map(|s| (s.clone(), SecretRole::Declared)).collect();
         let resolved = loaded.factory.resolve();
-        let mut harnesses: Vec<&str> = resolved
+        let mut logins: Vec<String> = resolved
             .workers
             .values()
             .chain(resolved.stages.values())
-            .filter(|s| s.harness.auth.as_ref().is_none_or(|a| a.source != AuthSource::Secret))
-            .map(|s| s.harness.kind.as_str())
+            .map(|s| &s.harness)
+            .filter(|h| h.auth.as_ref().is_none_or(|a| a.source != AuthSource::Secret))
+            .filter_map(|h| Some(a.harnesses.get(&h.kind)?.login_secrets(h)))
+            .flatten()
             .collect();
-        harnesses.sort();
-        harnesses.dedup();
-        for h in harnesses.iter().filter_map(|k| a.harnesses.get(*k)) {
-            wanted.extend(
-                h.login_secrets()
-                    .iter()
-                    .map(|n| (n.to_string(), SecretRole::HarnessLogin)),
-            );
-        }
+        // Workers share logins: each is listed once, in its harness's order.
+        let mut seen = std::collections::HashSet::new();
+        logins.retain(|n| seen.insert(n.clone()));
+        wanted.extend(logins.into_iter().map(|n| (n, SecretRole::HarnessLogin)));
         for r in &m.repositories {
             let forge = r.code_forge.as_deref().unwrap_or(DEFAULT_FORGE).to_ascii_lowercase();
             if let Some(t) = a.forges.get(&forge).and_then(|f| f.token_secret()) {
@@ -370,7 +367,7 @@ impl Runtime {
                 _ => a
                     .harnesses
                     .get(&spec.harness.kind)
-                    .map(|h| h.login_secrets().iter().map(|n| n.to_string()).collect())
+                    .map(|h| h.login_secrets(&spec.harness))
                     .unwrap_or_default(),
             };
             if !login.is_empty() {

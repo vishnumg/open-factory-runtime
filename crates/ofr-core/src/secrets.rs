@@ -168,7 +168,7 @@ impl SecretValues {
 
     /// Those of `names` that have a value at the narrowest level any of them
     /// has one: a harness's logins, of which it may prefer the wider one.
-    pub async fn of_one_level(&self, by: ReadFor<'_>, names: &[&str]) -> Result<Vec<(String, String)>, Unreadable> {
+    pub async fn of_one_level(&self, by: ReadFor<'_>, names: &[String]) -> Result<Vec<(String, String)>, Unreadable> {
         let mut found = vec![];
         for name in names {
             let one = self.find(by, name).await.map_err(|why| Unreadable {

@@ -252,10 +252,13 @@ async fn runtime(
             store: Arc::new(store),
             secrets: Arc::new(secrets),
             runner: Arc::new(runner),
-            harnesses: HashMap::from([(
-                ofr_harness_claude_cli::HARNESS_TYPE.to_string(),
-                Arc::new(claude) as Arc<dyn Harness>,
-            )]),
+            harnesses: other_harnesses()
+                .into_iter()
+                .chain([(
+                    ofr_harness_claude_cli::HARNESS_TYPE.to_string(),
+                    Arc::new(claude) as Arc<dyn Harness>,
+                )])
+                .collect(),
             forges: HashMap::from([("stub".to_string(), Arc::new(StubForge) as Arc<dyn Forge>)]),
             integrations: HashMap::from([(
                 "slack".to_string(),
@@ -266,6 +269,44 @@ async fn runtime(
     )
     .await
     .unwrap()
+}
+
+/// The harnesses other than Claude Code, each running the stand-in that speaks
+/// its protocol.
+fn other_harnesses() -> HashMap<String, Arc<dyn Harness>> {
+    use ofr_harness_kit::configured::Configured;
+    let stub = PathBuf::from(env!("CARGO_BIN_EXE_stub-agent"));
+    let agent = |kind: &str, args: &[&str]| Configured {
+        kind: kind.into(),
+        command: std::iter::once(stub.to_str().unwrap())
+            .chain(args.iter().copied())
+            .map(String::from)
+            .collect(),
+        mounts: vec![stub.clone()],
+        login_secrets: vec!["STUB_AGENT_KEY".into()],
+        hosts: vec![],
+        env: Default::default(),
+    };
+    let acp = ofr_harness_acp::AcpAgent {
+        agent: agent("stub-acp", &["acp"]),
+        auth_method: None,
+    };
+    let uhp = ofr_harness_uhp::UhpServer {
+        agent: agent("stub-uhp", &["uhp", "8765"]),
+        port: 8765,
+        base: Some("stub".into()),
+        token_env: Some("STUB_UHP_KEY".into()),
+    };
+    let codex = ofr_harness_codex::Codex::find(Some(&stub)).unwrap();
+    let gemini = ofr_harness_gemini::Gemini::find(Some(&stub), None).unwrap();
+    let pi = ofr_harness_pi::Pi::find(Some(&stub), None).unwrap();
+    HashMap::from([
+        ("codex".into(), Arc::new(codex) as Arc<dyn Harness>),
+        ("gemini".into(), Arc::new(gemini) as _),
+        ("pi".into(), Arc::new(pi) as _),
+        ("stub-acp".into(), Arc::new(ofr_harness_acp::Acp::new(acp)) as _),
+        ("stub-uhp".into(), Arc::new(ofr_harness_uhp::Uhp::new(uhp)) as _),
+    ])
 }
 
 /// A stand-in for Slack's Web API: a workspace with channels `#ofr` (C_OFR)
@@ -7160,4 +7201,151 @@ async fn a_task_suite_runs_whole_tasks_and_cancels() {
     let (code, _) = status(c.cancel_benchmark(&started.id.to_string()).await.unwrap_err());
     assert_eq!(code, 409);
     ofrd.stop().await;
+}
+
+/// A login for each stand-in harness.
+const AGENT_LOGIN: &[(&str, &str)] = &[
+    ("CLAUDE_CODE_OAUTH_TOKEN", "stub-login"),
+    ("OPENAI_API_KEY", "stub-openai"),
+    ("GEMINI_API_KEY", "stub-gemini"),
+    ("ANTHROPIC_API_KEY", "stub-anthropic"),
+    ("STUB_AGENT_KEY", "stub-agent-key"),
+];
+
+/// A run is the same whatever `harness.type` runs it (§5.1 leaves the types to
+/// the runtime): the agent gets the worker's instructions and settings, its
+/// messages and tool calls are the run's activity, it reaches ofr's own tools
+/// under a network policy, each message is a turn of one session, and the
+/// session goes on after ofrd restarts. `harness` is the worker's `harness`
+/// block; `shows` are messages the agent writes about what it was given.
+async fn a_harness_works(harness: &str, shows: &[&str]) {
+    if !docker_available().await {
+        return;
+    }
+    let f = factory(&[
+        ("factory.yaml", manifest("networkPolicy: {}\n")),
+        ("runners/box.yaml", runner("")),
+        (
+            "workers/foreman/worker.md",
+            worker(
+                &format!("workerRole: foreman\nharness: {harness}"),
+                "You are the foreman.",
+            ),
+        ),
+        (
+            "workers/helper/worker.md",
+            worker(
+                &format!("description: helps\nharness: {harness}"),
+                "You are the helper.",
+            ),
+        ),
+    ]);
+    let ofrd = Ofrd::start_with_login(&[], AGENT_LOGIN).await;
+    let task = submit(
+        &ofrd.client,
+        f.path(),
+        None,
+        "settings\nsay: hello\nspawn: helper: say: from the helper\nsay: spawned",
+    )
+    .await;
+    let id = task.id.to_string();
+    let seen = next_turn(&ofrd.client, &task, 0).await;
+    let said = messages(&seen);
+    for text in shows.iter().chain(&["hello", "from the helper", "spawned"]) {
+        assert!(said.iter().any(|m| m.contains(text)), "no {text:?} in {seen:#?}");
+    }
+    assert!(
+        said.iter()
+            .any(|m| m.starts_with("instructions: ") && m.contains("You are the foreman.")),
+        "{seen:#?}"
+    );
+    // Each message is whole, and nobody else's is shown.
+    assert_eq!(said.iter().filter(|m| *m == "hello").count(), 1, "{said:#?}");
+    assert!(!said.iter().any(|m| m.contains("subagent's own")), "{said:#?}");
+    let (mut call, mut result) = (None, None);
+    for a in &seen {
+        match &a.kind {
+            ActivityKind::ToolCall { id, name, .. } if name.contains("spawn_worker") => call = Some(id.clone()),
+            ActivityKind::ToolResult { id, is_error, .. } if Some(id) == call.as_ref() => result = Some(*is_error),
+            _ => {}
+        }
+    }
+    assert_eq!(result, Some(false), "no spawn_worker call and result: {seen:#?}");
+    let Some(ActivityKind::YourTurn { message, .. }) = seen.last().map(|a| a.kind.clone()) else {
+        unreachable!()
+    };
+    assert_eq!(message, "spawned");
+
+    // The next message is a turn of the same session.
+    ofrd.client.send_message(&id, &say("history")).await.unwrap();
+    let seen = next_turn(&ofrd.client, &task, seen.last().unwrap().seq).await;
+    assert_eq!(messages(&seen), ["history 2"], "{seen:#?}");
+
+    // So is one after ofrd restarts.
+    let ofrd = Ofrd::start_in(ofrd.stop().await, &[], AGENT_LOGIN).await;
+    ofrd.client
+        .send_message(&id, &say("history\nend: wrapped up"))
+        .await
+        .unwrap();
+    let (done, activity) = finish(&ofrd.client, &task).await;
+    assert_eq!(done.state, RunState::Succeeded, "{activity:#?}");
+    let after: Vec<_> = messages(&activity)
+        .into_iter()
+        .filter(|m| m.starts_with("history") || m.starts_with("replayed"))
+        .collect();
+    assert_eq!(after, ["history 2", "history 3"], "{activity:#?}");
+    assert_eq!(done.runs[0].result.as_deref(), Some("wrapped up"));
+
+    // A turn the agent reports as failed ends the run in ERROR, saying why.
+    let failed = submit(&ofrd.client, f.path(), Some("helper"), "say: trying\nfail").await;
+    let (failed, activity) = finish(&ofrd.client, &failed).await;
+    assert!(
+        matches!(failed.state, RunState::Failed | RunState::Error),
+        "{activity:#?}"
+    );
+    assert!(failed.runs[0].reason.is_some(), "{failed:#?}");
+
+    // So does an agent that dies.
+    let died = submit(&ofrd.client, f.path(), Some("helper"), "say: trying\nexit: 3").await;
+    let (died, activity) = finish(&ofrd.client, &died).await;
+    assert!(
+        matches!(died.state, RunState::Failed | RunState::Error),
+        "{activity:#?}"
+    );
+    ofrd.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn codex_runs_a_worker() {
+    // The key is given to codex over its protocol, not in its environment.
+    let shows = ["login chars: 11", "effort: high"];
+    a_harness_works("{type: codex, model: gpt-5, reasoningLevel: high}", &shows).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn gemini_runs_a_worker() {
+    a_harness_works(
+        "{type: gemini, model: gemini-3-pro, reasoningLevel: low}",
+        &["effort: LOW"],
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pi_runs_a_worker() {
+    a_harness_works(
+        "{type: pi, model: anthropic/some-model, reasoningLevel: high}",
+        &["effort: high"],
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_acp_agent_runs_a_worker() {
+    a_harness_works("{type: stub-acp, model: large}", &["model: large", "permission: yes"]).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_uhp_server_runs_a_worker() {
+    a_harness_works("{type: stub-uhp, model: some-model}", &["skills: "]).await;
 }

@@ -6,24 +6,19 @@
 //! prompt, each message ofr sends is one user message, and every line claude
 //! prints becomes activity.
 
-use std::path::{Path, PathBuf};
-
-use anyhow::{Context, anyhow};
-use async_trait::async_trait;
-use futures::StreamExt;
 use std::collections::HashMap;
-use std::future::Future;
-use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
-use futures::Stream;
-use ofr_core::{
-    ExecOptions, Harness, HarnessAuthValue, HarnessOutcome, HarnessSession, Mount, ProcessOutput, Session, SessionLost,
-};
+use anyhow::anyhow;
+use async_trait::async_trait;
+use ofr_core::{ExecOptions, Harness, HarnessAuthValue, HarnessOutcome, HarnessSession, Mount, Session, SessionLost};
+use ofr_harness_kit::process::{CLOSE_GRACE, Command, JsonProcess, Lines};
+use ofr_harness_kit::{OFR_DIR, TOOL_OUTPUT, clip, files, host, login, text_of, transport};
+use ofr_ofs::ResolvedHarness;
 use ofr_types::ActivityKind;
 use serde_json::{Map, Value, json};
-use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 
 /// The `harness.type` this adapter serves.
@@ -32,20 +27,17 @@ pub const HARNESS_TYPE: &str = "claude-code";
 /// Where the binary is mounted in the sandbox.
 pub const CLAUDE_IN_SANDBOX: &str = "/opt/ofr/bin/claude";
 
-/// Where ofr puts the session's files in the sandbox.
-const OFR_DIR: &str = "/ofr";
-
 /// The variables claude logs in with under `auth.source: environment`; any
 /// one is enough. Core reads each from the run's factory's secrets (ofrd's
 /// environment, or a value set through the API) and passes those that have a
 /// value.
-pub const LOGIN_SECRETS: &[&str] = &["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"];
+pub const LOGIN_SECRETS: [&str; 3] = ["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"];
 
 /// Where claude reaches Anthropic's API when no `ANTHROPIC_BASE_URL` is set.
 pub const ANTHROPIC_API_HOST: &str = "api.anthropic.com";
 
 /// Passed along with a login when set, such as a proxy in front of the API.
-pub const LOGIN_SETTINGS: &[&str] = &["ANTHROPIC_BASE_URL"];
+pub const LOGIN_SETTINGS: [&str; 1] = ["ANTHROPIC_BASE_URL"];
 
 /// Runs `claude -p`.
 #[derive(Debug, Clone)]
@@ -57,29 +49,22 @@ impl ClaudeCli {
     /// Use the claude binary at `path`, or the one on PATH. It must be the native
     /// Linux build, since it runs inside the sandbox.
     pub fn find(path: Option<&Path>) -> anyhow::Result<Self> {
-        let found = match path {
-            Some(p) => p.to_path_buf(),
-            None => which("claude")
-                .ok_or_else(|| anyhow!("no `claude` on PATH; install Claude Code, or set claude_path in ofrd.toml"))?,
-        };
-        let binary = std::fs::canonicalize(&found).with_context(|| format!("resolving {}", found.display()))?;
-        let mut head = [0u8; 4];
-        use std::io::Read;
-        std::fs::File::open(&binary)
-            .and_then(|mut f| f.read_exact(&mut head))
-            .with_context(|| format!("reading {}", binary.display()))?;
-        if head.starts_with(b"#!") {
-            return Err(anyhow!(
-                "{} is a script, not the native claude binary; ofr mounts claude into Linux sandboxes, \
-                 so install the native build (`claude install`)",
-                binary.display()
-            ));
-        }
-        if head != *b"\x7fELF" {
-            return Err(anyhow!(
-                "{} is not a Linux executable; ofr mounts claude into Linux sandboxes",
-                binary.display()
-            ));
+        let binary = host::locate("claude", path, "claude_path")?;
+        match host::kind(&binary)? {
+            host::Kind::Elf => {}
+            host::Kind::NodeScript | host::Kind::OtherScript => {
+                return Err(anyhow!(
+                    "{} is a script, not the native claude binary; ofr mounts claude into Linux sandboxes, \
+                     so install the native build (`claude install`)",
+                    binary.display()
+                ));
+            }
+            host::Kind::Unknown => {
+                return Err(anyhow!(
+                    "{} is not a Linux executable; ofr mounts claude into Linux sandboxes",
+                    binary.display()
+                ));
+            }
         }
         Ok(Self { binary })
     }
@@ -90,26 +75,12 @@ impl ClaudeCli {
     }
 }
 
-fn which(name: &str) -> Option<PathBuf> {
-    std::env::var_os("PATH")
-        .into_iter()
-        .flat_map(|p| std::env::split_paths(&p).collect::<Vec<_>>())
-        .map(|d| d.join(name))
-        .find(|p| p.is_file())
-}
-
 /// The MCP config claude reads: the run spec's servers with claude's `type` key.
-/// A URL ending in `/sse` is an SSE server; any other URL is streamable HTTP
-/// (ofr's choice: the spec says only "HTTP/SSE").
 pub fn mcp_config(servers: &Map<String, Value>) -> Value {
     let mut out = Map::new();
     for (name, entry) in servers {
+        let kind = transport(entry).name();
         let mut entry = entry.as_object().cloned().unwrap_or_default();
-        let kind = match entry.get("url").and_then(Value::as_str) {
-            Some(url) if url.trim_end_matches('/').ends_with("/sse") => "sse",
-            Some(_) => "http",
-            None => "stdio",
-        };
         entry.insert("type".into(), kind.into());
         out.insert(name.clone(), Value::Object(entry));
     }
@@ -170,32 +141,8 @@ pub fn command(
 }
 
 /// The first and only user message of a turn.
-pub fn user_message(prompt: &str) -> String {
-    json!({"type": "user", "message": {"role": "user", "content": prompt}}).to_string()
-}
-
-fn text_of(content: &Value) -> String {
-    match content {
-        Value::String(s) => s.clone(),
-        Value::Array(items) => items
-            .iter()
-            .filter_map(|i| i.get("text").and_then(Value::as_str))
-            .collect::<Vec<_>>()
-            .join("\n"),
-        Value::Null => String::new(),
-        other => other.to_string(),
-    }
-}
-
-fn clip(s: String, max: usize) -> String {
-    if s.len() <= max {
-        return s;
-    }
-    let mut end = max;
-    while !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}…", &s[..end])
+pub fn user_message(prompt: &str) -> Value {
+    json!({"type": "user", "message": {"role": "user", "content": prompt}})
 }
 
 /// What one line of claude's stream-json output means.
@@ -296,7 +243,7 @@ impl Mapper {
                     id,
                     status: "running".into(),
                     description: None,
-                    activity: str_at("description").map(|d| clip(d, 300)),
+                    activity: str_at("description").map(|d| clip(&d, 300)),
                     summary: None,
                 }])
             }
@@ -314,7 +261,7 @@ impl Mapper {
                     status: status.into(),
                     description: None,
                     activity: None,
-                    summary: str_at("summary").map(|s| clip(s, 4000)),
+                    summary: str_at("summary").map(|s| clip(&s, 4000)),
                 }])
             }
             (Some("assistant"), _) => {
@@ -364,7 +311,7 @@ impl Mapper {
                                 .and_then(Value::as_str)
                                 .unwrap_or_default()
                                 .into(),
-                            output: clip(text_of(block.get("content").unwrap_or(&Value::Null)), 4000),
+                            output: clip(&text_of(block.get("content").unwrap_or(&Value::Null)), TOOL_OUTPUT),
                             is_error: block.get("is_error").and_then(Value::as_bool).unwrap_or(false),
                             agent: agent.clone(),
                         });
@@ -403,12 +350,12 @@ impl Mapper {
 
 #[async_trait]
 impl Harness for ClaudeCli {
-    fn login_secrets(&self) -> &'static [&'static str] {
-        LOGIN_SECRETS
+    fn login_secrets(&self, _: &ResolvedHarness) -> Vec<String> {
+        LOGIN_SECRETS.map(String::from).to_vec()
     }
 
-    fn login_settings(&self) -> &'static [&'static str] {
-        LOGIN_SETTINGS
+    fn login_settings(&self) -> Vec<String> {
+        LOGIN_SETTINGS.map(String::from).to_vec()
     }
 
     fn mounts(&self) -> Vec<Mount> {
@@ -420,58 +367,16 @@ impl Harness for ClaudeCli {
     }
 
     /// Anthropic's API, or the `ANTHROPIC_BASE_URL` the login sets instead.
-    fn hosts(&self, auth: &HarnessAuthValue) -> Vec<String> {
-        let base = match auth {
-            HarnessAuthValue::Environment(login) => login
-                .iter()
-                .find(|(k, _)| k == "ANTHROPIC_BASE_URL")
-                .and_then(|(_, v)| ofr_core::egress::url_host(v)),
-            HarnessAuthValue::Secret(_) => None,
-        };
+    fn hosts(&self, _: &ResolvedHarness, auth: &HarnessAuthValue) -> Vec<String> {
+        let base = login(auth, "ANTHROPIC_BASE_URL").and_then(ofr_core::egress::url_host);
         vec![base.unwrap_or_else(|| ANTHROPIC_API_HOST.to_string())]
     }
 
     async fn start(&self, s: HarnessSession) -> anyhow::Result<Box<dyn Session>> {
-        let user = s.user.name.as_str();
-        let sandbox = s.sandbox.as_ref();
-
-        // The session's files. mcp.json holds credentials, so only the agent reads it.
-        sandbox
-            .write_file(
-                &format!("{OFR_DIR}/worker.md"),
-                s.spec.prompt.as_bytes(),
-                0o644,
-                Some(user),
-            )
-            .await?;
+        files::write_prompt(&s, &format!("{OFR_DIR}/worker.md")).await?;
         let mcp = serde_json::to_vec_pretty(&mcp_config(&s.mcp_servers))?;
-        sandbox
-            .write_file(&format!("{OFR_DIR}/mcp.json"), &mcp, 0o600, Some(user))
-            .await?;
-        // Skills, worker skills winning on a name collision (§4), as the agent
-        // user's own skills, so a checked-out repository is left untouched.
-        // The agent makes the directory, so ~/.claude stays its own.
-        if !s.spec.skills.is_empty() {
-            let mkdir = ExecOptions {
-                user: Some(user.into()),
-                ..ExecOptions::default()
-            };
-            let skills_dir = format!("{}/.claude/skills", s.user.home);
-            let out = sandbox
-                .exec(&["mkdir".into(), "-p".into(), skills_dir.clone()], &mkdir)
-                .await?;
-            anyhow::ensure!(
-                out.exit_code == 0,
-                "could not create {skills_dir}: {}",
-                out.output.trim()
-            );
-        }
-        for skill in &s.spec.skills {
-            let dest = format!("{}/.claude/skills/{}", s.user.home, skill.name);
-            sandbox
-                .copy_dir(&s.factory_root.join(&skill.path), &dest, Some(user))
-                .await?;
-        }
+        files::write_private(&s, &format!("{OFR_DIR}/mcp.json"), &mcp).await?;
+        files::install_skills(&s, ".claude/skills").await?;
 
         let mut env = vec![
             ("HOME".to_string(), s.user.home.clone()),
@@ -505,205 +410,136 @@ impl Harness for ClaudeCli {
             s.budget_usd,
             s.resume,
         );
-        let options = ExecOptions {
-            user: Some(user.into()),
-            workdir: Some(s.workdir.clone()),
-            env,
-        };
-        let process = sandbox.spawn(&argv, &options).await.context("starting claude")?;
-        let shared = Arc::new(Shared::default());
         let (tx, turns) = mpsc::unbounded_channel();
-        let reader = tokio::spawn(read(process.output, shared.clone(), tx, s.emit, s.raw, s.unprompted));
-        Ok(Box::new(ClaudeSession {
-            stdin: Some(process.stdin),
-            turns,
-            reader: Some(reader),
-            exit: Some(process.exit),
-            shared,
-        }))
+        let asked = Arc::new(AtomicUsize::new(0));
+        let reader = Reader {
+            asked: asked.clone(),
+            turns: tx,
+            emit: s.emit,
+            unprompted: s.unprompted,
+            mapper: Mapper::default(),
+            taken: 0,
+            replays: false,
+        };
+        let command = Command {
+            name: "claude",
+            argv: &argv,
+            options: ExecOptions {
+                user: Some(s.user.name.clone()),
+                workdir: Some(s.workdir.clone()),
+                env,
+            },
+            raw: s.raw,
+        };
+        let process = JsonProcess::spawn(s.sandbox.as_ref(), command, |_| reader).await?;
+        Ok(Box::new(ClaudeSession { process, turns, asked }))
     }
 }
 
 /// One `claude -p` process. Its streaming JSON input takes one user message per
 /// line and answers each with a turn that ends in a `result` line; the process
 /// keeps running, waiting for the next message, until stdin closes.
-/// What the session and its reader share.
-#[derive(Default)]
-struct Shared {
-    /// The end of claude's stderr, for the error when it exits.
-    stderr: Mutex<Vec<u8>>,
-    /// Messages ofr sent whose turn has not ended.
-    asked: AtomicUsize,
-    /// Set by `close`: what claude prints from then on is only kept raw.
-    closing: AtomicBool,
-}
-
 struct ClaudeSession {
-    stdin: Option<Pin<Box<dyn AsyncWrite + Send>>>,
+    process: JsonProcess,
     /// The results of the turns ofr's messages started, in order.
     turns: mpsc::UnboundedReceiver<HarnessOutcome>,
-    reader: Option<tokio::task::JoinHandle<()>>,
-    exit: Option<Pin<Box<dyn Future<Output = Option<i64>> + Send>>>,
-    shared: Arc<Shared>,
+    /// Messages ofr sent whose turn has not ended.
+    asked: Arc<AtomicUsize>,
 }
 
-/// Read everything claude prints, as it prints it, whether or not a turn of
-/// ofr's is in progress: background subagents keep working between turns, and
-/// an unread pipe would stall them.
+/// Reads everything claude prints, as it prints it: background subagents keep
+/// working between turns.
 ///
 /// A result answers ofr's message only once claude has taken that message
 /// (it prints it back); any other result ends a turn claude took by itself,
 /// such as when a background subagent finished, and goes to `unprompted`.
-async fn read(
-    mut output: Pin<Box<dyn Stream<Item = ProcessOutput> + Send>>,
-    shared: Arc<Shared>,
+struct Reader {
+    asked: Arc<AtomicUsize>,
     turns: mpsc::UnboundedSender<HarnessOutcome>,
     emit: Arc<dyn Fn(ActivityKind) + Send + Sync>,
-    raw: Arc<dyn Fn(&str) + Send + Sync>,
     unprompted: Arc<dyn Fn(HarnessOutcome) + Send + Sync>,
-) {
-    let mut pending: Vec<u8> = Vec::new();
-    let mut mapper = Mapper::default();
-    // ofr's messages claude has taken since the last result.
-    let mut taken = 0usize;
-    // Whether this claude prints messages back at all.
-    let mut replays = false;
-    while let Some(chunk) = output.next().await {
-        match chunk {
-            ProcessOutput::Stderr(b) => {
-                let mut err = shared.stderr.lock().unwrap();
-                err.extend_from_slice(&b);
-                if err.len() > 16 * 1024 {
-                    let cut = err.len() - 16 * 1024;
-                    err.drain(..cut);
+    mapper: Mapper,
+    /// ofr's messages claude has taken since the last result.
+    taken: usize,
+    /// Whether this claude prints messages back at all.
+    replays: bool,
+}
+
+impl Lines for Reader {
+    fn line(&mut self, v: Value) {
+        match self.mapper.line(&v) {
+            Line::Activity(items) => items.into_iter().for_each(|k| (self.emit)(k)),
+            Line::Taken => {
+                self.taken += 1;
+                self.replays = true;
+            }
+            Line::Result {
+                outcome,
+                mut kind,
+                origin,
+            } => {
+                // Without replays, fall back on what claude says started the turn.
+                let answers =
+                    self.taken > 0 || (!self.replays && origin.is_none() && self.asked.load(Ordering::SeqCst) > 0);
+                if let ActivityKind::Result { unprompted, .. } = &mut kind {
+                    *unprompted = !answers;
                 }
-            }
-            ProcessOutput::Stdout(b) => pending.extend_from_slice(&b),
-        }
-        while let Some(i) = pending.iter().position(|c| *c == b'\n') {
-            let line: Vec<u8> = pending.drain(..=i).collect();
-            let text = String::from_utf8_lossy(&line);
-            let text = text.trim();
-            if text.is_empty() {
-                continue;
-            }
-            raw(text);
-            if shared.closing.load(Ordering::SeqCst) {
-                continue;
-            }
-            let Ok(v) = serde_json::from_str::<Value>(text) else {
-                tracing::debug!(line = %text, "claude printed a line that is not JSON");
-                continue;
-            };
-            match mapper.line(&v) {
-                Line::Activity(items) => items.into_iter().for_each(|k| emit(k)),
-                Line::Taken => {
-                    taken += 1;
-                    replays = true;
-                }
-                Line::Result {
-                    outcome,
-                    mut kind,
-                    origin,
-                } => {
-                    // Without replays, fall back on what claude says started the turn.
-                    let answers =
-                        taken > 0 || (!replays && origin.is_none() && shared.asked.load(Ordering::SeqCst) > 0);
-                    if let ActivityKind::Result { unprompted, .. } = &mut kind {
-                        *unprompted = !answers;
+                (self.emit)(kind);
+                if answers {
+                    self.taken = 0;
+                    // Only `send` adds, so this cannot go below zero.
+                    if self.asked.load(Ordering::SeqCst) > 0 {
+                        self.asked.fetch_sub(1, Ordering::SeqCst);
                     }
-                    emit(kind);
-                    if answers {
-                        taken = 0;
-                        // Only `send` adds, so this cannot go below zero.
-                        if shared.asked.load(Ordering::SeqCst) > 0 {
-                            shared.asked.fetch_sub(1, Ordering::SeqCst);
-                        }
-                        let _ = turns.send(outcome);
-                    } else {
-                        unprompted(outcome);
-                    }
+                    let _ = self.turns.send(outcome);
+                } else {
+                    (self.unprompted)(outcome);
                 }
-                Line::Ignored => {}
             }
+            Line::Ignored => {}
         }
     }
-    // claude exited, so subagents it never reported ending ended with it.
-    for id in mapper.running() {
-        emit(ActivityKind::Subagent {
-            id,
-            status: "stopped".into(),
-            description: None,
-            activity: None,
-            summary: Some("Its session ended before it finished.".into()),
-        });
+
+    /// claude exited, so subagents it never reported ending ended with it.
+    fn end(&mut self) {
+        for id in self.mapper.running() {
+            (self.emit)(ActivityKind::Subagent {
+                id,
+                status: "stopped".into(),
+                description: None,
+                activity: None,
+                summary: Some("Its session ended before it finished.".into()),
+            });
+        }
     }
 }
 
 #[async_trait]
 impl Session for ClaudeSession {
     async fn send(&mut self, message: &str) -> anyhow::Result<HarnessOutcome> {
-        let mut line = user_message(message);
-        line.push('\n');
-        let stdin = self.stdin.as_mut().ok_or_else(|| anyhow!("the session is closed"))?;
-        self.shared.asked.fetch_add(1, Ordering::SeqCst);
-        let written = async {
-            stdin.write_all(line.as_bytes()).await?;
-            stdin.flush().await
-        }
-        .await;
-        if written.is_ok()
-            && let Some(o) = self.turns.recv().await
-        {
-            return Ok(o);
-        }
-        // claude exited: the reader saw the end of its output.
-        if let Some(reader) = self.reader.take() {
-            let _ = reader.await;
-        }
-        let code = match self.exit.take() {
-            Some(exit) => exit.await,
-            None => None,
-        };
-        let err = String::from_utf8_lossy(&self.shared.stderr.lock().unwrap())
-            .trim()
-            .to_string();
-        if err.contains("No conversation found with session ID") {
-            return Err(SessionLost.into());
-        }
-        Err(anyhow!(
-            "claude exited{} before giving a result{}",
-            code.map(|c| format!(" with {c}")).unwrap_or_default(),
-            if err.is_empty() {
-                String::new()
-            } else {
-                format!(": {}", clip(err, 2000))
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        self.process.writer().send(&user_message(message));
+        match self.turns.recv().await {
+            Some(outcome) => Ok(outcome),
+            None => {
+                let e = self.process.exited("giving a result").await;
+                if self.process.stderr().contains("No conversation found with session ID") {
+                    return Err(SessionLost.into());
+                }
+                Err(e)
             }
-        ))
+        }
     }
 
-    async fn close(mut self: Box<Self>) {
-        self.shared.closing.store(true, Ordering::SeqCst);
-        if let Some(mut w) = self.stdin.take() {
-            let _ = w.shutdown().await;
-        }
-        let reader = self.reader.take();
-        let exit = self.exit.take();
-        let drain = async {
-            if let Some(r) = reader {
-                let _ = r.await;
-            }
-            if let Some(exit) = exit {
-                exit.await;
-            }
-        };
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(30), drain).await;
+    async fn close(self: Box<Self>) {
+        self.process.close(CLOSE_GRACE).await;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
 
     #[test]
     fn maps_a_recorded_session() {
@@ -862,26 +698,24 @@ mod tests {
 
     /// Runs the reader over `lines` with `asked` messages sent, and returns
     /// the results it gave ofr's turns and those it called unprompted.
-    async fn read_lines(lines: Vec<String>, asked: usize) -> (Vec<String>, Vec<String>, Vec<ActivityKind>) {
-        let chunks: Vec<ProcessOutput> = lines
-            .into_iter()
-            .map(|l| ProcessOutput::Stdout(format!("{l}\n").into_bytes().into()))
-            .collect();
-        let shared = Arc::new(Shared::default());
-        shared.asked.store(asked, Ordering::SeqCst);
+    fn read_lines(lines: Vec<String>, asked: usize) -> (Vec<String>, Vec<String>, Vec<ActivityKind>) {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let emitted = Arc::new(Mutex::new(vec![]));
         let unprompted = Arc::new(Mutex::new(vec![]));
         let (e, u) = (emitted.clone(), unprompted.clone());
-        read(
-            Box::pin(futures::stream::iter(chunks)),
-            shared,
-            tx,
-            Arc::new(move |k| e.lock().unwrap().push(k)),
-            Arc::new(|_| {}),
-            Arc::new(move |o: HarnessOutcome| u.lock().unwrap().push(o.result.unwrap_or_default())),
-        )
-        .await;
+        let mut reader = Reader {
+            asked: Arc::new(AtomicUsize::new(asked)),
+            turns: tx,
+            emit: Arc::new(move |k| e.lock().unwrap().push(k)),
+            unprompted: Arc::new(move |o: HarnessOutcome| u.lock().unwrap().push(o.result.unwrap_or_default())),
+            mapper: Mapper::default(),
+            taken: 0,
+            replays: false,
+        };
+        for l in lines {
+            reader.line(serde_json::from_str(&l).unwrap());
+        }
+        reader.end();
         let mut answered = vec![];
         while let Ok(o) = rx.try_recv() {
             answered.push(o.result.unwrap_or_default());
@@ -891,8 +725,8 @@ mod tests {
         (answered, u, e)
     }
 
-    #[tokio::test]
-    async fn a_result_answers_a_message_only_once_claude_took_it() {
+    #[test]
+    fn a_result_answers_a_message_only_once_claude_took_it() {
         let taken =
             json!({"type": "user", "isReplay": true, "message": {"role": "user", "content": "moebis?"}}).to_string();
         // A subagent finished while the task waited, then a person wrote.
@@ -903,8 +737,7 @@ mod tests {
                 result("Their app differs", None),
             ],
             1,
-        )
-        .await;
+        );
         assert_eq!(answered, ["Their app differs"]);
         assert_eq!(unprompted, ["PR 5 is ready"]);
         assert!(matches!(&emitted[0], ActivityKind::Result { unprompted: true, .. }));
@@ -920,28 +753,26 @@ mod tests {
                 result("reply", None),
             ],
             2,
-        )
-        .await;
+        );
         assert_eq!(answered, ["first", "reply"]);
         assert_eq!(unprompted, ["early"]);
     }
 
-    #[tokio::test]
-    async fn without_replays_a_result_answers_the_open_message() {
+    #[test]
+    fn without_replays_a_result_answers_the_open_message() {
         let (answered, unprompted, _) = read_lines(
             vec![result("done", Some("task-notification")), result("reply", None)],
             1,
-        )
-        .await;
+        );
         assert_eq!(answered, ["reply"]);
         assert_eq!(unprompted, ["done"]);
     }
 
-    #[tokio::test]
-    async fn a_subagent_still_running_when_claude_exits_is_stopped() {
+    #[test]
+    fn a_subagent_still_running_when_claude_exits_is_stopped() {
         let started = json!({"type": "system", "subtype": "task_started", "task_id": "a1", "tool_use_id": "toolu_A",
                              "task_type": "local_agent"});
-        let (_, _, emitted) = read_lines(vec![started.to_string()], 0).await;
+        let (_, _, emitted) = read_lines(vec![started.to_string()], 0);
         assert!(
             matches!(emitted.last(), Some(ActivityKind::Subagent { id, status, .. }) if id == "toolu_A" && status == "stopped")
         );

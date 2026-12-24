@@ -10,7 +10,13 @@ members = [
     "crates/ofr-runner-docker",
     "crates/ofr-forge-github",
     "crates/ofr-integration-slack",
+    "crates/ofr-harness-kit",
     "crates/ofr-harness-claude-cli",
+    "crates/ofr-harness-codex",
+    "crates/ofr-harness-gemini",
+    "crates/ofr-harness-pi",
+    "crates/ofr-harness-acp",
+    "crates/ofr-harness-uhp",
     "crates/ofr-client",
     "crates/ofrd",
     "crates/ofr",
@@ -34,7 +40,13 @@ ofr-secrets-infisical = { path = "crates/ofr-secrets-infisical", version = "0.1.
 ofr-runner-docker = { path = "crates/ofr-runner-docker", version = "0.1.0" }
 ofr-forge-github = { path = "crates/ofr-forge-github", version = "0.1.0" }
 ofr-integration-slack = { path = "crates/ofr-integration-slack", version = "0.1.0" }
+ofr-harness-kit = { path = "crates/ofr-harness-kit", version = "0.1.0" }
 ofr-harness-claude-cli = { path = "crates/ofr-harness-claude-cli", version = "0.1.0" }
+ofr-harness-codex = { path = "crates/ofr-harness-codex", version = "0.1.0" }
+ofr-harness-gemini = { path = "crates/ofr-harness-gemini", version = "0.1.0" }
+ofr-harness-pi = { path = "crates/ofr-harness-pi", version = "0.1.0" }
+ofr-harness-acp = { path = "crates/ofr-harness-acp", version = "0.1.0" }
+ofr-harness-uhp = { path = "crates/ofr-harness-uhp", version = "0.1.0" }
 ofr-client = { path = "crates/ofr-client", version = "0.1.0" }
 ofrd = { path = "crates/ofrd", version = "0.1.0" }
 
@@ -71,7 +83,7 @@ tempfile = "3.27.0"
 tokio = { version = "1.54.2", features = ["full"] }
 tokio-rustls = "0.26.6"
 tokio-stream = { version = "0.1.19", features = ["sync"] }
-tokio-util = "0.7.20"
+tokio-util = { version = "0.7.20", features = ["io"] }
 toml = "1.2.3"
 tower = { version = "0.5.3", features = ["util"] }
 tower-http = { version = "0.7.1", features = ["cors"] }

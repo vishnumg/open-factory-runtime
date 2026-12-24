@@ -9,6 +9,7 @@
 
 pub mod api;
 pub mod config;
+pub mod harnesses;
 pub mod ingress;
 pub mod secrets;
 pub mod telemetry;
@@ -19,14 +20,14 @@ use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{Context, anyhow};
-use ofr_core::{Adapters, Forge, Harness, Integration, Runtime, RuntimeConfig};
+use ofr_core::{Adapters, Forge, Integration, Runtime, RuntimeConfig};
 use ofr_ofs::model::InstanceShape;
 
 pub use config::Config;
 
 /// Build the runtime from a config: SQLite store, env secrets (then Infisical,
 /// when configured), Docker runner,
-/// the claude-code harness, the GitHub forge and the Slack integration.
+/// the harnesses found on this machine or configured, the GitHub forge and the Slack integration.
 pub async fn runtime(config: &Config) -> anyhow::Result<Runtime> {
     let data = config.data_dir();
     let store = ofr_store_sqlite::SqliteStore::open(&data.join("ofr.db"), &data.join("blobs"))?;
@@ -38,12 +39,7 @@ pub async fn runtime(config: &Config) -> anyhow::Result<Runtime> {
     if let Some(r) = &config.policy_subnets {
         runner = runner.with_subnets(ofr_runner_docker::subnets::range(r).map_err(|e| anyhow!("policy_subnets: {e}"))?);
     }
-    let claude = ofr_harness_claude_cli::ClaudeCli::find(config.claude_path.as_deref())?;
-    tracing::info!(claude = %claude.binary().display(), "claude-code harness ready");
-    let harnesses: HashMap<String, Arc<dyn Harness>> = HashMap::from([(
-        ofr_harness_claude_cli::HARNESS_TYPE.to_string(),
-        Arc::new(claude) as Arc<dyn Harness>,
-    )]);
+    let harnesses = harnesses::installed(config)?;
     let secrets = secrets::stores(config)?;
     let github = ofr_forge_github::GitHub::new(config.github_token_secret());
     let forges: HashMap<String, Arc<dyn Forge>> = HashMap::from([(

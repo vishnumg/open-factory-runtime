@@ -27,13 +27,19 @@ repository layout, how to build and test, and the conventions changes are held t
 | `crates/ofr-store-sqlite` | Store adapter: SQLite |
 | `crates/ofr-secrets-env` | Secrets adapter: `ofrd`'s environment |
 | `crates/ofr-runner-docker` | Runner adapter: local Docker |
+| `crates/ofr-harness-kit` | What harness adapters share: finding agents on the host, talking to them over pipes and JSON-RPC, and writing their files |
 | `crates/ofr-harness-claude-cli` | Harness adapter: `claude -p` |
+| `crates/ofr-harness-codex` | Harness adapter: `codex app-server` |
+| `crates/ofr-harness-gemini` | Harness adapter: `gemini` headless |
+| `crates/ofr-harness-pi` | Harness adapter: `pi --mode rpc` |
+| `crates/ofr-harness-acp` | Harness adapter: any agent that speaks the Agent Client Protocol |
+| `crates/ofr-harness-uhp` | Harness adapter: any server that speaks the Unified Harness Protocol |
 | `crates/ofr-forge-github` | Forge adapter: GitHub |
 | `crates/ofr-integration-slack` | Integration adapter: Slack |
 | `crates/ofrd` | The daemon, its `/v1` server and its ingress listener |
 | `crates/ofr-client` | The `/v1` client the CLI uses |
 | `crates/ofr` | The `ofr` command line |
-| `crates/ofr-conformance` | Execution cases: real factories run in Docker against `stub-claude`, a scripted stand-in for `claude` |
+| `crates/ofr-conformance` | Execution cases: real factories run in Docker against scripted stand-ins: `stub-claude` for `claude`, and `stub-agent` for every other harness |
 
 ## Building
 

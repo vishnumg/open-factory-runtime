@@ -23,6 +23,7 @@ Every key is optional, and unknown keys are rejected.
 socket = "/run/user/1000/ofr/ofrd.sock"
 data_dir = "/home/me/.local/share/ofr"
 claude_path = "/usr/local/bin/claude"
+codex_path = "/usr/local/bin/codex"
 default_image = "ubuntu:24.04"
 default_shape = { vcpus = 2, memory_gb = 4 }
 
@@ -41,6 +42,10 @@ turn_silence_hours = 2
 
 policy_subnets = "10.213.0.0/16"
 min_free_disk_gb = 10
+
+[acp.my-agent]
+command = ["my-agent", "acp"]
+login_secrets = ["MY_AGENT_API_KEY"]
 
 [forges.github]
 token_secret = "GITHUB_TOKEN"
@@ -62,11 +67,49 @@ project_id = "cm..."
 | --- | --- | --- |
 | `socket` | `$OFR_SOCKET`, else `$XDG_RUNTIME_DIR/ofr/ofrd.sock` | The control socket |
 | `data_dir` | `$XDG_DATA_HOME/ofr` | The database and stored blobs |
-| `claude_path` | `claude` on `PATH` | The `claude` binary mounted into sandboxes |
 | `default_image` | `ubuntu:24.04` | The image for a run whose run spec names no runner |
 | `default_shape` | `{ vcpus = 2, memory_gb = 4 }` | The shape for a runner without `instanceShape` |
 | `control_listen` | Docker's bridge gateway, any port | Where the per-run agent control server listens |
 | `control_host` | `host.docker.internal` | The host name sandboxes use to reach the control server |
+
+### Harnesses
+
+The agents runs use; see [Harnesses](harnesses.md). An agent that is not on `PATH`
+only leaves its harness out, but a path set here must work, and `ofrd` needs at
+least one agent to start.
+
+| Key | Default | Description |
+| --- | --- | --- |
+| `claude_path` | `claude` on `PATH` | Claude Code, for `claude-code` |
+| `codex_path` | `codex` on `PATH` | Codex, for `codex` |
+| `gemini_path` | `gemini` on `PATH` | Gemini CLI, for `gemini` |
+| `pi_path` | `pi` on `PATH` | pi, for `pi` |
+| `node_path` | `node` on `PATH` | The Node.js mounted with Gemini CLI and pi |
+
+`[acp.<type>]` and `[uhp.<type>]` add other agents, used as
+`harness: {type: <type>}`. The type must not be one the spec names. Both take:
+
+| Key | Default | Description |
+| --- | --- | --- |
+| `command` | Required | The command that starts the agent in the sandbox, as a list |
+| `mounts` | `[]` | Host paths mounted read-only at the same path in the sandbox. None for an agent in the runner's image. |
+| `login_secrets` | `[]` | The secrets the agent logs in with, by name. The first is the variable that takes the value of a harness's `auth` secret. |
+| `hosts` | `[]` | The hosts the agent connects to, which a run with a `networkPolicy` may always reach |
+| `env` | `{}` | The agent's other settings. Not for secrets. |
+
+`[acp.<type>]` also takes:
+
+| Key | Default | Description |
+| --- | --- | --- |
+| `auth_method` | None | The id of the ACP authentication method to use, for an agent that asks for one |
+
+`[uhp.<type>]` also takes:
+
+| Key | Default | Description |
+| --- | --- | --- |
+| `port` | Required | The port the server listens on, in the sandbox |
+| `base` | The server's only harness | The UHP base to configure each run's harness on |
+| `token_env` | None | The variable the server reads its API key from. ofr makes up a key for each run. |
 
 ### Conversations
 
@@ -156,7 +199,7 @@ ofr ps
 
 | Variable | Purpose |
 | --- | --- |
-| `CLAUDE_CODE_OAUTH_TOKEN` or `ANTHROPIC_API_KEY` | Claude credentials for runs, unless the harness's `auth` names a secret |
+| `CLAUDE_CODE_OAUTH_TOKEN` or `ANTHROPIC_API_KEY` | Claude credentials for runs, unless the harness's `auth` names a secret. Other agents have [their own](harnesses.md#dedicated-adapters). |
 | Each secret a factory declares | Read by name when a run needs it, unless a value is [set in ofr](#secrets) |
 | The variable named by `api_token_secret` | The TCP listener's bearer token |
 | `INFISICAL_UNIVERSAL_AUTH_CLIENT_ID`, `INFISICAL_UNIVERSAL_AUTH_CLIENT_SECRET` | The machine identity `ofrd` logs in to Infisical as. Required with `[secrets.infisical]`. |
@@ -167,9 +210,10 @@ ofr ps
 ## Secrets
 
 A run reads the secrets it needs by name, as it starts: those `factory.yaml`
-declares, the harness login (`CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY` or
-`ANTHROPIC_AUTH_TOKEN`; any one is enough) and the clone token named by
-`forges.github.token_secret`. The first of these that has a value wins:
+declares, the login of its harness (for Claude, `CLAUDE_CODE_OAUTH_TOKEN`,
+`ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN`; any one is enough) and the clone
+token named by `forges.github.token_secret`. The first of these that has a value
+wins:
 
 1. **The task's project**, set in ofr. A project is a repository: the one the task
    was started with, or the one of the GitHub event that started it. The
@@ -276,7 +320,7 @@ ofrd-service restart                # after any secret or ofrd.toml change; wait
 | `uninstall` | Stop and remove the service. The env file stays. |
 
 The unit keeps the `PATH` of the shell that ran `install`, so `ofrd` finds
-`docker` and `claude` as that shell does. To keep `ofrd` running while you are
+`docker` and the agents as that shell does. To keep `ofrd` running while you are
 logged out, run `loginctl enable-linger`. `OFRD_ENV_FILE` overrides the env file.
 Waiting tasks survive a restart; a turn cut off mid-way asks whether to try again. The
 control centre shows these commands wherever a change needs a restart.

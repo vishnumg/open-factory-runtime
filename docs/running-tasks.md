@@ -29,13 +29,14 @@ waits for a person, together with its blueprint position.
 ## What a run needs
 
 - **Docker** on the host running `ofrd`.
-- **The `claude` binary.** It is mounted read-only into the sandbox, so the image
-  needs no installation. Set `claude_path` in [ofrd.toml](ofrd.md) if it is not
-  on `PATH`.
-- **Claude credentials** where `ofrd` reads secrets (its environment, or Infisical): `CLAUDE_CODE_OAUTH_TOKEN`
-  (created with `claude setup-token`) or `ANTHROPIC_API_KEY`, unless the
-  harness's `auth` names a secret.
-  Your own `~/.claude` login is never copied into a sandbox.
+- **The harness's agent**, by default the `claude` binary. It is mounted read-only
+  into the sandbox, so the image needs no installation. Set its path in
+  [ofrd.toml](ofrd.md#harnesses) if it is not on `PATH`.
+- **The agent's credentials** where `ofrd` reads secrets (its environment, or Infisical), unless
+  the harness's `auth` names a secret. For Claude: `CLAUDE_CODE_OAUTH_TOKEN`
+  (created with `claude setup-token`) or `ANTHROPIC_API_KEY`. For other agents,
+  see [Harnesses](harnesses.md). Your own login, such as `~/.claude`, is never
+  copied into a sandbox.
 - **Secrets** the factory declares, read by name from `ofrd`'s environment or
   from Infisical ([Secrets](ofrd.md#secrets)).
 - **git** in the runner image, when the run spec lists repositories.

@@ -293,3 +293,42 @@ impl Lines for Mapper {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn servers() -> Map<String, Value> {
+        let Value::Object(m) = json!({
+            "http": {"type": "http", "url": "https://a.example/mcp", "headers": {"Authorization": "Bearer x"}},
+            "sse": {"type": "sse", "url": "https://b.example/sse"},
+            "local": {"command": "tool", "args": ["-v"], "env": {"A": "b"}},
+        }) else {
+            unreachable!()
+        };
+        m
+    }
+
+    fn harness(model: &str, level: Option<&str>) -> ResolvedHarness {
+        ResolvedHarness {
+            kind: HARNESS_TYPE.into(),
+            model: model.into(),
+            reasoning_level: level.map(String::from),
+            auth: None,
+        }
+    }
+
+    #[test]
+    fn settings_hold_the_mcp_servers_and_the_reasoning_level() {
+        let s = settings(&servers(), &harness("gemini-3-pro", Some("high")));
+        // `httpUrl` is streamable HTTP, `url` is SSE.
+        assert_eq!(s["mcpServers"]["http"]["httpUrl"], "https://a.example/mcp");
+        assert!(s["mcpServers"]["http"].get("url").is_none());
+        assert_eq!(s["mcpServers"]["sse"]["url"], "https://b.example/sse");
+        assert_eq!(s["mcpServers"]["local"]["command"], "tool");
+        let config = &s["modelConfigs"]["customOverrides"][0]["modelConfig"]["generateContentConfig"];
+        assert_eq!(config["thinkingConfig"]["thinkingLevel"], "HIGH");
+        let plain = settings(&Map::new(), &harness("gemini-3-pro", None));
+        assert!(plain.get("modelConfigs").is_none());
+    }
+}

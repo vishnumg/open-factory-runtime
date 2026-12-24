@@ -506,6 +506,8 @@ async fn uhp(port: u16) {
         let mut body = vec![0; header("content-length").parse().unwrap_or(0)];
         reader.read_exact(&mut body).unwrap();
         let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+        // A server's log, which ofr keeps with the run's raw output.
+        out(json!({"request": request, "body": body}));
         let mut answer = |status: &str, v: Value| {
             let v = v.to_string();
             let _ = write!(

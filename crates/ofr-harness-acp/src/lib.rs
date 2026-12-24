@@ -460,3 +460,45 @@ impl Handler for Events {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn servers() -> Map<String, Value> {
+        let Value::Object(m) = json!({
+            "http": {"type": "http", "url": "https://a.example/mcp", "headers": {"Authorization": "Bearer x"}},
+            "sse": {"type": "sse", "url": "https://b.example/sse"},
+            "local": {"command": "tool", "args": ["-v"], "env": {"A": "b"}},
+        }) else {
+            unreachable!()
+        };
+        m
+    }
+
+    #[test]
+    fn an_agent_gets_the_mcp_servers_it_supports() {
+        let (out, skipped) = mcp_servers(&servers(), &json!({"http": true}));
+        assert_eq!(skipped, ["sse"]);
+        let named = |n: &str| out.iter().find(|s| s["name"] == n).unwrap();
+        assert_eq!(
+            named("http")["headers"],
+            json!([{"name": "Authorization", "value": "Bearer x"}])
+        );
+        assert_eq!(named("local")["env"], json!([{"name": "A", "value": "b"}]));
+        assert!(named("local").get("type").is_none());
+        let (out, skipped) = mcp_servers(&servers(), &Value::Null);
+        assert_eq!((out.len(), skipped.len()), (1, 2));
+    }
+
+    #[test]
+    fn settings_are_found_by_category_with_grouped_values() {
+        let session = json!({"configOptions": [
+            {"id": "x", "category": "mode", "options": []},
+            {"id": "llm", "category": "model", "options": [
+                {"value": "a"}, {"group": "g", "options": [{"value": "b"}, {"value": "c"}]}]}]});
+        let expected = ("llm".to_string(), ["a", "b", "c"].map(String::from).to_vec());
+        assert_eq!(setting(&session, "model"), Some(expected));
+        assert_eq!(setting(&session, "thought_level"), None);
+    }
+}

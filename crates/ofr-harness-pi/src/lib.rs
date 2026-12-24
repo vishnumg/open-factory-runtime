@@ -400,3 +400,61 @@ impl Lines for Events {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn servers() -> Map<String, Value> {
+        let Value::Object(m) = json!({
+            "http": {"type": "http", "url": "https://a.example/mcp", "headers": {"Authorization": "Bearer x"}},
+            "sse": {"type": "sse", "url": "https://b.example/sse"},
+            "local": {"command": "tool", "args": ["-v"], "env": {"A": "b"}},
+        }) else {
+            unreachable!()
+        };
+        m
+    }
+
+    fn harness(model: &str, level: Option<&str>) -> ResolvedHarness {
+        ResolvedHarness {
+            kind: HARNESS_TYPE.into(),
+            model: model.into(),
+            reasoning_level: level.map(String::from),
+            auth: None,
+        }
+    }
+
+    #[test]
+    fn the_model_names_the_provider() {
+        let pi = Pi {
+            program: Program {
+                path: "pi".into(),
+                argv: vec![],
+                mounts: vec![],
+            },
+        };
+        let groq = harness("groq/some/model", None);
+        assert_eq!(pi.login_secrets(&groq), ["GROQ_API_KEY"]);
+        assert_eq!(pi.hosts(&groq, &HarnessAuthValue::Secret("k".into())), ["api.groq.com"]);
+        // Without a provider, the common ones: a run reaches those it has keys for.
+        let bare = harness("some-model", None);
+        assert_eq!(
+            pi.login_secrets(&bare),
+            ["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY"]
+        );
+        let vars = vec![("OPENAI_API_KEY".to_string(), "k".to_string())];
+        assert_eq!(
+            pi.hosts(&bare, &HarnessAuthValue::Environment(vars)),
+            ["api.openai.com"]
+        );
+    }
+
+    #[test]
+    fn mcp_config_leaves_out_sse() {
+        let (config, skipped) = mcp_config(&servers());
+        assert_eq!(skipped, ["sse"]);
+        assert_eq!(config["mcpServers"]["http"]["exposure"], "direct");
+        assert_eq!(config["mcpServers"]["local"]["command"], "tool");
+    }
+}

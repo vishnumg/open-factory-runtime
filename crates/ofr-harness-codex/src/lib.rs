@@ -538,3 +538,33 @@ impl Handler for Events {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn servers() -> Map<String, Value> {
+        let Value::Object(m) = json!({
+            "http": {"type": "http", "url": "https://a.example/mcp", "headers": {"Authorization": "Bearer x"}},
+            "sse": {"type": "sse", "url": "https://b.example/sse"},
+            "local": {"command": "tool", "args": ["-v"], "env": {"A": "b"}},
+        }) else {
+            unreachable!()
+        };
+        m
+    }
+
+    #[test]
+    fn the_thread_gets_the_mcp_servers_codex_supports() {
+        let (config, skipped) = thread_config(&servers(), None);
+        assert_eq!(skipped, ["sse"]);
+        assert!(config.get("openai_base_url").is_none());
+        let http = &config["mcp_servers"]["http"];
+        assert_eq!(http["http_headers"], json!({"Authorization": "Bearer x"}));
+        assert_eq!(http["default_tools_approval_mode"], "approve");
+        assert_eq!(config["mcp_servers"]["local"]["command"], "tool");
+        assert_eq!(config["mcp_servers"]["local"]["env"], json!({"A": "b"}));
+        let (config, _) = thread_config(&Map::new(), Some("http://proxy/v1"));
+        assert_eq!(config["openai_base_url"], "http://proxy/v1");
+    }
+}

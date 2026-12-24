@@ -193,6 +193,9 @@ async fn open_harness(
 ) -> anyhow::Result<String> {
     let kind = server.agent.kind.as_str();
     let notice = |message: String| (s.emit)(ActivityKind::Notice { message });
+    if s.spec.harness.reasoning_level.as_deref().is_some_and(|l| !l.is_empty()) {
+        notice("`reasoningLevel` is ignored: UHP has no such setting".to_string());
+    }
     let Some(base) = &server.base else {
         files::install_skills(s, AGENTS_SKILLS).await?;
         notice(format!(
@@ -499,5 +502,46 @@ fn outcome(response: &Value) -> HarnessOutcome {
         result,
         is_error,
         cost_usd: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn servers() -> Map<String, Value> {
+        let Value::Object(m) = json!({
+            "http": {"type": "http", "url": "https://a.example/mcp", "headers": {"Authorization": "Bearer x"}},
+            "sse": {"type": "sse", "url": "https://b.example/sse"},
+            "local": {"command": "tool", "args": ["-v"], "env": {"A": "b"}},
+        }) else {
+            unreachable!()
+        };
+        m
+    }
+
+    #[test]
+    fn a_harness_gets_the_mcp_servers_with_a_url() {
+        let (out, skipped) = mcp_servers(&servers());
+        assert_eq!(skipped, ["local"]);
+        let of = |n: &str| out.iter().find(|s| s["name"] == n).unwrap()["transport"].clone();
+        assert_eq!((of("http"), of("sse")), (json!("http"), json!("sse")));
+    }
+
+    #[test]
+    fn a_question_is_a_result_and_a_cut_off_task_is_an_error() {
+        let message = json!({"type": "message", "content": [{"type": "output_text", "text": "so far"}]});
+        let asked = json!({"status": "incomplete", "incomplete_details": {"reason": "input_required"},
+            "output": [message, {"type": "input_request", "prompt": "Which one?"}]});
+        let o = outcome(&asked);
+        assert_eq!((o.is_error, o.result.as_deref()), (false, Some("Which one?")));
+        let cut = json!({"status": "incomplete", "incomplete_details": {"reason": "max_output_tokens"},
+            "output": [message]});
+        let o = outcome(&cut);
+        assert!(o.is_error);
+        assert!(o.result.unwrap().contains("max_output_tokens"));
+        let failed = json!({"status": "failed", "error": {"message": "no credit"}, "output": []});
+        let o = outcome(&failed);
+        assert_eq!((o.is_error, o.result.as_deref()), (true, Some("no credit")));
     }
 }

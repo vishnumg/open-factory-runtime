@@ -202,6 +202,57 @@ pub struct InitFactory {
     pub name: String,
 }
 
+/// `POST /v1/validate`: check the factory in a directory on ofrd's machine as
+/// adding it would, without adding it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ValidateFactory {
+    pub path: String,
+}
+
+/// What [`ValidateFactory`] found.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Validation {
+    /// Whether there is no error: ofrd would load the factory.
+    pub valid: bool,
+    pub diagnostics: Vec<DiagnosticView>,
+    /// factory.yaml as parsed, also when it breaks a rule. Absent only when it
+    /// is not YAML.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest: Option<Value>,
+    /// The resolved factory, as in [`FactoryConfig`], once there is no error.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved: Option<Value>,
+}
+
+/// One problem in a factory's files.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiagnosticView {
+    pub severity: DiagnosticSeverity,
+    /// Relative to the factory root, with `/` between parts.
+    pub file: String,
+    /// From 1, when the problem has a place in the file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub column: Option<usize>,
+    /// The rule broken: a section of the spec such as `§5.2`, or `schema`.
+    pub rule: String,
+    pub message: String,
+    /// How to fix it, when ofr has a suggestion.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub help: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DiagnosticSeverity {
+    Error,
+    Warning,
+}
+
 /// `GET /v1/folders?path=`: the folders in one directory on ofrd's machine,
 /// so a control surface can pick a factory's directory where ofrd runs rather
 /// than where the browser runs. Without `path`, ofrd's home directory.

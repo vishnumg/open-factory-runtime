@@ -14,7 +14,7 @@ use futures::{Stream, StreamExt};
 use ofr_core::{ActivityFilter, Runtime, RuntimeError, ScoreFilter, TaskFilter};
 use ofr_types::{
     API_VERSION, AddFactory, Answer, CheckStart, ErrorBody, FactoryChanges, FireAutomation, FolderEntry, FolderListing,
-    QuestionView, SecretStatus, StartCheck, SubmitTask, SystemView, VersionView,
+    QuestionView, SecretStatus, StartCheck, SubmitTask, SystemView, ValidateFactory, Validation, VersionView,
 };
 use serde::Deserialize;
 use subtle::ConstantTimeEq;
@@ -54,6 +54,7 @@ pub fn router(rt: Runtime, system: SystemView) -> Router {
         .route("/v1/benchmark-runs", get(benchmark_runs))
         .route("/v1/benchmark-runs/{id}", get(benchmark_run))
         .route("/v1/benchmark-runs/{id}/cancel", post(cancel_benchmark))
+        .route("/v1/validate", post(validate))
         .route("/v1/folders", get(folders))
         .route("/v1/sandboxes", get(sandboxes))
         .route("/v1/slack", get(slack))
@@ -169,6 +170,10 @@ async fn add_factory(State(rt): State<Runtime>, Json(body): Json<AddFactory>) ->
         Some(init) => rt.new_factory(&body.path, &init.name).await?,
         None => rt.add_factory(&body.path).await?,
     }))
+}
+
+async fn validate(State(rt): State<Runtime>, Json(body): Json<ValidateFactory>) -> ApiResult<Validation> {
+    Ok(Json(rt.validate(&body.path).await?))
 }
 
 #[derive(Deserialize)]

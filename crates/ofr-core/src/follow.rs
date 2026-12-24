@@ -43,10 +43,10 @@ fn forge_of(inner: &Inner, ctx: &TaskCtx, url: &str) -> Result<(String, Arc<dyn 
         })
 }
 
-/// The forge's token, read from the task's factory.
+/// The forge's token, as the task reads it to clone.
 async fn token(inner: &Inner, ctx: &TaskCtx, forge: &dyn Forge) -> anyhow::Result<Option<String>> {
     match forge.token_secret() {
-        Some(name) => inner.adapters.secrets.get(&ctx.factory.view.name, name).await,
+        Some(name) => inner.secrets.get(ctx.reads(), name).await,
         None => Ok(None),
     }
 }

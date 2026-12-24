@@ -502,6 +502,7 @@ fn outcome(response: &Value) -> HarnessOutcome {
         result,
         is_error,
         cost_usd: None,
+        over_budget: false,
     }
 }
 

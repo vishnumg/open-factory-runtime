@@ -26,9 +26,10 @@ use ofr_types::{
 use sha2::{Digest, Sha256};
 
 use crate::adapters::{ActivityFilter, ScoreFilter};
+use crate::deliverables::Evidence;
 use crate::runtime::{
     DiffTarget, Inner, LoadedFactory, Runtime, RuntimeError, TaskCtx, close_run, emit, emit_state, judge_ctx, new_run,
-    open_run, release_sandboxes, run_diffs, send,
+    open_run, projects_of, release_sandboxes, run_diffs, send,
 };
 
 /// Where the judge finds the evidence.
@@ -241,7 +242,14 @@ async fn run_judge(
             vec![]
         }
     };
-    let ctx = judge_ctx(inner, view.task, factory.clone(), labels.clone(), files);
+    let ctx = judge_ctx(
+        inner,
+        view.task,
+        factory.clone(),
+        projects_of(inner, &task),
+        labels.clone(),
+        files,
+    );
     let mut run = new_run(view.task, Some(under), &scorer.file.name, None);
     run.scorer = Some(scorer.file.name.clone());
     view.scorer_run = Some(run.id);
@@ -332,7 +340,9 @@ fn prompt(scorer: &ofr_ofs::Scorer, unit: &ScoreUnit, task: &TaskView) -> String
          - rubric.md: the rubric and the labels you can give\n\
          - transcript.md: what the agents wrote and did, tool calls and results included\n\
          - result.md: the final result\n\
-         - diffs/: what changed in each repository, from the commit it was checked out at (absent when nothing did)\n\n\
+         - diffs/: what changed in each repository, from the commit it was checked out at (absent when nothing did)\n\
+         - deliverables/: the files the agents handed over, and list.md, which names them and any links \
+         (absent when they handed over nothing)\n\n\
          Read the evidence; change nothing. Then call the `submit_score` tool of the `ofr` MCP server once, \
          with the `label` that fits and your `reasoning` in a few sentences that point at the evidence, \
          and end your turn.\n\nLabels:\n",
@@ -356,7 +366,7 @@ fn evidence(
     scorer: &ofr_ofs::Scorer,
     unit: &ScoreUnit,
     diffs: Option<Vec<(String, String)>>,
-) -> anyhow::Result<Vec<(String, Vec<u8>)>> {
+) -> anyhow::Result<Vec<(String, Evidence)>> {
     let history = task_activity(inner, task.id)?;
     let judges: Vec<RunId> = task.runs.iter().filter(|r| r.scorer.is_some()).map(|r| r.id).collect();
     let mut files = vec![];
@@ -370,7 +380,7 @@ fn evidence(
         rubric.push('\n');
     }
     let _ = writeln!(rubric, "\nPassing score: {}", scorer.file.passing_score);
-    files.push((format!("{EVIDENCE}/rubric.md"), rubric.into_bytes()));
+    files.push((format!("{EVIDENCE}/rubric.md"), Evidence::Text(rubric)));
 
     let (items, result, diffs): (Vec<&Activity>, String, Vec<(String, String)>) = match unit {
         ScoreUnit::Run { run } => (
@@ -432,16 +442,26 @@ fn evidence(
     };
     files.push((
         format!("{EVIDENCE}/transcript.md"),
-        transcript(task, &items).into_bytes(),
+        Evidence::Text(transcript(task, &items)),
     ));
     let result = if result.trim().is_empty() {
         "(no result)\n".to_string()
     } else {
         format!("{}\n", result.trim_end())
     };
-    files.push((format!("{EVIDENCE}/result.md"), result.into_bytes()));
+    files.push((format!("{EVIDENCE}/result.md"), Evidence::Text(result)));
     for (name, diff) in diffs.into_iter().filter(|(_, d)| !d.trim().is_empty()) {
-        files.push((format!("{EVIDENCE}/diffs/{name}.diff"), diff.into_bytes()));
+        files.push((format!("{EVIDENCE}/diffs/{name}.diff"), Evidence::Text(diff)));
+    }
+    let delivered: Vec<_> = items
+        .iter()
+        .filter_map(|a| match &a.kind {
+            ActivityKind::Delivered { deliverable } => Some(deliverable.as_ref()),
+            _ => None,
+        })
+        .collect();
+    for (name, body) in crate::deliverables::evidence(inner, task.id, &delivered) {
+        files.push((format!("{EVIDENCE}/deliverables/{name}"), body));
     }
     Ok(files)
 }
@@ -509,6 +529,19 @@ fn transcript(task: &TaskView, items: &[&Activity]) -> String {
                 "*Gate `{gate}` of `{stage}` opened.*{}\n",
                 note.as_ref().map(|n| format!(" Note: {n}")).unwrap_or_default()
             ),
+            ActivityKind::RetryAsked { reason, .. } => {
+                format!(
+                    "*The work was cut off, and a person was asked whether to try again:* {}\n",
+                    reason.trim()
+                )
+            }
+            ActivityKind::LimitReached { reason, .. } => {
+                format!(
+                    "*A spending limit was reached, and a person was asked:* {}\n",
+                    reason.trim()
+                )
+            }
+            ActivityKind::Delivered { deliverable } => format!("*Delivered: {}*\n", deliverable.title.trim()),
             ActivityKind::DecisionAsked { prompt, .. } => format!("*A person was asked:* {}\n", prompt.trim()),
             ActivityKind::Answered { answer, .. } => format!("*A person answered:* {}\n", answer.trim()),
             ActivityKind::UserMessage { text, .. } => format!("**Person:** {}\n", text.trim()),

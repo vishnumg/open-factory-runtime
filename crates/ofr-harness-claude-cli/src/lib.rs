@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::anyhow;
 use async_trait::async_trait;
-use ofr_core::{ExecOptions, Harness, HarnessAuthValue, HarnessOutcome, HarnessSession, Mount, Session};
+use ofr_core::{ExecOptions, Harness, HarnessAuthValue, HarnessOutcome, HarnessSession, Mount, Session, SessionLost};
 use ofr_harness_kit::process::{CLOSE_GRACE, Command, JsonProcess, Lines};
 use ofr_harness_kit::{OFR_DIR, TOOL_OUTPUT, clip, files, host, login, text_of, transport};
 use ofr_ofs::ResolvedHarness;
@@ -89,7 +89,15 @@ pub fn mcp_config(servers: &Map<String, Value>) -> Value {
 
 /// The command line for one session. `resume` continues the session's
 /// earlier conversation, kept in the sandbox, after ofrd restarted.
-pub fn command(session_id: &str, model: &str, effort: Option<&str>, resume: bool) -> Vec<String> {
+/// `budget_usd` is what this process may spend: claude does not count what a
+/// resumed session cost before.
+pub fn command(
+    session_id: &str,
+    model: &str,
+    effort: Option<&str>,
+    budget_usd: Option<f64>,
+    resume: bool,
+) -> Vec<String> {
     let mut argv: Vec<String> = [
         CLAUDE_IN_SANDBOX,
         "-p",
@@ -110,6 +118,9 @@ pub fn command(session_id: &str, model: &str, effort: Option<&str>, resume: bool
     }
     if let Some(e) = effort.filter(|e| !e.is_empty()) {
         argv.extend(["--effort".into(), e.into()]);
+    }
+    if let Some(usd) = budget_usd {
+        argv.extend(["--max-budget-usd".into(), format!("{usd:.4}")]);
     }
     argv.extend(
         [
@@ -318,6 +329,7 @@ impl Mapper {
                     result: text.clone(),
                     is_error,
                     cost_usd: cost,
+                    over_budget: v.get("subtype").and_then(Value::as_str) == Some("error_max_budget_usd"),
                 };
                 let kind = ActivityKind::Result {
                     text,
@@ -395,6 +407,7 @@ impl Harness for ClaudeCli {
             &s.run.to_string(),
             &s.spec.harness.model,
             s.spec.harness.reasoning_level.as_deref(),
+            s.budget_usd,
             s.resume,
         );
         let (tx, turns) = mpsc::unbounded_channel();
@@ -508,7 +521,13 @@ impl Session for ClaudeSession {
         self.process.writer().send(&user_message(message));
         match self.turns.recv().await {
             Some(outcome) => Ok(outcome),
-            None => Err(self.process.exited("giving a result").await),
+            None => {
+                let e = self.process.exited("giving a result").await;
+                if self.process.stderr().contains("No conversation found with session ID") {
+                    return Err(SessionLost.into());
+                }
+                Err(e)
+            }
         }
     }
 
@@ -600,11 +619,13 @@ mod tests {
 
     #[test]
     fn command_and_mcp_config() {
-        let argv = command("sid", "", Some("high"), false);
+        let argv = command("sid", "", Some("high"), None, false);
         assert!(!argv.contains(&"--model".to_string()));
         assert!(argv.windows(2).any(|w| w == ["--effort", "high"]));
         assert!(argv.windows(2).any(|w| w == ["--session-id", "sid"]));
-        let resumed = command("sid", "", None, true);
+        let resumed = command("sid", "", None, Some(1.23456), true);
+        assert!(resumed.windows(2).any(|w| w == ["--max-budget-usd", "1.2346"]));
+        assert!(!argv.contains(&"--max-budget-usd".to_string()));
         assert!(resumed.windows(2).any(|w| w == ["--resume", "sid"]));
         assert!(!resumed.contains(&"--session-id".to_string()));
         let servers = json!({

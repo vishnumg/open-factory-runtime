@@ -16,9 +16,10 @@ use hyper::body::Incoming;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use ofr_types::{
-    Activity, AddFactory, Answer, AutomationView, CheckStart, DeliveryView, ErrorBody, FactoryChanges, FactoryConfig,
-    FactoryFileContent, FactoryFileView, FactoryView, FireAutomation, InitFactory, QuestionView, RepoRequest, RunState,
-    SecretStatus, StartCheck, SubmitTask, SystemView, TaskView, ValidateFactory, Validation, VersionView,
+    Activity, AddFactory, Answer, AutomationView, ChangeSettings, CheckStart, DeliverableId, DeliveryView, ErrorBody,
+    FactoryChanges, FactoryConfig, FactoryFileContent, FactoryFileView, FactorySettingsView, FactoryView,
+    FireAutomation, InitFactory, QuestionView, RepoRequest, RunState, SecretScope, SecretStatus, SecretView, SetSecret,
+    StartCheck, SubmitTask, SystemView, TaskView, ValidateFactory, Validation, VersionView,
 };
 use serde::de::DeserializeOwned;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -185,6 +186,17 @@ impl TaskQuery {
             format!("?{}", parts.join("&"))
         }
     }
+}
+
+fn secret_path(name: &str, scope: &SecretScope) -> String {
+    let given = [("project", &scope.project), ("factory", &scope.factory)];
+    let query: Vec<String> = given
+        .iter()
+        .filter_map(|(k, v)| v.as_ref().map(|v| format!("{k}={}", encode(v))))
+        .collect();
+    let query = query.join("&");
+    let mark = if query.is_empty() { "" } else { "?" };
+    format!("/v1/secrets/{}{mark}{query}", encode(name))
 }
 
 fn encode(s: &str) -> String {
@@ -394,8 +406,62 @@ impl Client {
 
     /// `GET /v1/factories/{f}/secrets`
     pub async fn factory_secrets(&self, name: &str) -> Result<Vec<SecretStatus>> {
-        self.call(Method::GET, &format!("/v1/factories/{}/secrets", encode(name)), None)
+        self.factory_secrets_for(name, None).await
+    }
+
+    /// `GET /v1/factories/{f}/secrets?project=owner/name`: as a task on that
+    /// repository reads them.
+    pub async fn factory_secrets_for(&self, name: &str, project: Option<&str>) -> Result<Vec<SecretStatus>> {
+        let query = project.map(|p| format!("?project={}", encode(p))).unwrap_or_default();
+        self.call(
+            Method::GET,
+            &format!("/v1/factories/{}/secrets{query}", encode(name)),
+            None,
+        )
+        .await
+    }
+
+    /// `GET /v1/tasks/{id}/deliverables/{d}`: a delivered file.
+    pub async fn deliverable(&self, task: &str, id: DeliverableId) -> Result<Bytes> {
+        let path = format!("/v1/tasks/{}/deliverables/{id}", encode(task));
+        let resp = self.send(Method::GET, &path, None).await?;
+        if !resp.status().is_success() {
+            Self::read::<serde_json::Value>(resp).await?;
+            return Err(Error::Other("ofrd sent no file".into()));
+        }
+        let body = resp.into_body().collect().await;
+        Ok(body
+            .map_err(|e| Error::Other(format!("reading the file: {e}")))?
+            .to_bytes())
+    }
+
+    /// `GET /v1/factories/{f}/settings`
+    pub async fn factory_settings(&self, name: &str) -> Result<FactorySettingsView> {
+        self.call(Method::GET, &format!("/v1/factories/{}/settings", encode(name)), None)
             .await
+    }
+
+    /// `PATCH /v1/factories/{f}/settings`
+    pub async fn change_settings(&self, name: &str, change: &ChangeSettings) -> Result<FactorySettingsView> {
+        let path = format!("/v1/factories/{}/settings", encode(name));
+        self.call(Method::PATCH, &path, Self::json(change)).await
+    }
+
+    /// `GET /v1/secrets`: the values set through ofr, by name and scope.
+    pub async fn secrets(&self) -> Result<Vec<SecretView>> {
+        self.call(Method::GET, "/v1/secrets", None).await
+    }
+
+    /// `PUT /v1/secrets/{name}`: set a value for a project, a factory or everyone.
+    pub async fn set_secret(&self, name: &str, scope: &SecretScope, value: &str) -> Result<SecretView> {
+        let body = SetSecret { value: value.into() };
+        self.call(Method::PUT, &secret_path(name, scope), Self::json(&body))
+            .await
+    }
+
+    /// `DELETE /v1/secrets/{name}`
+    pub async fn remove_secret(&self, name: &str, scope: &SecretScope) -> Result<SecretView> {
+        self.call(Method::DELETE, &secret_path(name, scope), None).await
     }
 
     /// `GET /v1/factories/{f}/identity`

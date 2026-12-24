@@ -14,11 +14,12 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use ofr_types::{ActivityKind, Answer, QuestionKind, RunState, SendMessage, TaskId, ThreadRef};
+use ofr_types::{ActivityKind, Answer, LimitOn, QuestionKind, RunState, SendMessage, TaskId, ThreadRef};
 use tokio::sync::mpsc;
 
-use crate::adapters::{Integration, OFRD_SECRETS, Secrets, Store};
+use crate::adapters::{Integration, Store};
 use crate::runtime::Runtime;
+use crate::secrets::{ReadFor, SecretValues};
 use crate::triggers::{self, Reply};
 
 /// Slack's longest message is 40,000 characters; results are cut well before.
@@ -35,6 +36,10 @@ enum Out {
     Result,
 }
 
+/// How to answer whether to try again, in a thread.
+const RETRY_HOW: &str = "_Reply `retry` in this thread to go on where it stopped, or `stop` to end the task._";
+const LIMIT_HOW: &str = "_Reply `raise 20` in this thread to set a limit of $20 and go on, or `stop`._";
+
 /// A task's way to its thread.
 pub(crate) struct Outbox {
     pub thread: ThreadRef,
@@ -49,7 +54,7 @@ impl Outbox {
     /// its integration. Posts go out one at a time, in order.
     pub fn open(
         integrations: &HashMap<String, Arc<dyn Integration>>,
-        secrets: Arc<dyn Secrets>,
+        secrets: Arc<SecretValues>,
         store: Arc<dyn Store>,
         task: TaskId,
         thread: ThreadRef,
@@ -60,7 +65,7 @@ impl Outbox {
         let at = thread.clone();
         tokio::spawn(async move {
             while let Some(out) = rx.recv().await {
-                let Some(token) = crate::adapters::secret_or_none(secrets.as_ref(), OFRD_SECRETS, secret).await else {
+                let Some(token) = secrets.get_or_none(ReadFor::ofrd(), secret).await else {
                     tracing::warn!(task = %task, secret, "cannot post to the task's thread: the secret has no value");
                     continue;
                 };
@@ -128,6 +133,30 @@ impl Outbox {
             ActivityKind::DecisionAsked { stage, prompt, .. } => {
                 self.post(format!(
                     "**Question** (stage `{stage}`): {prompt}\n_Reply in this thread to answer._"
+                ));
+            }
+            ActivityKind::RetryAsked { stage, reason, .. } => {
+                let at = match stage.as_str() {
+                    "" => String::new(),
+                    s => format!(" (stage `{s}`)"),
+                };
+                self.post(format!("**The work was cut off**{at}: {reason}\n{RETRY_HOW}"));
+            }
+            ActivityKind::Delivered { deliverable: d } => {
+                let what = match (&d.url, &d.file) {
+                    (Some(url), _) => url.clone(),
+                    (_, Some(f)) => format!("`{}`, kept with the task in ofr", f.name),
+                    _ => String::new(),
+                };
+                self.post(format!("**Delivered**: {}\n{what}", d.title));
+            }
+            ActivityKind::LimitReached { reason, limit, .. } => {
+                let whose = match limit.on {
+                    LimitOn::Task => "",
+                    LimitOn::Month => " The new limit stays for the next months.",
+                };
+                self.post(format!(
+                    "**A spending limit is reached**: {reason}.{whose}\n{LIMIT_HOW}"
                 ));
             }
             ActivityKind::Answered {
@@ -275,7 +304,12 @@ impl Runtime {
                 Err(e) => format!("could not send to the foreman: {e}"),
             });
         }
-        let name = |q: &ofr_types::QuestionView| q.gate.clone().unwrap_or_else(|| q.stage.clone());
+        let name = |q: &ofr_types::QuestionView| match &q.gate {
+            _ if q.kind == QuestionKind::Retry => "try-again".into(),
+            _ if q.kind == QuestionKind::Limit => "limit".into(),
+            Some(gate) => gate.clone(),
+            None => q.stage.clone(),
+        };
         // "approve-plan: yes" names the question; with one open, any reply answers it.
         let named = text.split_once(':').and_then(|(n, rest)| {
             let n = n.trim();
@@ -298,13 +332,13 @@ impl Runtime {
         if answer.is_empty() {
             return Some("the reply is empty".into());
         }
-        match self.answer(
+        match self.answer_question(
             &task.to_string(),
-            &q.stage,
-            q.gate.as_deref(),
+            &q.id.to_string(),
             Answer {
                 answer: answer.to_string(),
                 choice: None,
+                limit_usd: None,
                 by: Some(by),
             },
         ) {
@@ -312,7 +346,14 @@ impl Runtime {
                 out.react(&reply.message, "white_check_mark");
                 Some(format!("answered {} of task {}", name(&q), task.short()))
             }
-            Err(e) => Some(format!("could not answer {}: {e}", name(&q))),
+            Err(e) => {
+                match q.kind {
+                    QuestionKind::Retry => out.post(format!("{e}\n{RETRY_HOW}")),
+                    QuestionKind::Limit => out.post(format!("{e}\n{LIMIT_HOW}")),
+                    _ => {}
+                }
+                Some(format!("could not answer {}: {e}", name(&q)))
+            }
         }
     }
 }

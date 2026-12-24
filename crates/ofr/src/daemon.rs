@@ -13,7 +13,7 @@ use futures::StreamExt;
 use ofr_client::{ActivityQuery, Client, Error, Host, TaskQuery};
 use ofr_types::{
     Activity, ActivityKind, Answer, AutomationView, DeliveryOutcome, DeliveryView, FactoryView, FireAutomation,
-    QuestionKind, QuestionView, RunId, RunState, SubmitTask, Target, TaskView,
+    QuestionKind, QuestionView, RAISE, RETRY, RunId, RunState, STOP, SubmitTask, Target, TaskView,
 };
 use serde_json::json;
 use tokio::io::AsyncBufReadExt;
@@ -161,6 +161,7 @@ pub struct RunArgs {
     pub detach: bool,
     pub repos: Vec<ofr_types::RepoRequest>,
     pub labels: Vec<(String, String)>,
+    pub limit: Option<f64>,
 }
 
 pub async fn run(ctx: &Ctx, args: RunArgs) -> u8 {
@@ -180,6 +181,7 @@ pub async fn run(ctx: &Ctx, args: RunArgs) -> u8 {
         prompt: args.prompt,
         repos: args.repos,
         labels: args.labels.into_iter().collect(),
+        limit_usd: args.limit,
     };
     let task = match client.submit(&name, &request).await {
         Ok(t) => t,
@@ -216,12 +218,12 @@ pub(crate) async fn client_and_factory(
     Ok((client, name))
 }
 
-pub async fn secret_ls(ctx: &Ctx, factory: Option<&str>, dir: Option<&Path>) -> u8 {
+pub async fn secret_ls(ctx: &Ctx, factory: Option<&str>, dir: Option<&Path>, project: Option<&str>) -> u8 {
     let (client, name) = match client_and_factory(ctx, factory, dir).await {
         Ok(x) => x,
         Err(code) => return code,
     };
-    match client.factory_secrets(&name).await {
+    match client.factory_secrets_for(&name, project).await {
         Ok(list) if ctx.json => outln!("{}", serde_json::to_string(&list).unwrap()),
         Ok(list) if list.is_empty() => outln!("factory `{name}` needs no secrets"),
         Ok(list) => {
@@ -238,8 +240,65 @@ pub async fn secret_ls(ctx: &Ctx, factory: Option<&str>, dir: Option<&Path>) -> 
     OK
 }
 
+pub async fn secret_set(ctx: &Ctx, name: &str, scope: &ofr_types::SecretScope) -> u8 {
+    let value = match secret_value(name) {
+        Ok(v) => v,
+        Err(e) => return ctx.fail(&format!("could not read the value: {e}")),
+    };
+    let client = match connect(ctx).await {
+        Ok(c) => c,
+        Err(e) => return ctx.fail(&e),
+    };
+    match client.set_secret(name, scope, &value).await {
+        Ok(s) => secret_changed(ctx, &s, "set"),
+        Err(e) => ctx.api_fail(&e),
+    }
+}
+
+pub async fn secret_rm(ctx: &Ctx, name: &str, scope: &ofr_types::SecretScope) -> u8 {
+    let client = match connect(ctx).await {
+        Ok(c) => c,
+        Err(e) => return ctx.fail(&e),
+    };
+    match client.remove_secret(name, scope).await {
+        Ok(s) => secret_changed(ctx, &s, "removed"),
+        Err(e) => ctx.api_fail(&e),
+    }
+}
+
+/// The value, never an argument, so it stays out of the shell's history: asked
+/// for without showing it, or standard input without its last line break.
+fn secret_value(name: &str) -> std::io::Result<String> {
+    use std::io::{IsTerminal, Read};
+    if std::io::stdin().is_terminal() {
+        return rpassword::prompt_password(format!("value of {name}: "));
+    }
+    let mut value = String::new();
+    std::io::stdin().read_to_string(&mut value)?;
+    let end = value.trim_end_matches(['\r', '\n']).len();
+    value.truncate(end);
+    Ok(value)
+}
+
+fn secret_changed(ctx: &Ctx, s: &ofr_types::SecretView, what: &str) -> u8 {
+    if ctx.json {
+        outln!("{}", serde_json::to_string(s).unwrap());
+        return OK;
+    }
+    let whom = match (&s.project, &s.factory) {
+        (Some(p), _) => format!("the project {p}"),
+        (_, Some(f)) => format!("the factory {f}"),
+        _ => "everyone".into(),
+    };
+    outln!("{} {what} for {whom}", s.name);
+    OK
+}
+
 fn secret_source(s: &ofr_types::SecretStatus) -> &'static str {
     match s.source {
+        Some(ofr_types::SecretSource::Project) => "project",
+        Some(ofr_types::SecretSource::Factory) => "factory",
+        Some(ofr_types::SecretSource::Everyone) => "everyone",
         Some(ofr_types::SecretSource::Environment) => "environment",
         Some(ofr_types::SecretSource::Infisical) => "infisical",
         None if s.error.is_some() => "unreadable",
@@ -624,16 +683,16 @@ async fn post_answer(
     let body = Answer {
         answer: answer.to_string(),
         choice: None,
+        limit_usd: None,
         by: answerer(by),
     };
-    match &q.gate {
-        Some(g) => client.answer_gate(task, &q.stage, g, &body).await,
-        None => client.answer_decision(task, &q.stage, &body).await,
-    }
+    client.answer_question(task, q.id, &body).await
 }
 
 fn describe(q: &QuestionView) -> String {
     match &q.gate {
+        _ if q.kind == QuestionKind::Retry => "whether to try again".into(),
+        _ if q.kind == QuestionKind::Limit => "the spending limit".into(),
         Some(g) => format!("gate `{g}` of stage `{}`", q.stage),
         None => format!("the question at stage `{}`", q.stage),
     }
@@ -669,6 +728,7 @@ pub async fn answer(
             let body = Answer {
                 answer: answer.to_string(),
                 choice: None,
+                limit_usd: None,
                 by: answerer(by),
             };
             return match client
@@ -822,6 +882,79 @@ pub async fn factory_rm(ctx: &Ctx, name: &str) -> u8 {
     OK
 }
 
+/// List what a task handed over, or save its files in `output`.
+pub async fn deliverables(ctx: &Ctx, id: &str, output: Option<&Path>) -> u8 {
+    let client = match connect(ctx).await {
+        Ok(c) => c,
+        Err(e) => return ctx.fail(&e),
+    };
+    let task = match client.task(id).await {
+        Ok(t) => t,
+        Err(e) => return ctx.api_fail(&e),
+    };
+    if ctx.json {
+        outln!("{}", serde_json::to_string(&task.deliverables).unwrap());
+    } else if task.deliverables.is_empty() {
+        eprintln!("task {} has delivered nothing", task.id.short());
+    }
+    let mut code = OK;
+    for (i, d) in task.deliverables.iter().enumerate() {
+        let Some(file) = &d.file else {
+            if !ctx.json {
+                outln!("{}  {}", d.title, d.url.as_deref().unwrap_or_default());
+            }
+            continue;
+        };
+        if !ctx.json {
+            outln!("{}  {} ({})", d.title, file.name, size_text(file.size_bytes));
+        }
+        // Only the newest version of each is saved.
+        let newer = task.deliverables[i + 1..].iter().any(|later| later.title == d.title);
+        let Some(dir) = output.filter(|_| !newer) else {
+            continue;
+        };
+        let to = dir.join(&file.name);
+        let body = match client.deliverable(&task.id.to_string(), d.id).await {
+            Ok(b) => b,
+            Err(e) => return ctx.api_fail(&e),
+        };
+        let saved = std::fs::create_dir_all(dir)
+            .and_then(|_| std::fs::File::create_new(&to))
+            .and_then(|mut f| std::io::Write::write_all(&mut f, &body));
+        match saved {
+            Ok(()) => eprintln!("saved {}", to.display()),
+            Err(e) => code = ctx.fail(&format!("could not save {}: {e}", to.display())),
+        }
+    }
+    code
+}
+
+/// Show a factory's spending limits, after changing those given.
+pub async fn factory_limits(ctx: &Ctx, name: &str, change: &ofr_types::ChangeSettings) -> u8 {
+    let client = match connect(ctx).await {
+        Ok(c) => c,
+        Err(e) => return ctx.fail(&e),
+    };
+    let settings = match *change == ofr_types::ChangeSettings::default() {
+        true => client.factory_settings(name).await,
+        false => client.change_settings(name, change).await,
+    };
+    let limit = |l: Option<f64>| l.map_or("no limit".into(), |usd| format!("${usd:.2}"));
+    match settings {
+        Ok(s) if ctx.json => outln!("{}", serde_json::to_string(&s).unwrap()),
+        Ok(s) => {
+            outln!("a task    {}", limit(s.settings.task_limit_usd));
+            outln!(
+                "a month   {}, ${:.2} spent in this one",
+                limit(s.settings.month_limit_usd),
+                s.month_spent_usd
+            );
+        }
+        Err(e) => return ctx.api_fail(&e),
+    }
+    OK
+}
+
 pub async fn factory_ls(ctx: &Ctx) -> u8 {
     let client = match connect(ctx).await {
         Ok(c) => c,
@@ -883,6 +1016,16 @@ async fn follow(ctx: &Ctx, client: &Client, task: &TaskView) -> u8 {
                         ActivityKind::DecisionAsked { question, stage, prompt } => {
                             open.push(question_of(&a, *question, stage, None, prompt));
                         }
+                        ActivityKind::RetryAsked { question, stage, reason } => {
+                            let mut q = question_of(&a, *question, stage, None, reason);
+                            q.kind = QuestionKind::Retry;
+                            open.push(q);
+                        }
+                        ActivityKind::LimitReached { question, stage, reason, .. } => {
+                            let mut q = question_of(&a, *question, stage, None, reason);
+                            q.kind = QuestionKind::Limit;
+                            open.push(q);
+                        }
                         ActivityKind::YourTurn { question, message } => {
                             let mut q = question_of(&a, *question, "", None, message);
                             q.kind = QuestionKind::Reply;
@@ -897,7 +1040,7 @@ async fn follow(ctx: &Ctx, client: &Client, task: &TaskView) -> u8 {
                         }
                         _ => {}
                     }
-                    if interactive && !open.is_empty() && matches!(a.kind, ActivityKind::GateOpened { .. } | ActivityKind::DecisionAsked { .. }) {
+                    if interactive && !open.is_empty() && matches!(a.kind, ActivityKind::GateOpened { .. } | ActivityKind::DecisionAsked { .. } | ActivityKind::RetryAsked { .. } | ActivityKind::LimitReached { .. }) {
                         eprintln!("type the answer to {} and press Enter:", describe(&open[0]));
                     }
                     if interactive && matches!(a.kind, ActivityKind::YourTurn { .. }) {
@@ -957,6 +1100,7 @@ fn question_of(
         prompt: prompt.to_string(),
         outputs: None,
         note: None,
+        limit: None,
         opened_at: a.time,
         answers: vec![],
         answer: None,
@@ -1132,6 +1276,28 @@ impl Printer {
                 "{} {}\nanswer with: ofr answer {} --stage {stage} \"<answer>\"",
                 self.bold(&format!("question at {stage}:")),
                 prompt.trim(),
+                self.task
+            ),
+            ActivityKind::RetryAsked { reason, .. } => format!(
+                "{} {}\ngo on or end it with: ofr answer {} {RETRY} (or {STOP})",
+                self.bold("the work was cut off:"),
+                reason.trim(),
+                self.task
+            ),
+            ActivityKind::Delivered { deliverable: d } => format!(
+                "{} {} {}",
+                self.bold("delivered:"),
+                d.title,
+                self.dim(&match (&d.url, &d.file) {
+                    (Some(url), _) => url.clone(),
+                    (_, Some(f)) => format!("({}, {})", f.name, size_text(f.size_bytes)),
+                    _ => String::new(),
+                })
+            ),
+            ActivityKind::LimitReached { reason, .. } => format!(
+                "{} {}\nset a new limit in dollars and go on, or end it: ofr answer {} \"{RAISE} 20\" (or {STOP})",
+                self.bold("a spending limit is reached:"),
+                reason.trim(),
                 self.task
             ),
             ActivityKind::YourTurn { .. } => self.bold("your turn"),
@@ -1441,6 +1607,8 @@ mod tests {
             repos: vec![],
             factory_commit: None,
             cost_usd: None,
+            deliverables: vec![],
+            limit_usd: None,
         };
         let short = t.id.short();
         assert_eq!(

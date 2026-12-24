@@ -312,6 +312,7 @@ impl Session for AcpSession {
             result,
             is_error,
             cost_usd: cost,
+            over_budget: false,
         })
     }
 

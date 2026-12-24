@@ -427,6 +427,7 @@ impl Events {
             result: text,
             is_error,
             cost_usd: None,
+            over_budget: false,
         };
         if answers {
             self.asked.fetch_sub(1, Ordering::SeqCst);

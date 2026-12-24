@@ -95,6 +95,11 @@ id!(
     /// A benchmark run: one start of a suite's trials (§5.8).
     BenchmarkRunId
 );
+
+id!(
+    /// Identifies something a task handed over.
+    DeliverableId
+);
 id!(
     /// A question put to a person: a gate opening or a missing decision.
     QuestionId
@@ -355,11 +360,55 @@ pub struct SecretStatus {
     pub error: Option<String>,
 }
 
-/// Where a secret's value comes from: the store ofrd's secrets adapter
-/// reads. Values are set there, never through ofr.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// Whom a secret value set through ofr is for: a project, a factory, or, with
+/// neither, everyone.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SecretScope {
+    /// A repository, `owner/name` or `forge:owner/name`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    /// A factory's name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub factory: Option<String>,
+}
+
+/// `PUT /v1/secrets/{name}`: the value to keep. ofr never returns it.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetSecret {
+    pub value: String,
+}
+
+impl fmt::Debug for SetSecret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SetSecret(..)")
+    }
+}
+
+/// A secret value set through ofr: its name and whom it is for, not the value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SecretView {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub factory: Option<String>,
+    pub set_at: Timestamp,
+}
+
+/// Where a secret's value comes from. The first that has one wins, in this
+/// order; the first three are set through ofr.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum SecretSource {
+    /// Set for the task's project.
+    Project,
+    /// Set for the factory.
+    Factory,
+    /// Set for everyone.
+    Everyone,
     /// ofrd's environment.
     Environment,
     /// The Infisical project named in ofrd.toml's `[secrets.infisical]`.
@@ -494,6 +543,9 @@ pub struct SubmitTask {
     /// given. ofr reads nothing into them; `GET /v1/tasks?label=` finds tasks by them.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub labels: BTreeMap<String, String>,
+    /// What the task may spend before it asks. Default: the factory's `taskLimitUsd`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit_usd: Option<f64>,
 }
 
 /// `POST /v1/factories/{f}/check`: what a task with this target and these
@@ -644,6 +696,40 @@ pub struct TaskView {
     /// has reported a cost.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost_usd: Option<f64>,
+    /// What it may spend before it asks a person; absent without a limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit_usd: Option<f64>,
+    /// What its runs handed over, oldest first. A later one with the same
+    /// title is a newer version.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deliverables: Vec<DeliverableView>,
+}
+
+/// A file or a link a run handed over with the `deliver` tool.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeliverableView {
+    pub id: DeliverableId,
+    /// The run that delivered it.
+    pub run: RunId,
+    pub title: String,
+    /// The file, which `GET /v1/tasks/{id}/deliverables/{d}` returns.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<DeliveredFile>,
+    /// The link, when it is not a file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    pub delivered_at: Timestamp,
+}
+
+/// A delivered file, as it was in the sandbox at that moment.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeliveredFile {
+    pub name: String,
+    /// Guessed from the name.
+    pub media_type: String,
+    pub size_bytes: u64,
 }
 
 /// Which benchmark trial a task is.
@@ -1099,6 +1185,91 @@ pub struct ScoreRequest {
     pub scorer: Option<String>,
 }
 
+/// The answer that goes on after a run was cut off.
+pub const RETRY: &str = "retry";
+/// The answer that ends a run that was cut off.
+pub const STOP: &str = "stop";
+
+/// The answer to a [`QuestionKind::Limit`] question that sets a higher limit,
+/// `limitUsd`, and goes on. The other one is [`STOP`].
+pub const RAISE: &str = "raise";
+
+/// What a spending limit is on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LimitOn {
+    /// One task, all its runs and judging included.
+    Task,
+    /// All tasks of the factory in this calendar month.
+    Month,
+}
+
+/// A spending limit and what it had come to. Costs are the harness's
+/// estimates, not a bill.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpendingLimit {
+    pub on: LimitOn,
+    pub limit_usd: f64,
+    pub spent_usd: f64,
+}
+
+/// `GET /v1/factories/{f}/settings`: what ofr keeps about a factory outside
+/// its files. `null` is no limit.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FactorySettings {
+    /// What a new task may spend, unless it was started with its own limit.
+    #[serde(default = "task_limit")]
+    pub task_limit_usd: Option<f64>,
+    /// What all the factory's tasks may spend in a calendar month.
+    #[serde(default = "month_limit")]
+    pub month_limit_usd: Option<f64>,
+}
+
+fn task_limit() -> Option<f64> {
+    Some(10.0)
+}
+
+fn month_limit() -> Option<f64> {
+    Some(150.0)
+}
+
+impl Default for FactorySettings {
+    fn default() -> Self {
+        Self {
+            task_limit_usd: task_limit(),
+            month_limit_usd: month_limit(),
+        }
+    }
+}
+
+/// A factory's settings, and what they apply to now.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FactorySettingsView {
+    #[serde(flatten)]
+    pub settings: FactorySettings,
+    /// What the factory's tasks have spent in this calendar month.
+    pub month_spent_usd: f64,
+}
+
+/// `PATCH /v1/factories/{f}/settings`: a field left out stays as it is, and
+/// `null` removes the limit.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ChangeSettings {
+    #[serde(default, deserialize_with = "given", skip_serializing_if = "Option::is_none")]
+    pub task_limit_usd: Option<Option<f64>>,
+    #[serde(default, deserialize_with = "given", skip_serializing_if = "Option::is_none")]
+    pub month_limit_usd: Option<Option<f64>>,
+}
+
+/// A field that is there, `null` included.
+fn given<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Option<f64>>, D::Error> {
+    Option::deserialize(d).map(Some)
+}
+
 /// What a question asks for.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1111,6 +1282,20 @@ pub enum QuestionKind {
     /// The foreman's turn ended and it waits for your next message: the task
     /// is a conversation (ofr's choice). Answered with `POST /v1/tasks/{id}/messages`.
     Reply,
+    /// The run was cut off or could not start (ofr's choice): [`RETRY`] goes on
+    /// where it stopped, [`STOP`] ends it. The prompt says what happened.
+    Retry,
+    /// A spending limit is reached (ofr's choice): [`RAISE`] with a higher
+    /// `limitUsd` goes on, [`STOP`] ends the run. `limit` has the numbers.
+    Limit,
+}
+
+impl QuestionKind {
+    /// Whether the run asks if it may go on, so that no other answers count
+    /// and nobody answering ends it.
+    pub fn asks_to_go_on(self) -> bool {
+        matches!(self, Self::Retry | Self::Limit)
+    }
 }
 
 /// A question a run put to a person: a blueprint gate (§5.3), the missing
@@ -1143,6 +1328,9 @@ pub struct QuestionView {
     /// question takes free text only.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub answers: Vec<String>,
+    /// The spending limit that was reached, as it was then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<SpendingLimit>,
     pub opened_at: Timestamp,
     /// The answer as the agent reads it: free text, or the choice with any comment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1175,6 +1363,9 @@ pub struct Answer {
     /// One of the question's `answers`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub choice: Option<String>,
+    /// The new limit, with the choice [`RAISE`]. The answer `raise 20` says the same.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit_usd: Option<f64>,
     /// Who is answering. The control socket is owner-only, so this is a label.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub by: Option<String>,
@@ -1348,7 +1539,26 @@ pub enum ActivityKind {
         stage: String,
         prompt: String,
     },
-    /// A person answered a gate or a decision.
+    /// The run was cut off or could not start, and it asks a person whether to
+    /// try again or stop; it is BLOCKED until answered. `stage` is empty
+    /// outside a blueprint.
+    RetryAsked {
+        question: QuestionId,
+        stage: String,
+        reason: String,
+    },
+    /// A spending limit is reached, and the run asks a person whether to raise
+    /// it or stop; it is BLOCKED until answered. `stage` is empty outside a
+    /// blueprint.
+    LimitReached {
+        question: QuestionId,
+        stage: String,
+        reason: String,
+        limit: SpendingLimit,
+    },
+    /// A run handed over a file or a link.
+    Delivered { deliverable: Box<DeliverableView> },
+    /// A person answered a gate, a decision, or whether to go on.
     Answered {
         question: QuestionId,
         stage: String,

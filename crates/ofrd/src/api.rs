@@ -8,13 +8,14 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header}
 use axum::middleware::Next;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use futures::{Stream, StreamExt};
 use ofr_core::{ActivityFilter, Runtime, RuntimeError, ScoreFilter, TaskFilter};
 use ofr_types::{
-    API_VERSION, AddFactory, Answer, CheckStart, ErrorBody, FactoryChanges, FireAutomation, FolderEntry, FolderListing,
-    QuestionView, SecretStatus, StartCheck, SubmitTask, SystemView, ValidateFactory, Validation, VersionView,
+    API_VERSION, AddFactory, Answer, ChangeSettings, CheckStart, DeliveredFile, ErrorBody, FactoryChanges,
+    FactorySettingsView, FireAutomation, FolderEntry, FolderListing, QuestionView, SecretScope, SecretStatus,
+    SecretView, SetSecret, StartCheck, SubmitTask, SystemView, ValidateFactory, Validation, VersionView,
 };
 use serde::Deserialize;
 use subtle::ConstantTimeEq;
@@ -54,6 +55,12 @@ pub fn router(rt: Runtime, system: SystemView) -> Router {
         .route("/v1/benchmark-runs", get(benchmark_runs))
         .route("/v1/benchmark-runs/{id}", get(benchmark_run))
         .route("/v1/benchmark-runs/{id}/cancel", post(cancel_benchmark))
+        .route(
+            "/v1/factories/{f}/settings",
+            get(factory_settings).patch(change_settings),
+        )
+        .route("/v1/secrets", get(secrets))
+        .route("/v1/secrets/{name}", put(set_secret).delete(remove_secret))
         .route("/v1/validate", post(validate))
         .route("/v1/folders", get(folders))
         .route("/v1/sandboxes", get(sandboxes))
@@ -65,6 +72,7 @@ pub fn router(rt: Runtime, system: SystemView) -> Router {
         .route("/v1/tasks/{id}/stages/{stage}/decision", post(answer_decision))
         .route("/v1/tasks/{id}/messages", post(send_message))
         .route("/v1/tasks/{id}/end", post(end_task))
+        .route("/v1/tasks/{id}/deliverables/{d}", get(deliverable))
         .route("/v1/tasks/{id}/scores", get(task_scores).post(score_task))
         .route("/v1/activity", get(activity))
         .with_state(rt)
@@ -110,7 +118,7 @@ pub fn tcp_router(api: Router, token: String, cors_origins: &[String]) -> anyhow
         .collect::<Result<Vec<_>, _>>()?;
     let cors = CorsLayer::new()
         .allow_origin(AllowOrigin::list(origins))
-        .allow_methods([Method::GET, Method::POST, Method::DELETE])
+        .allow_methods([Method::GET, Method::POST, Method::PUT, Method::PATCH, Method::DELETE])
         .allow_headers([
             header::AUTHORIZATION,
             header::CONTENT_TYPE,
@@ -256,8 +264,86 @@ async fn change_factory(
     Ok(Json(rt.change_factory(&f, body).await?))
 }
 
-async fn factory_secrets(State(rt): State<Runtime>, Path(f): Path<String>) -> ApiResult<Vec<SecretStatus>> {
-    Ok(Json(rt.factory_secrets(&f).await?))
+#[derive(Deserialize)]
+struct SecretsQuery {
+    project: Option<String>,
+}
+
+async fn factory_secrets(
+    State(rt): State<Runtime>,
+    Path(f): Path<String>,
+    Query(q): Query<SecretsQuery>,
+) -> ApiResult<Vec<SecretStatus>> {
+    Ok(Json(rt.factory_secrets(&f, q.project.as_deref()).await?))
+}
+
+/// An agent wrote the file, so a browser is told to save it, and not to run
+/// what is in it as part of this site.
+fn file_headers(info: &DeliveredFile) -> [(HeaderName, String); 5] {
+    let name: String = info
+        .name
+        .bytes()
+        .map(|b| match b {
+            b if b.is_ascii_alphanumeric() || b"-._~".contains(&b) => (b as char).to_string(),
+            b => format!("%{b:02X}"),
+        })
+        .collect();
+    [
+        (header::CONTENT_TYPE, info.media_type.clone()),
+        (header::CONTENT_LENGTH, info.size_bytes.to_string()),
+        (
+            header::CONTENT_DISPOSITION,
+            format!("attachment; filename*=UTF-8''{name}"),
+        ),
+        (header::X_CONTENT_TYPE_OPTIONS, "nosniff".into()),
+        (header::CONTENT_SECURITY_POLICY, "sandbox".into()),
+    ]
+}
+
+async fn deliverable(
+    State(rt): State<Runtime>,
+    Path((task, id)): Path<(String, String)>,
+) -> Result<Response, ApiError> {
+    let (d, path) = rt.deliverable(&task, &id)?;
+    let file = tokio::fs::File::open(&path)
+        .await
+        .map_err(|e| RuntimeError::Internal(anyhow::anyhow!("reading {}: {e}", path.display())))?;
+    let headers = file_headers(&d.file.unwrap_or_default());
+    let body = axum::body::Body::from_stream(tokio_util::io::ReaderStream::new(file));
+    Ok((headers, body).into_response())
+}
+
+async fn factory_settings(State(rt): State<Runtime>, Path(f): Path<String>) -> ApiResult<FactorySettingsView> {
+    Ok(Json(rt.factory_settings(&f)?))
+}
+
+async fn change_settings(
+    State(rt): State<Runtime>,
+    Path(f): Path<String>,
+    Json(body): Json<ChangeSettings>,
+) -> ApiResult<FactorySettingsView> {
+    Ok(Json(rt.change_settings(&f, body)?))
+}
+
+async fn secrets(State(rt): State<Runtime>) -> ApiResult<Vec<SecretView>> {
+    Ok(Json(rt.secrets()?))
+}
+
+async fn set_secret(
+    State(rt): State<Runtime>,
+    Path(name): Path<String>,
+    Query(scope): Query<SecretScope>,
+    Json(body): Json<SetSecret>,
+) -> ApiResult<SecretView> {
+    Ok(Json(rt.set_secret(&name, scope, body)?))
+}
+
+async fn remove_secret(
+    State(rt): State<Runtime>,
+    Path(name): Path<String>,
+    Query(scope): Query<SecretScope>,
+) -> ApiResult<SecretView> {
+    Ok(Json(rt.remove_secret(&name, scope)?))
 }
 
 async fn factory_identity(State(rt): State<Runtime>, Path(f): Path<String>) -> ApiResult<ofr_types::IdentityView> {

@@ -65,7 +65,15 @@ These follow directly from the spec and are not choices:
   (§5.2). With one it offers `finish_stage` and `open_gate`, and the core starts
   every child run. A factory's own MCP server named `ofr` is replaced, with a
   notice.
+- **Every run but a judge's has a `deliver` tool**, which hands a file or a link to
+  the person. ofr keeps the file after the sandbox is gone, and judges get it.
 - **`${NAME}` in MCP server settings expands only declared secrets.**
+- **Where secret values come from** is left to the runtime. A value set in ofr
+  belongs to a project (a repository the task was started with, or its GitHub
+  event's), a factory or everyone; the first found wins in that order, then
+  `ofrd`'s environment, then its secret store. One that cannot be read stops the
+  run, as do two projects of one task with different values. A harness's logins
+  are read from one of these places together.
 - **Secret values are redacted** from activity and logs (values of 6 or more
   characters).
 - **Cloud identity fails closed**: a run with `cloudProviders` ends as `ERROR`
@@ -295,18 +303,28 @@ infrastructure-killed task as `ERROR`, not retryable.
   replays each unfinished task from the top, taking those steps from the journal
   without repeating, recording or broadcasting them, until it reaches where the
   task was. Tasks that were waiting for a person, or had not started, continue.
-- A turn, or a sandbox being prepared, that was cut off ends as `ERROR`, and its
-  stage and task fail as they would for any failed run. Nothing that ended is
-  started again: there are no automatic retries.
+- A turn, or a sandbox being prepared, that was cut off, that failed, or that
+  wrote nothing for `turn_silence_hours`, puts a `retry` question to a person
+  instead of ending its task: `retry` goes on in the same session and sandbox, or
+  starts the run over when they are gone, and `stop` (also after
+  `conversation_end_days` without an answer) ends the run as `ERROR` or `FAILED`,
+  and its stage and task with it. Nothing is tried again without that answer. Runs
+  an agent spawned, benchmark trials and judges end without asking.
+- **Spending limits**: a task (default $10) or a factory in a calendar month
+  (default $150) that has spent its limit puts a `limit` question to a person
+  before its next run or turn: `raise` it, or `stop`, which ends the run as
+  `FAILED`. The harness gets what is left as its own budget. Runs an agent
+  spawned, benchmark trials and judges end without asking.
 - A resumed run keeps its container, started again if the host stopped it. Its
-  session continues where the agent kept it, such as with `claude --resume`, with a new control-server token, and
-  its secrets are read again, never stored.
+  session continues where the agent kept it, such as with `claude --resume`, with a
+  new control-server token, and its secrets are read again, so it takes values set
+  meanwhile.
 - Each task runs from a copy of its factory taken when the factory was added
   (`factory.yaml`, `stages/`, `workers/`, `skills/` and the other §2
   directories), so an edit reaches only tasks started after `ofr factory add`
   runs again. Copies no factory or task uses are removed.
-- Stopping `ofrd` interrupts turns in progress and leaves waiting tasks and their
-  containers for the next `ofrd`.
+- Stopping `ofrd` interrupts turns in progress, which then ask, and leaves waiting
+  tasks and their containers for the next `ofrd`.
 
 ## Scorers
 

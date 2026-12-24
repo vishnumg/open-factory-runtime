@@ -13,7 +13,7 @@ use ofr_ofs::RunSpec;
 use ofr_ofs::model::{AuthSource, InstanceShape, LinuxPlatform, Os, Platform, RunnerFile};
 use ofr_types::{
     ACTIVITY_SCHEMA, Activity, ActivityKind, Answer, EndTask, FactoryView, QuestionId, QuestionKind, QuestionView,
-    RepoRequest, RunId, RunState, RunView, SendMessage, SubmitTask, TaskId, TaskView,
+    RAISE, RETRY, RepoRequest, RunId, RunState, RunView, STOP, SendMessage, SubmitTask, TaskId, TaskView,
 };
 use serde_json::{Map, Value};
 use tokio::sync::broadcast;
@@ -22,8 +22,9 @@ use tokio_util::sync::CancellationToken;
 use crate::adapters::*;
 use crate::control::{CONTROL_SERVER_NAME, ControlServer, Point, RunControl};
 use crate::egress::{Egress, EgressPolicy};
-use crate::journal::{INTERRUPTED, Recovery, Replay, Step};
+use crate::journal::{CUT_OFF, INTERRUPTED, Recovery, Replay, Step};
 use crate::scope::Entry;
+use crate::secrets::{ReadFor, SecretValues, WithEnv};
 
 /// Where a run finds the payload of the event that started its task.
 pub const EVENT_PAYLOAD: &str = "/ofr/event-payload.json";
@@ -45,11 +46,17 @@ pub struct RuntimeConfig {
     pub conversation_sleep: std::time::Duration,
     /// How long a conversation waits for your message before it ends.
     pub conversation_end: std::time::Duration,
+    /// How long a turn may go without any output from the task's agents
+    /// before it counts as cut off. `None` lets it wait forever.
+    pub turn_silence: Option<std::time::Duration>,
     /// How often each followed pull request is checked.
     pub follow_interval: std::time::Duration,
     /// Where ofrd keeps its OIDC signing key for cloud identity, created on
     /// first start. `None` turns cloud identity off.
     pub identity_key: Option<PathBuf>,
+    /// The file that keeps secret values set through the API, readable by
+    /// ofrd's user only. `None` lets none be set.
+    pub secrets_file: Option<PathBuf>,
     /// The ingress's public URL. The OIDC issuer is `<ingress_url>/oidc`.
     pub ingress_url: Option<String>,
     /// Where traces are exported. `None` exports none.
@@ -65,8 +72,10 @@ impl Default for RuntimeConfig {
             control_host: None,
             conversation_sleep: std::time::Duration::from_secs(30 * 60),
             conversation_end: std::time::Duration::from_secs(7 * 24 * 3600),
+            turn_silence: Some(std::time::Duration::from_secs(2 * 3600)),
             follow_interval: std::time::Duration::from_secs(60),
             identity_key: None,
+            secrets_file: None,
             ingress_url: None,
             telemetry: None,
         }
@@ -148,7 +157,7 @@ pub(crate) struct TaskCtx {
     pub cancel: CancellationToken,
     sandboxes: Mutex<Vec<Arc<dyn Sandbox>>>,
     /// Secret values seen by any of its runs, redacted from activity.
-    secret_values: RwLock<HashSet<String>>,
+    pub(crate) secret_values: RwLock<HashSet<String>>,
     /// Runs waiting for a person, by question.
     pub waiters: Mutex<HashMap<QuestionId, tokio::sync::oneshot::Sender<QuestionView>>>,
     /// After a restart, answers to questions that were open, taken before
@@ -159,6 +168,8 @@ pub(crate) struct TaskCtx {
     /// Repositories requested at launch, or by the automation that started
     /// the task, prepared for every run (§5.1, §4).
     pub launch_repos: Vec<ofr_ofs::ResolvedRepo>,
+    /// The repositories the task was started for, whose own secrets it reads.
+    pub projects: Vec<String>,
     /// The root run's spec, when an automation overrides its worker's (§4).
     pub root_spec: Option<RunSpec>,
     /// The event that started the task, written into every run's sandbox.
@@ -179,6 +190,9 @@ pub(crate) struct TaskCtx {
     opening: Mutex<HashMap<RunId, String>>,
     /// Turns and sandbox preparations in progress, which a stop interrupts.
     active: AtomicUsize,
+    /// Runs their agent spawned with `spawn_worker` that have not ended: the
+    /// run that waits for each, and what ends it when that run is cut off.
+    spawned: Mutex<HashMap<RunId, (RunId, CancellationToken)>>,
     /// The thread the task talks in, when it started in one.
     pub outbox: Option<crate::conversation::Outbox>,
     /// The task's flow, aborted when ofrd stops while the task waits.
@@ -206,13 +220,21 @@ pub(crate) struct TaskCtx {
     /// keeps no journal and never changes its task's row (see `scoring`).
     pub judge: Option<Vec<String>>,
     /// Files written into every run's sandbox before its session starts.
-    pub files: Vec<(String, Vec<u8>)>,
+    pub files: Vec<(String, crate::deliverables::Evidence)>,
     /// The benchmark trial the task is: its configuration's overrides apply
     /// to every run, and its pinned commits are checked out (§5.8).
     pub trial: Option<crate::benchmarks::Trial>,
 }
 
 impl TaskCtx {
+    /// Whose secrets the task's runs read.
+    pub(crate) fn reads(&self) -> ReadFor<'_> {
+        ReadFor {
+            factory: &self.factory.view.name,
+            projects: &self.projects,
+        }
+    }
+
     /// Someone wrote: the time until the task's sandboxes sleep starts again.
     pub fn touch(&self) {
         *self.last_active.lock().unwrap() = tokio::time::Instant::now();
@@ -221,6 +243,17 @@ impl TaskCtx {
     /// When the task, which began to wait at `since`, has been idle for `period`.
     pub fn idle_at(&self, since: tokio::time::Instant, period: std::time::Duration) -> tokio::time::Instant {
         since.max(*self.last_active.lock().unwrap()) + period
+    }
+
+    /// What ends `run` when the run that spawned it is cut off.
+    fn cut_off(&self, run: RunId) -> CancellationToken {
+        let spawned = self.spawned.lock().unwrap();
+        spawned.get(&run).map(|(_, t)| t.clone()).unwrap_or_default()
+    }
+
+    /// Whether an agent's `spawn_worker` call in `run` waits for its answer.
+    fn waits_for_spawned(&self, run: RunId) -> bool {
+        self.spawned.lock().unwrap().values().any(|(by, _)| *by == run)
     }
 
     /// The run spec for a run of `worker`: the automation's for the root
@@ -315,11 +348,15 @@ pub(crate) struct Start {
     pub payload: Option<Value>,
     pub trial: Option<crate::benchmarks::Trial>,
     pub labels: BTreeMap<String, String>,
+    /// What the task may spend; its factory's `taskLimitUsd` without one.
+    pub limit_usd: Option<f64>,
     /// The submission this task answers: its `Idempotency-Key` and what was asked for.
     pub submission: Option<(String, String)>,
 }
 
 pub(crate) struct Inner {
+    /// Every secret is read through this, never from the adapter itself.
+    pub secrets: Arc<SecretValues>,
     pub adapters: Adapters,
     pub(crate) config: RuntimeConfig,
     pub(crate) control: Arc<ControlServer>,
@@ -380,6 +417,47 @@ impl Inner {
         ctx.touch();
         ctx.inbox_ready.notify_one();
         Ok(true)
+    }
+
+    /// Record the answer to the open question `q` and let its run go on.
+    pub(crate) fn settle(
+        &self,
+        ctx: &TaskCtx,
+        q: &QuestionView,
+        answer: Answer,
+        what: &str,
+    ) -> Result<QuestionView, RuntimeError> {
+        let (choice, text) = chosen(q, &answer).map_err(RuntimeError::Invalid)?;
+        let Some(waiter) = ctx.waiters.lock().unwrap().remove(&q.id) else {
+            return Err(ended(ctx.id, what));
+        };
+        let answered = QuestionView {
+            answer: Some(text),
+            choice,
+            answered_by: answer.by.filter(|b| !b.trim().is_empty()),
+            answered_at: Some(Timestamp::now()),
+            ..q.clone()
+        };
+        // A failed save leaves the question waiting, not dropped.
+        if let Err(e) = self.adapters.store.put_question(&answered) {
+            ctx.waiters.lock().unwrap().insert(q.id, waiter);
+            return Err(e.into());
+        }
+        emit(
+            self,
+            ctx,
+            Some(q.run),
+            ActivityKind::Answered {
+                question: q.id,
+                stage: q.stage.clone(),
+                gate: q.gate.clone(),
+                answer: answered.answer.clone().unwrap_or_default(),
+                choice: answered.choice.clone(),
+                by: answered.answered_by.clone(),
+            },
+        );
+        let _ = waiter.send(answered.clone());
+        Ok(answered)
     }
 
     /// Take the messages waiting for the foreman, as one text and who sent
@@ -450,7 +528,9 @@ impl Runtime {
             None => None,
         };
         let (bus, _) = broadcast::channel(4096);
+        let secrets = SecretValues::new(adapters.secrets.clone(), config.secrets_file.clone());
         let inner = Arc::new_cyclic(|me| Inner {
+            secrets: Arc::new(secrets),
             adapters,
             config,
             control,
@@ -500,9 +580,10 @@ impl Runtime {
         async move { token.cancelled().await }
     }
 
-    /// Stop. Turns in progress end as ERROR (interrupted), and their tasks end;
-    /// tasks waiting for a person are left as they are, with their sandboxes,
-    /// for the next ofrd to pick up.
+    /// Stop. Turns in progress are interrupted, and ask whether to try again;
+    /// those, like all tasks waiting for a person, are left as they are, with
+    /// their sandboxes, for the next ofrd to pick up. Interrupted tasks that do
+    /// not ask, such as benchmark trials, end.
     pub async fn shutdown(&self) {
         let busy: Vec<TaskId> = {
             let tasks = self.inner.tasks.lock().unwrap();
@@ -513,8 +594,15 @@ impl Runtime {
                 .collect()
         };
         self.inner.interrupt.cancel();
-        // The interrupted tasks end and release their sandboxes.
-        while busy.iter().any(|id| self.inner.tasks.lock().unwrap().contains_key(id)) {
+        // The interrupted tasks ask, or end and release their sandboxes.
+        let settled = |id: &TaskId| match self.inner.task_ctx(*id) {
+            Some(ctx) => {
+                ctx.active.load(Ordering::SeqCst) == 0
+                    && self.task(&id.to_string()).is_ok_and(|t| t.state == RunState::Blocked)
+            }
+            None => true,
+        };
+        while !busy.iter().all(settled) {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
         self.halt();
@@ -712,6 +800,7 @@ impl Runtime {
             return Err(RuntimeError::Invalid("the prompt is empty".into()));
         }
         check_labels(&request.labels).map_err(RuntimeError::Invalid)?;
+        crate::limits::check(request.limit_usd)?;
         let _submitting;
         let submission = match key {
             None => None,
@@ -747,6 +836,7 @@ impl Runtime {
                 payload: None,
                 trial: None,
                 labels: request.labels,
+                limit_usd: request.limit_usd,
                 submission,
             },
         )
@@ -758,6 +848,7 @@ impl Runtime {
         let now = Timestamp::now();
         let task_id = TaskId::new();
         let root = new_run(task_id, None, &worker, None);
+        let store = &self.inner.adapters.store;
         let task = TaskView {
             id: task_id,
             factory: loaded.view.name.clone(),
@@ -776,8 +867,12 @@ impl Runtime {
             repos: repos_of(loaded, &worker, &request),
             factory_commit: loaded.view.commit.clone(),
             cost_usd: None,
+            limit_usd: match request.limit_usd {
+                Some(usd) => Some(usd),
+                None => store.factory_settings(&loaded.view.name)?.task_limit_usd,
+            },
+            deliverables: vec![],
         };
-        let store = &self.inner.adapters.store;
         if let Some((key, asked)) = &request.submission {
             store.put_submission(&task.factory, key, task_id, asked)?;
         }
@@ -794,10 +889,16 @@ impl Runtime {
         let thread = request.trigger.as_ref().and_then(|t| t.thread.clone());
         let conversation = request.trial.is_none() && is_conversation(loaded, &worker, request.trigger.as_ref());
         let trial_ref = request.trial.as_ref().map(|t| Box::new(t.r.clone()));
+        let projects = projects(
+            &request.launch_repos,
+            request.trigger.as_ref(),
+            request.payload.as_ref(),
+        );
         let ctx = new_ctx(
             &self.inner,
             task_id,
             loaded.clone(),
+            projects,
             request.launch_repos,
             request.root_spec,
             request.payload,
@@ -879,6 +980,7 @@ impl Runtime {
             &self.inner,
             id,
             loaded,
+            projects(&recovery.launch_repos, task.trigger.as_ref(), recovery.payload.as_ref()),
             recovery.launch_repos,
             root_spec,
             recovery.payload,
@@ -923,7 +1025,12 @@ impl Runtime {
         let open = task
             .questions
             .iter()
-            .find(|q| q.is_open() && q.kind != QuestionKind::Reply && q.stage == stage && q.gate.as_deref() == gate)
+            .find(|q| {
+                q.is_open()
+                    && matches!(q.kind, QuestionKind::Gate | QuestionKind::Decision)
+                    && q.stage == stage
+                    && q.gate.as_deref() == gate
+            })
             .cloned();
         let Some(q) = open else {
             // 404 for what the blueprint lacks, 409 for what is not waiting.
@@ -973,41 +1080,16 @@ impl Runtime {
 
     /// Record a person's answer to the open question `q` and let its run go on.
     fn settle(&self, id: TaskId, q: QuestionView, answer: Answer, what: &str) -> Result<QuestionView, RuntimeError> {
-        let (choice, text) = chosen(&q, &answer).map_err(RuntimeError::Invalid)?;
-        let ctx = self.inner.tasks.lock().unwrap().get(&id).cloned();
-        let waiter = ctx.as_ref().and_then(|c| c.waiters.lock().unwrap().remove(&q.id));
-        let (Some(ctx), Some(waiter)) = (ctx, waiter) else {
-            return Err(RuntimeError::Conflict(format!(
-                "task {} has ended, so {what} can no longer be answered",
-                id.short()
-            )));
+        // An answer that is not one is refused as such, whatever the task does.
+        chosen(&q, &answer).map_err(RuntimeError::Invalid)?;
+        let ctx = self.inner.task_ctx(id).ok_or_else(|| ended(id, what))?;
+        let answer = match q.kind {
+            QuestionKind::Limit => self.raise(&ctx, &q, answer)?,
+            _ => answer,
         };
-        let mut answered = q.clone();
-        answered.answer = Some(text);
-        answered.choice = choice;
-        answered.answered_by = answer.by.filter(|b| !b.trim().is_empty());
-        answered.answered_at = Some(Timestamp::now());
-        // A failed save leaves the question waiting, not dropped.
-        if let Err(e) = self.inner.adapters.store.put_question(&answered) {
-            ctx.waiters.lock().unwrap().insert(q.id, waiter);
-            return Err(e.into());
-        }
-        let q = answered;
-        emit(
-            &self.inner,
-            &ctx,
-            Some(q.run),
-            ActivityKind::Answered {
-                question: q.id,
-                stage: q.stage.clone(),
-                gate: q.gate.clone(),
-                answer: q.answer.clone().unwrap_or_default(),
-                choice: q.choice.clone(),
-                by: q.answered_by.clone(),
-            },
-        );
-        let _ = waiter.send(q.clone());
-        Ok(q)
+        let answered = self.inner.settle(&ctx, &q, answer, what)?;
+        self.after_raise(&answered);
+        Ok(answered)
     }
 
     /// A person's message to the foreman of a conversation: the answer to
@@ -1081,6 +1163,18 @@ impl Runtime {
             .filter(|b| !b.trim().is_empty())
             .unwrap_or_else(|| "a person".into());
         let ctx = self.conversation(id)?;
+        // Ending a task that asks whether to go on is the answer to that.
+        let asked = self.task(&id.to_string())?.questions.into_iter();
+        if let Some(q) = asked.rev().find(|q| q.is_open() && q.kind.asks_to_go_on()) {
+            let stop = Answer {
+                answer: String::new(),
+                choice: Some(STOP.into()),
+                limit_usd: None,
+                by: Some(by),
+            };
+            self.settle(id, q, stop, "whether to go on")?;
+            return self.task(&id.to_string());
+        }
         let open = self.open_reply(id)?;
         let waiter = open.as_ref().and_then(|q| ctx.waiters.lock().unwrap().remove(&q.id));
         match (open, waiter) {
@@ -1336,6 +1430,7 @@ fn new_ctx(
     inner: &Inner,
     id: TaskId,
     factory: Arc<LoadedFactory>,
+    projects: Vec<String>,
     launch_repos: Vec<ofr_ofs::ResolvedRepo>,
     root_spec: Option<RunSpec>,
     payload: Option<Value>,
@@ -1345,7 +1440,7 @@ fn new_ctx(
     let outbox = thread.and_then(|t| {
         crate::conversation::Outbox::open(
             &inner.adapters.integrations,
-            inner.adapters.secrets.clone(),
+            inner.secrets.clone(),
             inner.adapters.store.clone(),
             id,
             t,
@@ -1359,6 +1454,7 @@ fn new_ctx(
         outbox,
         id,
         factory,
+        projects,
         cancel: CancellationToken::new(),
         sandboxes: Mutex::new(vec![]),
         secret_values: RwLock::new(HashSet::new()),
@@ -1374,6 +1470,7 @@ fn new_ctx(
         asleep: tokio::sync::Mutex::new(HashSet::new()),
         opening: Mutex::new(HashMap::new()),
         active: AtomicUsize::new(0),
+        spawned: Mutex::new(HashMap::new()),
         flow: Mutex::new(None),
         conversation,
         inbox: Mutex::new(vec![]),
@@ -1404,10 +1501,11 @@ pub(crate) fn judge_ctx(
     inner: &Inner,
     id: TaskId,
     factory: Arc<LoadedFactory>,
+    projects: Vec<String>,
     labels: Vec<String>,
-    files: Vec<(String, Vec<u8>)>,
+    files: Vec<(String, crate::deliverables::Evidence)>,
 ) -> Arc<TaskCtx> {
-    let ctx = new_ctx(inner, id, factory, vec![], None, None, None, false);
+    let ctx = new_ctx(inner, id, factory, projects, vec![], None, None, None, false);
     let mut ctx = Arc::into_inner(ctx).expect("a new context has one owner");
     ctx.judge = Some(labels);
     ctx.files = files;
@@ -1538,6 +1636,8 @@ fn end_unrecoverable(inner: &Arc<Inner>, id: TaskId, why: &str) {
 /// reads it. Text that is one of the answers, such as a reply in Slack, chooses it.
 fn chosen(q: &QuestionView, answer: &Answer) -> Result<(Option<String>, String), String> {
     let text = answer.answer.trim();
+    let raises = q.kind == QuestionKind::Limit
+        && (text.split_whitespace().next()).is_some_and(|w| w.eq_ignore_ascii_case(RAISE));
     let named = |c: &str| q.answers.iter().find(|a| a.to_lowercase() == c.trim().to_lowercase());
     match &answer.choice {
         Some(c) => {
@@ -1547,13 +1647,25 @@ fn chosen(q: &QuestionView, answer: &Answer) -> Result<(Option<String>, String),
             })?;
             let full = match text {
                 "" => choice.clone(),
+                to if q.kind == QuestionKind::Limit => format!("{choice} {to}"),
                 comment => format!("{choice}\n\n{comment}"),
             };
             Ok((Some(choice.clone()), full))
         }
         None if text.is_empty() => Err("the answer is empty".into()),
+        // Whether to go on has no other answers.
+        None if q.kind.asks_to_go_on() && !raises && named(text).is_none() => {
+            Err(format!("`{text}` is not one of the answers: {}", q.answers.join(", ")))
+        }
         None => Ok((named(text).cloned(), text.to_string())),
     }
+}
+
+fn ended(task: TaskId, what: &str) -> RuntimeError {
+    RuntimeError::Conflict(format!(
+        "task {} has ended, so {what} can no longer be answered",
+        task.short()
+    ))
 }
 
 /// The longest `Idempotency-Key` ofr keeps.
@@ -1599,20 +1711,48 @@ pub(crate) fn launch_repos(
     Ok(out)
 }
 
-/// The repositories a new task works on, for `TaskView::repos`.
-fn repos_of(loaded: &LoadedFactory, worker: &str, start: &Start) -> Vec<RepoRequest> {
-    let resolved = |r: &ofr_ofs::ResolvedRepo| RepoRequest {
+fn named(r: &ofr_ofs::ResolvedRepo) -> RepoRequest {
+    RepoRequest {
         owner: r.owner.clone(),
         name: r.name.clone(),
         code_forge: Some(r.code_forge.clone().unwrap_or_else(|| DEFAULT_FORGE.into())),
+    }
+}
+
+/// The repository of the GitHub event that started a task.
+fn event_repo(trigger: Option<&ofr_types::TriggerView>, payload: Option<&Value>) -> Option<RepoRequest> {
+    trigger.filter(|t| t.provider.as_deref() == Some("github"))?;
+    let name = payload?["repository"]["full_name"].as_str()?;
+    format!("github:{name}").parse().ok()
+}
+
+/// The projects a task is for: the repositories it was started with, and its
+/// event's. Those its factory always works on are not: they are the same for
+/// every task, so their secrets are the factory's.
+pub(crate) fn projects(
+    launch_repos: &[ofr_ofs::ResolvedRepo],
+    trigger: Option<&ofr_types::TriggerView>,
+    payload: Option<&Value>,
+) -> Vec<String> {
+    let all = launch_repos.iter().map(named).chain(event_repo(trigger, payload));
+    let mut out: Vec<String> = all.map(|r| crate::secrets::project(&r)).collect();
+    let mut seen = HashSet::new();
+    out.retain(|p| seen.insert(p.clone()));
+    out
+}
+
+/// The projects a recorded task is for, whose secrets its judges read too.
+pub(crate) fn projects_of(inner: &Inner, task: &TaskView) -> Vec<String> {
+    let recovery = inner.adapters.store.recovery(task.id).ok().flatten();
+    let Some(r) = recovery.and_then(|v| serde_json::from_value::<Recovery>(v).ok()) else {
+        return vec![];
     };
-    let from_event = start
-        .trigger
-        .as_ref()
-        .filter(|t| t.provider.as_deref() == Some("github"))
-        .and(start.payload.as_ref())
-        .and_then(|p| p["repository"]["full_name"].as_str())
-        .and_then(|n| format!("github:{n}").parse().ok());
+    projects(&r.launch_repos, task.trigger.as_ref(), r.payload.as_ref())
+}
+
+/// The repositories a new task works on, for `TaskView::repos`.
+fn repos_of(loaded: &LoadedFactory, worker: &str, start: &Start) -> Vec<RepoRequest> {
+    let from_event = event_repo(start.trigger.as_ref(), start.payload.as_ref());
     let own = match &start.root_spec {
         Some(s) => s.repositories.clone(),
         None => loaded.factory.worker_run_spec(worker).repositories,
@@ -1621,9 +1761,9 @@ fn repos_of(loaded: &LoadedFactory, worker: &str, start: &Start) -> Vec<RepoRequ
     for r in start
         .launch_repos
         .iter()
-        .map(resolved)
+        .map(named)
         .chain(from_event)
-        .chain(own.iter().map(resolved))
+        .chain(own.iter().map(named))
     {
         let shown = |x: &RepoRequest| x.to_string().to_ascii_lowercase();
         if !out.iter().any(|x| shown(x) == shown(&r)) {
@@ -1817,6 +1957,8 @@ pub(crate) fn redact(kind: ActivityKind, secrets: &HashSet<String>) -> ActivityK
 pub(crate) struct Stop {
     pub state: RunState,
     pub reason: String,
+    /// Trying again cannot help, so nobody is asked.
+    pub last: bool,
 }
 
 impl Stop {
@@ -1824,18 +1966,21 @@ impl Stop {
         Self {
             state: RunState::Error,
             reason: reason.into(),
+            last: false,
         }
     }
     pub fn failed(reason: impl Into<String>) -> Self {
         Self {
             state: RunState::Failed,
             reason: reason.into(),
+            last: false,
         }
     }
     pub fn cancelled() -> Self {
         Self {
             state: RunState::Cancelled,
             reason: "cancelled".into(),
+            last: true,
         }
     }
 }
@@ -1945,7 +2090,31 @@ pub(crate) async fn spawn_worker(
     inner.adapters.store.put_run(&run).map_err(|e| format!("{e:#}"))?;
     emit_state(inner, &ctx, &run);
     let spec = ctx.run_spec(worker);
+    let _waiting = Spawned::new(&ctx, caller.run, run.id);
     Ok(Box::pin(execute_run(inner, &ctx, run, spec, prompt)).await)
+}
+
+/// Notes a run an agent spawned, while its `spawn_worker` call waits for it.
+struct Spawned<'a> {
+    ctx: &'a TaskCtx,
+    run: RunId,
+}
+
+impl<'a> Spawned<'a> {
+    fn new(ctx: &'a TaskCtx, by: RunId, run: RunId) -> Self {
+        // Cut off with the run that spawned the caller, too.
+        let cut = ctx.cut_off(by).child_token();
+        ctx.spawned.lock().unwrap().insert(run, (by, cut));
+        Self { ctx, run }
+    }
+}
+
+impl Drop for Spawned<'_> {
+    fn drop(&mut self) {
+        self.ctx.spawned.lock().unwrap().remove(&self.run);
+        // The caller goes on from here, so its silence starts now.
+        self.ctx.touch();
+    }
 }
 
 /// Run one worker for one turn, to a final state. Never returns an error: failures are states.
@@ -1974,9 +2143,90 @@ pub(crate) struct Live {
     /// Where the session lives, to resume it after its sandbox slept.
     pub(crate) home: Option<Resume>,
     pub point: Arc<Mutex<Point>>,
+    /// What was said in the run so far, each message with the agent's reply,
+    /// for a session that has to start over.
+    said: Vec<(String, Option<String>)>,
+    /// What the run's sessions before this one cost, and all of them so far.
+    spent: Option<f64>,
+    cost: Option<f64>,
+    /// The session could not be resumed, so trying again starts over.
+    lost: bool,
+    /// What the harness was told it may spend, and `cost` when it was. The
+    /// outer `None` before there was a session.
+    budget: Option<(Option<f64>, f64)>,
+    /// Its last turn ended because that was spent.
+    over_budget: bool,
+    /// The session has taken a message, so there is one to resume.
+    used: bool,
 }
 
 impl Live {
+    fn new(run: RunView) -> Self {
+        Self {
+            run,
+            session: None,
+            resume: None,
+            home: None,
+            point: Default::default(),
+            said: vec![],
+            spent: None,
+            cost: None,
+            lost: false,
+            budget: None,
+            over_budget: false,
+            used: false,
+        }
+    }
+
+    /// Note what a session that starts now may spend, and return it.
+    fn start_budget(&mut self, inner: &Inner, ctx: &TaskCtx) -> Result<Option<f64>, Stop> {
+        let budget = inner.budget(ctx)?;
+        self.budget = Some((budget, self.cost.unwrap_or(0.0)));
+        Ok(budget)
+    }
+
+    /// Whether the session may spend far more than the task has left, since
+    /// other runs have spent or the limit was lowered: more than twice that.
+    fn outdated_budget(&self, inner: &Inner, ctx: &TaskCtx) -> Result<bool, Stop> {
+        let (Some(left), Some((given, at))) = (inner.budget(ctx)?, self.budget) else {
+            return Ok(false);
+        };
+        Ok(given.is_none_or(|b| b - (self.cost.unwrap_or(0.0) - at) > 2.0 * left))
+    }
+
+    /// The run was cut off: end its session without waiting for it, and stop
+    /// its sandbox, which ends whatever its agent still does there. Both stay
+    /// to resume.
+    async fn cut(&mut self, inner: &Inner, ctx: &TaskCtx) {
+        self.session = None;
+        close_endpoints(inner, self.run.id);
+        let Some(home) = self.home.clone() else {
+            // It never opened, so what it left is finished with.
+            stop_finished_sandboxes(inner, ctx).await;
+            return;
+        };
+        ctx.asleep.lock().await.remove(&home.sandbox);
+        ctx.sandboxes.lock().unwrap().retain(|s| s.id() != home.sandbox);
+        {
+            let mut kept = ctx.journal_sandboxes.lock().unwrap();
+            if !kept.contains(&home.sandbox) {
+                kept.push(home.sandbox.clone());
+            }
+        }
+        if let Err(e) = inner.adapters.runner.stop(&home.sandbox).await {
+            tracing::warn!(task = %ctx.id, error = %format!("{e:#}"), "could not stop a sandbox");
+        }
+        self.resume = Some(home);
+    }
+
+    /// Take what the session says it has cost so far, on top of the ones before it.
+    pub fn costs(&mut self, session: Option<f64>) {
+        if let Some(cost) = session {
+            self.cost = Some(self.spent.unwrap_or(0.0) + cost);
+            self.run.cost_usd = self.cost;
+        }
+    }
+
     /// Whether the run's harness session is running.
     pub fn awake(&self) -> bool {
         self.session.is_some()
@@ -2132,140 +2382,378 @@ pub(crate) struct Resume {
 /// A journal that does not match the task's course.
 pub(crate) fn off_course(ctx: &TaskCtx, step: Option<Step>, expected: &str) -> Stop {
     ctx.go_live();
-    Stop::error(format!(
-        "could not continue after ofrd restarted: the journal has {step:?} where {expected} was expected"
-    ))
+    Stop {
+        last: true,
+        ..Stop::error(format!(
+            "could not continue after ofrd restarted: the journal has {step:?} where {expected} was expected"
+        ))
+    }
 }
 
-/// Prepare a run's sandbox and start its harness session. On failure the run
-/// is already in its final state, which is returned.
+/// Prepare a run's sandbox and start its harness session. When that fails, a
+/// person is asked whether to try again; if not, the run is in its final
+/// state, which is returned.
 pub(crate) async fn open_run(
     inner: &Arc<Inner>,
     ctx: &Arc<TaskCtx>,
-    mut run: RunView,
+    run: RunView,
     spec: &RunSpec,
 ) -> Result<Live, Box<RunView>> {
-    let point = Arc::new(Mutex::new(Point::default()));
-    let live = |run: RunView| Live {
-        run,
-        session: None,
-        resume: None,
-        home: None,
-        point: point.clone(),
+    let mut live = Live::new(run);
+    loop {
+        if let Err(stop) = crate::limits::may_spend(inner, ctx, &mut live).await {
+            return Err(Box::new(close_run(inner, ctx, live, Err(stop)).await));
+        }
+        let Err(stop) = open(inner, ctx, &mut live, spec).await else {
+            return Ok(live);
+        };
+        let stop = match try_again(inner, ctx, &mut live, &stop).await {
+            Ok(Some(_)) => continue,
+            Ok(None) => stop,
+            Err(stop) => stop,
+        };
+        return Err(Box::new(close_run(inner, ctx, live, Err(stop)).await));
+    }
+}
+
+/// Open a sandbox and session for the run, or, while replaying the journal,
+/// take the one opened then, to resume before the next turn.
+async fn open(inner: &Arc<Inner>, ctx: &Arc<TaskCtx>, live: &mut Live, spec: &RunSpec) -> Result<(), Stop> {
+    // What an earlier session of the run cost stays; the new one counts from zero.
+    live.spent = live.cost;
+    let home = |sandbox: &str, user: &AgentUser, workdir: &str| Resume {
+        spec: spec.clone(),
+        sandbox: sandbox.to_string(),
+        user: user.clone(),
+        workdir: workdir.to_string(),
     };
     if ctx.replaying() {
-        match ctx.next_step(run.id) {
+        match ctx.next_step(live.run.id) {
             None => {}
             Some(Step::Opening) => {
-                let stored = inner
-                    .adapters
-                    .store
-                    .task(ctx.id)
-                    .ok()
-                    .flatten()
-                    .and_then(|t| t.runs.into_iter().find(|r| r.id == run.id));
-                let mut stored = stored.unwrap_or(run);
-                match ctx.next_step(stored.id) {
+                let stored = inner.adapters.store.task(ctx.id).ok().flatten();
+                if let Some(run) = stored.and_then(|t| t.runs.into_iter().find(|r| r.id == live.run.id)) {
+                    live.run = run;
+                }
+                return match ctx.next_step(live.run.id) {
                     Some(Step::Opened { sandbox, user, workdir }) => {
-                        if !stored.state.is_final() {
-                            stored.state = RunState::Inprogress;
+                        if !live.run.state.is_final() {
+                            live.run.state = RunState::Inprogress;
                         }
-                        let mut l = live(stored);
-                        let home = Resume {
-                            spec: spec.clone(),
-                            sandbox,
-                            user,
-                            workdir,
-                        };
-                        l.resume = Some(home.clone());
-                        l.home = Some(home);
-                        return Ok(l);
+                        let home = home(&sandbox, &user, &workdir);
+                        live.resume = Some(home.clone());
+                        live.home = Some(home);
+                        Ok(())
                     }
-                    Some(Step::OpenFailed { .. }) => return Err(Box::new(stored)),
+                    Some(Step::OpenFailed { state, reason }) => Err(Stop {
+                        state,
+                        reason,
+                        last: false,
+                    }),
                     // Preparing the sandbox was cut off.
                     None => {
                         let stop = Stop::error(INTERRUPTED);
-                        record(
-                            inner,
-                            ctx,
-                            stored.id,
-                            &Step::OpenFailed {
-                                state: stop.state,
-                                reason: stop.reason.clone(),
-                            },
-                        );
-                        return Err(Box::new(close_run(inner, ctx, live(stored), Err(stop)).await));
+                        record_open_failed(inner, ctx, live.run.id, &stop);
+                        Err(stop)
                     }
-                    other => {
-                        let stop = off_course(ctx, other, "the sandbox");
-                        return Err(Box::new(close_run(inner, ctx, live(stored), Err(stop)).await));
-                    }
-                }
+                    other => Err(off_course(ctx, other, "the sandbox")),
+                };
             }
-            other => {
-                let stop = off_course(ctx, other, "the run opening");
-                return Err(Box::new(close_run(inner, ctx, live(run), Err(stop)).await));
-            }
+            other => return Err(off_course(ctx, other, "the run opening")),
         }
     }
-    run.state = RunState::Inprogress;
-    put_state(inner, ctx, &run);
-    record(inner, ctx, run.id, &Step::Opening);
+    live.run.state = RunState::Inprogress;
+    put_state(inner, ctx, &live.run);
+    let id = live.run.id;
+    let budget = live.start_budget(inner, ctx)?;
+    record(inner, ctx, id, &Step::Opening);
+    let cut_off = ctx.cut_off(id);
     let opened = {
         let _busy = Busy::new(ctx);
         tokio::select! {
-            r = prepare(inner, ctx, &run, spec, point.clone()) => r,
+            r = prepare(inner, ctx, &live.run, spec, live.point.clone(), budget) => r,
             _ = ctx.cancel.cancelled() => Err(Stop::cancelled()),
+            _ = cut_off.cancelled() => Err(Stop::error(CUT_OFF)),
             _ = inner.interrupt.cancelled() => Err(Stop::error(INTERRUPTED)),
         }
     };
     // A sandbox created for a run that then failed to open is finished with
     // it. (After a restart it is not in the journal, and cleanup removes it.)
-    let created = ctx.opening.lock().unwrap().remove(&run.id);
+    let created = ctx.opening.lock().unwrap().remove(&id);
     match opened {
         Ok((session, opened)) => {
-            record(inner, ctx, run.id, &opened);
-            let home = match &opened {
-                Step::Opened { sandbox, user, workdir } => Some(Resume {
-                    spec: spec.clone(),
-                    sandbox: sandbox.clone(),
-                    user: user.clone(),
-                    workdir: workdir.clone(),
-                }),
-                _ => None,
-            };
-            Ok(Live {
-                session: Some(session),
-                home,
-                ..live(run)
-            })
+            record(inner, ctx, id, &opened);
+            if let Step::Opened { sandbox, user, workdir } = &opened {
+                live.home = Some(home(sandbox, user, workdir));
+            }
+            live.resume = None;
+            live.session = Some(session);
+            live.used = false;
+            Ok(())
         }
         Err(stop) => {
             if let Some(id) = created {
                 finish_sandbox(ctx, id);
             }
-            record(
-                inner,
-                ctx,
-                run.id,
-                &Step::OpenFailed {
-                    state: stop.state,
-                    reason: stop.reason.clone(),
-                },
-            );
-            Err(Box::new(close_run(inner, ctx, live(run), Err(stop)).await))
+            record_open_failed(inner, ctx, id, &stop);
+            Err(stop)
         }
     }
 }
 
-/// Send one message and wait for the turn to end. A turn that ends in an
-/// error, or a session that dies, fails the run.
+fn record_open_failed(inner: &Inner, ctx: &TaskCtx, run: RunId, stop: &Stop) {
+    let step = Step::OpenFailed {
+        state: stop.state,
+        reason: stop.reason.clone(),
+    };
+    record(inner, ctx, run, &step);
+}
+
+/// Whether a run that was cut off or could not start asks a person whether to
+/// try again. A run an agent spawned returns to that agent instead, and
+/// judges and benchmark trials run without a person.
+pub(crate) fn asks_again(ctx: &TaskCtx, run: &RunView) -> bool {
+    ctx.judge.is_none() && ctx.trial.is_none() && (run.parent.is_none() || run.stage.is_some())
+}
+
+/// Ask a person whether a run stopped by `stop` tries again (ofr's choice: it
+/// never does by itself). Returns the comment that came with "retry", or
+/// `None` when the run ends as `stop` says.
+async fn try_again(
+    inner: &Arc<Inner>,
+    ctx: &Arc<TaskCtx>,
+    live: &mut Live,
+    stop: &Stop,
+) -> Result<Option<String>, Stop> {
+    if stop.last || ctx.cancel.is_cancelled() {
+        return Ok(None);
+    }
+    let id = live.run.id;
+    let asked = ctx.next_step_is(id, |_| true);
+    if !asked {
+        ctx.go_live();
+        // Nothing of the cut-off turn goes on while the person decides.
+        end_spawned(inner, ctx, id).await;
+        if asks_again(ctx, &live.run) {
+            live.cut(inner, ctx).await;
+        }
+    }
+    if !asks_again(ctx, &live.run) {
+        return Ok(None);
+    }
+    let q = QuestionView {
+        id: QuestionId::new(),
+        task: ctx.id,
+        run: id,
+        kind: QuestionKind::Retry,
+        stage: live.run.stage.clone().unwrap_or_default(),
+        gate: None,
+        prompt: stop.reason.clone(),
+        outputs: None,
+        note: None,
+        opened_at: Timestamp::now(),
+        answers: vec![RETRY.into(), STOP.into()],
+        limit: None,
+        answer: None,
+        choice: None,
+        answered_by: None,
+        answered_at: None,
+    };
+    let answer = ask(inner, ctx, live, vec![q]).await?.remove(0);
+    if answer.choice.as_deref() != Some(RETRY) {
+        return Ok(None);
+    }
+    let text = answer.answer.unwrap_or_default();
+    let comment = text.get(RETRY.len()..).unwrap_or_default().trim();
+    Ok(Some(comment.to_string()))
+}
+
+/// End the runs that the agent of `run` spawned and still waits for, and
+/// those they spawned: the turn that waited is over.
+async fn end_spawned(inner: &Inner, ctx: &TaskCtx, run: RunId) {
+    for (by, cut) in ctx.spawned.lock().unwrap().values() {
+        if *by == run {
+            cut.cancel();
+        }
+    }
+    let running = || -> Vec<RunView> {
+        let all = inner.adapters.store.task(ctx.id).ok().flatten().map(|t| t.runs);
+        let all = all.unwrap_or_default();
+        let mut from = vec![run];
+        let mut found = vec![];
+        while let Some(by) = from.pop() {
+            for r in all.iter().filter(|r| r.parent == Some(by) && r.stage.is_none()) {
+                from.push(r.id);
+                if !r.state.is_final() {
+                    found.push(r.clone());
+                }
+            }
+        }
+        found
+    };
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    // Those this ofrd runs end by themselves; the rest ended with an earlier one.
+    while tokio::time::Instant::now() < deadline {
+        let left = running();
+        let ours = |r: &RunView| ctx.spawned.lock().unwrap().contains_key(&r.id);
+        if !left.iter().any(ours) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    for mut r in running() {
+        r.state = RunState::Error;
+        r.reason = Some(CUT_OFF.into());
+        r.finished_at = Some(Timestamp::now());
+        put_state(inner, ctx, &r);
+    }
+}
+
+/// Send one message and wait for the turn to end. When the turn ends in an
+/// error, its session dies or it is cut off, a person is asked whether to try
+/// again: that is another turn in the same session, or, when the session or
+/// its sandbox is gone, in a new one that starts over. If not, the run fails.
 pub(crate) async fn send(
     inner: &Arc<Inner>,
     ctx: &Arc<TaskCtx>,
     live: &mut Live,
     message: &str,
 ) -> Result<HarnessOutcome, Stop> {
+    let before = live.point.lock().unwrap().clone();
+    let mut again: Option<Again> = None;
+    loop {
+        crate::limits::may_spend(inner, ctx, live).await?;
+        let stop = match attempt(inner, ctx, live, message, again.as_ref()).await {
+            Ok(outcome) => {
+                live.said.push((message.to_string(), outcome.result.clone()));
+                return Ok(outcome);
+            }
+            Err(stop) => stop,
+        };
+        // Nothing went wrong: it goes on once it may spend more.
+        if std::mem::take(&mut live.over_budget) {
+            if !ctx.replaying() {
+                end_spawned(inner, ctx, live.run.id).await;
+                live.park(inner, ctx).await;
+            }
+            *live.point.lock().unwrap() = before.clone();
+            again = Some(Again {
+                reason: "the spending limit was reached".into(),
+                comment: String::new(),
+            });
+            continue;
+        }
+        // A person already said to try again, and there was nothing to resume.
+        if let Some(a) = &mut again
+            && (live.lost || ctx.next_step_is(live.run.id, |s| matches!(s, Step::Opening)))
+        {
+            a.reason = stop.reason;
+            continue;
+        }
+        let Some(comment) = try_again(inner, ctx, live, &stop).await? else {
+            return Err(stop);
+        };
+        // What the agent did through the control server in that turn does not
+        // count: it does it again.
+        *live.point.lock().unwrap() = before.clone();
+        again = Some(Again {
+            reason: stop.reason,
+            comment,
+        });
+    }
+}
+
+/// A person said to try a turn again.
+struct Again {
+    /// Why it stopped.
+    reason: String,
+    /// What the person added, or nothing.
+    comment: String,
+}
+
+impl Again {
+    /// The message for the session that was cut off: it may have taken the
+    /// message already, and done part of the work.
+    fn resumed(&self, message: &str) -> String {
+        format!(
+            "Your last turn stopped before it ended ({}). Your files and what you did are as you left them. \
+             Go on from there: check what is done, and finish the rest. Tools you called to end the turn, such \
+             as `finish_stage`, do not count until you call them again.{}\n\nThe message you were working on:\n\n{message}",
+            self.reason,
+            self.added()
+        )
+    }
+
+    /// The message for a session that starts over, with what was said before.
+    /// `kept` is whether it does in the sandbox the earlier one worked in.
+    fn anew(&self, said: &[(String, Option<String>)], message: &str, kept: bool) -> String {
+        let mut text = match (kept, said.is_empty()) {
+            (false, true) => return format!("{message}{}", self.added()),
+            (false, false) => {
+                "You are picking up work whose earlier session and files are lost: this is a new sandbox."
+            }
+            (true, _) => {
+                "You are picking up work whose earlier session is lost. Its files are still here, so check what \
+                 is done before you go on."
+            }
+        }
+        .to_string();
+        if !said.is_empty() {
+            text.push_str(" This was said so far:\n");
+        }
+        for (message, reply) in said {
+            let reply = reply.as_deref().unwrap_or("(no reply)");
+            text.push_str(&format!("\n--- message ---\n{message}\n--- your reply ---\n{reply}\n"));
+        }
+        text.push_str(&format!("\n--- now ---{}\n{message}", self.added()));
+        text
+    }
+
+    fn added(&self) -> String {
+        match self.comment.as_str() {
+            "" => String::new(),
+            c => format!("\n\nThe person who told you to try again adds:\n{c}"),
+        }
+    }
+}
+
+/// One turn, or its replay. An error it ends with fails it.
+async fn attempt(
+    inner: &Arc<Inner>,
+    ctx: &Arc<TaskCtx>,
+    live: &mut Live,
+    message: &str,
+    again: Option<&Again>,
+) -> Result<HarnessOutcome, Stop> {
+    let mut text = match again {
+        Some(a) => a.resumed(message),
+        None => message.to_string(),
+    };
+    if let Some(a) = again {
+        if ctx.next_step_is(live.run.id, |s| matches!(s, Step::Opening)) {
+            // The journal shows a run that started over. Its message was sent
+            // then, or the turn is still to come, in the sandbox it shows.
+            let before = live.home.as_ref().map(|h| h.sandbox.clone());
+            start_over(inner, ctx, live, false).await?;
+            let kept = before == live.home.as_ref().map(|h| h.sandbox.clone());
+            text = a.anew(&live.said, message, kept);
+        } else if !ctx.next_step_is(live.run.id, |_| true) {
+            ctx.go_live();
+            let kept = match &live.home {
+                Some(home) => inner
+                    .adapters
+                    .runner
+                    .exists(&home.sandbox)
+                    .await
+                    .map_err(|e| Stop::error(format!("could not look for the run's sandbox: {e:#}")))?,
+                None => false,
+            };
+            if !kept || live.lost {
+                start_over(inner, ctx, live, kept).await?;
+                text = a.anew(&live.said, message, kept);
+            }
+        }
+    }
     let ended = if ctx.replaying() {
         match ctx.next_step(live.run.id) {
             None => None,
@@ -2274,6 +2762,7 @@ pub(crate) async fn send(
                     result,
                     is_error,
                     cost_usd,
+                    over_budget,
                     finished,
                     opened,
                     ended,
@@ -2291,9 +2780,14 @@ pub(crate) async fn send(
                         result,
                         is_error,
                         cost_usd,
+                        over_budget,
                     }))
                 }
-                Some(Step::TurnFailed { state, reason }) => Some(Err(Stop { state, reason })),
+                Some(Step::TurnFailed { state, reason }) => Some(Err(Stop {
+                    state,
+                    reason,
+                    last: false,
+                })),
                 // The turn was cut off.
                 None => {
                     let stop = Stop::error(INTERRUPTED);
@@ -2319,12 +2813,19 @@ pub(crate) async fn send(
         Some(r) => r,
         None => {
             record(inner, ctx, live.run.id, &Step::TurnStarted);
+            let cut_off = ctx.cut_off(live.run.id);
             let r = {
                 let _busy = Busy::new(ctx);
+                let id = live.run.id;
                 tokio::select! {
-                    r = turn(inner, ctx, live, message) => r,
+                    r = turn(inner, ctx, live, &text) => r,
                     _ = ctx.cancel.cancelled() => Err(Stop::cancelled()),
+                    _ = cut_off.cancelled() => Err(Stop::error(CUT_OFF)),
                     _ = inner.interrupt.cancelled() => Err(Stop::error(INTERRUPTED)),
+                    silent = silence(inner, ctx, id) => Err(Stop::error(format!(
+                        "no output from the agent for {}, so its turn was stopped",
+                        period(silent)
+                    ))),
                 }
             };
             let step = match &r {
@@ -2334,6 +2835,7 @@ pub(crate) async fn send(
                         result: o.result.clone(),
                         is_error: o.is_error,
                         cost_usd: o.cost_usd,
+                        over_budget: o.over_budget,
                         finished: p.finished.clone(),
                         opened: p.opened.clone(),
                         ended: p.ended.clone(),
@@ -2349,21 +2851,103 @@ pub(crate) async fn send(
         }
     }?;
     live.run.result = outcome.result.clone();
-    live.run.cost_usd = outcome.cost_usd.or(live.run.cost_usd);
+    live.costs(outcome.cost_usd);
     save_run(inner, ctx, &live.run);
+    live.over_budget = outcome.over_budget;
     if outcome.is_error {
-        return Err(Stop::failed("the harness reported an error"));
+        let said = outcome.result.as_deref().map(str::trim).filter(|r| !r.is_empty());
+        return Err(Stop::failed(match said {
+            Some(r) => format!("the harness reported an error: {}", tail(r, 1000)),
+            None => "the harness reported an error".into(),
+        }));
     }
     Ok(outcome)
+}
+
+/// Open a new session for a run whose own is gone: in its sandbox when that is
+/// `kept`, otherwise in a new one.
+async fn start_over(inner: &Arc<Inner>, ctx: &Arc<TaskCtx>, live: &mut Live, kept: bool) -> Result<(), Stop> {
+    let Some(home) = live.home.clone() else {
+        return Err(Stop::failed("the run has no sandbox to start over from"));
+    };
+    // When this fails, the next attempt finds out again what is gone.
+    live.lost = false;
+    if !kept {
+        return open(inner, ctx, live, &home.spec).await;
+    }
+    live.spent = live.cost;
+    live.resume = None;
+    let budget = live.start_budget(inner, ctx)?;
+    let id = live.run.id;
+    record(inner, ctx, id, &Step::Opening);
+    let session = {
+        let _busy = Busy::new(ctx);
+        tokio::select! {
+            r = attach(inner, ctx, &live.run, home.clone(), live.point.clone(), budget, false) => r,
+            _ = ctx.cancel.cancelled() => Err(Stop::cancelled()),
+            _ = inner.interrupt.cancelled() => Err(Stop::error(INTERRUPTED)),
+        }
+    };
+    match session {
+        Ok(session) => {
+            live.session = Some(session);
+            live.used = false;
+            let opened = Step::Opened {
+                sandbox: home.sandbox,
+                user: home.user,
+                workdir: home.workdir,
+            };
+            record(inner, ctx, id, &opened);
+            Ok(())
+        }
+        Err(stop) => {
+            record_open_failed(inner, ctx, id, &stop);
+            Err(stop)
+        }
+    }
+}
+
+/// Resolves once no agent of the task has written anything for
+/// `turn_silence`, unless `run` waits for one it spawned.
+async fn silence(inner: &Inner, ctx: &TaskCtx, run: RunId) -> std::time::Duration {
+    let Some(limit) = inner.config.turn_silence else {
+        return std::future::pending().await;
+    };
+    let mut since = tokio::time::Instant::now();
+    loop {
+        let at = ctx.idle_at(since, limit);
+        if at > tokio::time::Instant::now() {
+            tokio::time::sleep_until(at).await;
+        } else if ctx.waits_for_spawned(run) {
+            since = tokio::time::Instant::now();
+        } else {
+            return limit;
+        }
+    }
+}
+
+/// A period as a person says it.
+fn period(d: std::time::Duration) -> String {
+    let (n, unit) = match d.as_secs() {
+        s if s >= 3600 && s % 3600 == 0 => (s / 3600, "hour"),
+        s if s >= 60 && s % 60 == 0 => (s / 60, "minute"),
+        s => (s, "second"),
+    };
+    format!("{n} {unit}{}", if n == 1 { "" } else { "s" })
 }
 
 /// One turn in the run's session, resuming the session first after a restart.
 async fn turn(inner: &Arc<Inner>, ctx: &Arc<TaskCtx>, live: &mut Live, message: &str) -> Result<HarnessOutcome, Stop> {
     live.wake(inner, ctx).await;
+    if live.session.is_some() && live.used && live.outdated_budget(inner, ctx)? {
+        // The harness takes a new budget only when it starts.
+        live.park(inner, ctx).await;
+    }
     if live.session.is_none()
         && let Some(r) = live.resume.take()
     {
-        live.session = Some(resume(inner, ctx, &live.run, r, live.point.clone()).await?);
+        let budget = live.start_budget(inner, ctx)?;
+        live.session = Some(attach(inner, ctx, &live.run, r, live.point.clone(), budget, true).await?);
     }
     let Some(session) = live.session.as_mut() else {
         return Err(Stop::failed("the harness session is closed"));
@@ -2371,7 +2955,12 @@ async fn turn(inner: &Arc<Inner>, ctx: &Arc<TaskCtx>, live: &mut Live, message: 
     // Turns the agent took by itself before this one are older than its
     // reply; their activity is already recorded.
     ctx.unprompted.lock().unwrap().retain(|(run, _)| *run != live.run.id);
-    session.send(message).await.map_err(|e| Stop::failed(format!("{e:#}")))
+    let outcome = session.send(message).await.map_err(|e| {
+        live.lost = e.is::<SessionLost>();
+        Stop::failed(format!("{e:#}"))
+    })?;
+    live.used = true;
+    Ok(outcome)
 }
 
 /// End a run's session and set its final state.
@@ -2587,6 +3176,17 @@ pub(crate) async fn ask(
                 note: q.note.clone(),
                 answers: q.answers.clone().into(),
             },
+            None if q.kind == QuestionKind::Retry => ActivityKind::RetryAsked {
+                question: q.id,
+                stage: q.stage.clone(),
+                reason: q.prompt.clone(),
+            },
+            None if q.kind == QuestionKind::Limit && q.limit.is_some() => ActivityKind::LimitReached {
+                question: q.id,
+                stage: q.stage.clone(),
+                reason: q.prompt.clone(),
+                limit: q.limit.unwrap(),
+            },
             None => ActivityKind::DecisionAsked {
                 question: q.id,
                 stage: q.stage.clone(),
@@ -2605,9 +3205,32 @@ pub(crate) async fn ask(
     let since = tokio::time::Instant::now();
     let mut sleep_at = since + inner.config.conversation_sleep;
     let mut slept = false;
+    // Nobody saying whether to go on ends the run after a while.
+    let end = questions.iter().find(|q| q.kind.asks_to_go_on()).cloned();
+    let end_at = tokio::time::Instant::now()
+        + end.as_ref().map_or(inner.config.conversation_end, |q| {
+            let waited = Timestamp::now().duration_since(q.opened_at).unsigned_abs();
+            inner.config.conversation_end.saturating_sub(waited)
+        });
+    let mut ended = end.is_none();
     let answers = loop {
         tokio::select! {
             r = &mut waiting => break r,
+            _ = tokio::time::sleep_until(end_at), if !ended => {
+                ended = true;
+                if let Some(q) = &end {
+                    let stop = Answer {
+                        answer: String::new(),
+                        choice: Some(STOP.into()),
+                        limit_usd: None,
+                        by: Some(crate::chat::IDLE.into()),
+                    };
+                    // Unless an answer is already on its way.
+                    if let Err(e) = inner.settle(ctx, q, stop, "whether to go on") {
+                        tracing::debug!(task = %ctx.id, error = %e, "the question was answered just before");
+                    }
+                }
+            }
             _ = ctx.cancel.cancelled() => {
                 let mut w = ctx.waiters.lock().unwrap();
                 for q in &questions {
@@ -2651,16 +3274,14 @@ pub(crate) async fn ask(
 /// The run's credentials and MCP servers: what both starting and resuming a
 /// session need.
 /// A secret a run cannot start without.
-async fn required_secret(secrets: &dyn Secrets, factory: &str, name: &str, what: &str) -> Result<String, Stop> {
-    secrets
-        .get(factory, name)
-        .await
-        .map_err(|e| unreadable(name, e))?
-        .ok_or_else(|| {
-            Stop::error(format!(
-                "{what} `{name}` has no value; set it where ofrd reads secrets (its environment, or the secret store ofrd.toml names) and try again"
-            ))
-        })
+async fn required_secret(inner: &Inner, ctx: &TaskCtx, name: &str, what: &str) -> Result<String, Stop> {
+    let value = inner.secrets.get(ctx.reads(), name).await;
+    value.map_err(|e| unreadable(name, e))?.ok_or_else(|| {
+        Stop::error(format!(
+            "{what} `{name}` has no value; set it with `ofr secret set {name}`, in the app, or where ofrd reads \
+             secrets (its environment, or the secret store ofrd.toml names), and try again"
+        ))
+    })
 }
 
 fn unreadable(name: &str, e: anyhow::Error) -> Stop {
@@ -2677,7 +3298,6 @@ struct Creds {
 
 async fn creds(inner: &Arc<Inner>, ctx: &Arc<TaskCtx>, run: &RunView, spec: &RunSpec) -> Result<Creds, Stop> {
     let a = &inner.adapters;
-    let factory = ctx.factory.view.name.as_str();
     let harness = a.harnesses.get(&spec.harness.kind).cloned().ok_or_else(|| {
         Stop::error(format!(
             "harness `{}` is not installed in ofrd; installed: {}",
@@ -2693,25 +3313,28 @@ async fn creds(inner: &Arc<Inner>, ctx: &Arc<TaskCtx>, run: &RunView, spec: &Run
     let mut env = vec![];
     let mut values: HashMap<String, String> = HashMap::new();
     for name in &spec.secrets {
-        let value = required_secret(a.secrets.as_ref(), factory, name, "secret").await?;
+        let value = required_secret(inner, ctx, name, "secret").await?;
         values.insert(name.clone(), value.clone());
         env.push((name.clone(), value));
     }
     let auth = match &spec.harness.auth {
         Some(auth) if auth.source == AuthSource::Secret => {
             let name = auth.secret_name.clone().unwrap_or_default();
-            let value = required_secret(a.secrets.as_ref(), factory, &name, "the harness's auth secret").await?;
+            let value = required_secret(inner, ctx, &name, "the harness's auth secret").await?;
             ctx.secret_values.write().unwrap().insert(value.clone());
             HarnessAuthValue::Secret(value)
         }
         _ => {
-            let mut login: Vec<(String, String)> = vec![];
-            for n in harness
-                .login_secrets(&spec.harness)
-                .into_iter()
-                .chain(harness.login_settings())
-            {
-                let value = a.secrets.get(factory, &n).await.map_err(|e| unreadable(&n, e))?;
+            // From one level: a project's token is not mixed with the API
+            // key everyone uses, which claude would prefer.
+            let mut login = inner
+                .secrets
+                .of_one_level(ctx.reads(), &harness.login_secrets(&spec.harness))
+                .await
+                .map_err(|e| unreadable(&e.name, e.why))?;
+            for n in harness.login_settings() {
+                let value = inner.secrets.get(ctx.reads(), &n).await;
+                let value = value.map_err(|e| unreadable(&n, e))?;
                 if let Some(v) = value {
                     login.push((n, v));
                 }
@@ -2872,13 +3495,16 @@ async fn start_identity(
     Ok(())
 }
 
-/// Reattach a run's sandbox after a restart and resume its harness session.
-async fn resume(
+/// Reattach a run's sandbox, as after a restart, and `resume` its harness
+/// session or start a new one there.
+async fn attach(
     inner: &Arc<Inner>,
     ctx: &Arc<TaskCtx>,
     run: &RunView,
     r: Resume,
     point: Arc<Mutex<Point>>,
+    budget: Option<f64>,
+    resume: bool,
 ) -> Result<Box<dyn Session>, Stop> {
     let c = creds(inner, ctx, run, &r.spec).await?;
     let network = sandbox_network(inner, ctx, run, &r.spec, &c);
@@ -2890,7 +3516,13 @@ async fn resume(
         .map_err(|e| Stop::error(format!("could not resume the run's sandbox: {e}")))?;
     ctx.journal_sandboxes.lock().unwrap().retain(|id| id != sandbox.id());
     ctx.sandboxes.lock().unwrap().push(sandbox.clone());
-    start_session(inner, ctx, run, &r.spec, c, sandbox, r.user, r.workdir, point, true).await
+    // The sandbox was created with the secrets as they were then.
+    let env = c.env.clone();
+    let sandbox = Arc::new(WithEnv { sandbox, env });
+    start_session(
+        inner, ctx, run, &r.spec, c, sandbox, r.user, r.workdir, point, budget, resume,
+    )
+    .await
 }
 
 /// The sandbox, setup commands and harness session of a run, and the journal
@@ -2901,6 +3533,7 @@ async fn prepare(
     run: &RunView,
     spec: &RunSpec,
     point: Arc<Mutex<Point>>,
+    budget: Option<f64>,
 ) -> Result<(Box<dyn Session>, Step), Stop> {
     let a = &inner.adapters;
     let run_id = run.id;
@@ -3011,9 +3644,7 @@ async fn prepare(
             .and_then(|l| l.registry_credential_secret_name.as_deref())
         {
             Some(name) => {
-                let factory = ctx.factory.view.name.as_str();
-                let value =
-                    required_secret(a.secrets.as_ref(), factory, name, "the runner's registry credential").await?;
+                let value = required_secret(inner, ctx, name, "the runner's registry credential").await?;
                 ctx.secret_values.write().unwrap().insert(value.clone());
                 Some(value)
             }
@@ -3042,22 +3673,15 @@ async fn prepare(
             .map_err(|e| Stop::error(format!("could not write the event payload: {e:#}")))?;
     }
     for (path, body) in &ctx.files {
+        let body = body.read().map_err(|e| Stop::error(format!("{e:#}")))?;
         sandbox
-            .write_file(path, body, 0o644, Some(&user.name))
+            .write_file(path, &body, 0o644, Some(&user.name))
             .await
             .map_err(|e| Stop::error(format!("could not write {path}: {e:#}")))?;
     }
 
     // Repositories, before setup commands, so setup can use them (Warp's order).
-    let paths = checkout(
-        ctx,
-        inner.adapters.secrets.as_ref(),
-        sandbox.as_ref(),
-        &user,
-        &checkouts,
-        &say,
-    )
-    .await?;
+    let paths = checkout(ctx, &inner.secrets, sandbox.as_ref(), &user, &checkouts, &say).await?;
     // Where setup commands and the agent start: inside the repository when the
     // run has exactly one, as Warp works from the repository root; otherwise
     // the workspace that holds them (ofr's choice; the spec is silent).
@@ -3094,7 +3718,7 @@ async fn prepare(
         user: user.clone(),
         workdir: workdir.clone(),
     };
-    let session = start_session(inner, ctx, run, spec, c, sandbox, user, workdir, point, false).await?;
+    let session = start_session(inner, ctx, run, spec, c, sandbox, user, workdir, point, budget, false).await?;
     Ok((session, opened))
 }
 
@@ -3110,6 +3734,7 @@ async fn start_session(
     user: AgentUser,
     workdir: String,
     point: Arc<Mutex<Point>>,
+    budget: Option<f64>,
     resume: bool,
 ) -> Result<Box<dyn Session>, Stop> {
     let run_id = run.id;
@@ -3127,6 +3752,11 @@ async fn start_session(
             blueprint: ctx.factory.factory.manifest().blueprint.is_some(),
             conversation: ctx.conversation && run.parent.is_none(),
             labels: ctx.judge.clone(),
+            place: crate::deliverables::Place {
+                sandbox: sandbox.clone(),
+                user: user.name.clone(),
+                workdir: workdir.clone(),
+            },
             point,
         },
     );
@@ -3162,6 +3792,7 @@ async fn start_session(
         mcp_servers,
         auth: c.auth,
         resume,
+        budget_usd: budget,
         emit: Arc::new(emit_kind),
         unprompted: Arc::new(unprompted),
         raw: Arc::new(raw),
@@ -3200,7 +3831,7 @@ pub(crate) const DEFAULT_FORGE: &str = "github";
 /// pull requests are the agents' business.
 async fn checkout(
     ctx: &TaskCtx,
-    secrets: &dyn Secrets,
+    secrets: &SecretValues,
     sandbox: &dyn Sandbox,
     user: &AgentUser,
     repos: &[Checkout],
@@ -3244,10 +3875,7 @@ async fn checkout(
         };
         let path = format!("{workspace}/{dir}");
         let token = match forge.token_secret() {
-            Some(s) => secrets
-                .get(&ctx.factory.view.name, s)
-                .await
-                .map_err(|e| unreadable(s, e))?,
+            Some(s) => secrets.get(ctx.reads(), s).await.map_err(|e| unreadable(s, e))?,
             None => None,
         };
         ctx.secret_values

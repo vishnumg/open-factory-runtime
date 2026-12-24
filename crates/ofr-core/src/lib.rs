@@ -35,15 +35,18 @@ mod blueprint;
 mod chat;
 mod control;
 mod conversation;
+mod deliverables;
 pub mod egress;
 mod files;
 mod follow;
 pub mod identity;
 pub mod ingress;
 mod journal;
+mod limits;
 mod runtime;
 mod scope;
 mod scoring;
+mod secrets;
 pub mod telemetry;
 pub mod triggers;
 

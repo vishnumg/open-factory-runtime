@@ -23,7 +23,7 @@ use ofr_core::{
 };
 use ofr_types::{
     Activity, ActivityKind, Answer, CheckStart, DiagnosticSeverity, EndTask, QuestionKind, RunState, SecretRole,
-    SecretSource, SendMessage, SubmitTask, Target, TaskView,
+    SecretScope, SecretSource, SecretView, SendMessage, SubmitTask, Target, TaskView,
 };
 
 /// The image cases run in. The stub is built on the host, so the image's glibc
@@ -234,6 +234,7 @@ async fn runtime(
     let mut config = RuntimeConfig {
         default_image: image(),
         identity_key: Some(data.join("oidc-signing-key.der")),
+        secrets_file: Some(data.join("secrets.json")),
         ..Default::default()
     };
     tune(&mut config);
@@ -618,7 +619,8 @@ async fn submit(client: &Client, dir: &Path, worker: Option<&str>, prompt: &str)
 }
 
 /// All activity of a task, until its root run ends. A conversation waiting
-/// for your turn is ended, as a person who has nothing to add would.
+/// for your turn is ended, as a person who has nothing to add would, and a
+/// run that was cut off or could not start is not tried again.
 async fn finish(client: &Client, task: &TaskView) -> (TaskView, Vec<Activity>) {
     let root = task.runs[0].id;
     let mut stream = Box::pin(
@@ -646,6 +648,9 @@ async fn finish(client: &Client, task: &TaskView) -> (TaskView, Vec<Activity>) {
                         let _ = client.end_task(&id, &EndTask::default()).await;
                     }
                 }
+                if let ActivityKind::RetryAsked { question, .. } = &a.kind {
+                    let _ = client.answer_question(&task.id.to_string(), *question, &choose("stop", "")).await;
+                }
                 seen.push(a);
                 if done { break; }
             }
@@ -661,6 +666,16 @@ async fn finish(client: &Client, task: &TaskView) -> (TaskView, Vec<Activity>) {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     panic!("task row never reached a final state");
+}
+
+/// One of a question's answers, with a comment.
+fn choose(choice: &str, comment: &str) -> Answer {
+    Answer {
+        answer: comment.into(),
+        choice: Some(choice.into()),
+        limit_usd: None,
+        by: None,
+    }
 }
 
 fn messages(activity: &[Activity]) -> Vec<String> {
@@ -1776,6 +1791,7 @@ async fn a_task_shows_what_it_works_on() {
         prompt: "say: hi".into(),
         repos: vec!["acme/docs".parse().unwrap()],
         labels: [("project".to_string(), "web = 1, two".to_string())].into(),
+        limit_usd: None,
     };
     let task = c.submit_once("case", &request, "key-1").await.unwrap();
     let again = c.submit_once("case", &request, "key-1").await.unwrap();
@@ -1995,8 +2011,8 @@ async fn check_lists_the_secrets_a_task_would_miss() {
 }
 
 /// Stopping ofrd while a client follows a run interrupts its turn: the run
-/// ends as ERROR (ofr's choice, as Warp ends infrastructure-killed tasks), the
-/// stream ends, and the sandbox is removed.
+/// asks whether to try again (ofr's choice; Warp ends infrastructure-killed
+/// tasks), the stream ends, and the sandbox stops but keeps its files.
 #[tokio::test(flavor = "multi_thread")]
 async fn stopping_ofrd_interrupts_running_turns() {
     if !docker_available().await {
@@ -2021,28 +2037,26 @@ async fn stopping_ofrd_interrupts_running_turns() {
     }
     let data = ofrd.data.clone();
     let _dir = ofrd.stop().await;
-    let mut last = None;
     while let Some(a) = stream.next().await {
-        if let Ok(a) = a {
-            last = Some(a.kind);
-        }
+        drop(a);
     }
-    assert!(
-        matches!(
-            &last,
-            Some(ActivityKind::RunState {
-                state: RunState::Error,
-                ..
-            })
-        ),
-        "the stream should end on the interrupted run, got {last:?}"
-    );
     let store = ofr_store_sqlite::SqliteStore::open(&data.join("ofr.db"), &data.join("blobs")).unwrap();
     let stored = ofr_core::Store::task(&store, task.id).unwrap().unwrap();
-    assert_eq!(stored.state, RunState::Error);
-    assert_eq!(stored.runs[0].reason.as_deref(), Some(INTERRUPTED));
+    assert_eq!(stored.state, RunState::Blocked);
+    let q = &stored.questions[0];
+    assert_eq!(q.kind, QuestionKind::Retry);
+    assert_eq!(q.prompt, INTERRUPTED);
     let label = format!("label=ofr.run={}", stored.runs[0].id);
-    assert!(containers_gone(&label).await, "the sandbox was not removed");
+    assert_eq!(
+        containers_running(&label).await,
+        0,
+        "the agent should not go on by itself"
+    );
+    assert_eq!(
+        docker_lines(&["ps", "-aq", "--filter", &label]).len(),
+        1,
+        "its files should stay"
+    );
 }
 
 /// With `auth.source: environment` (the default), ofrd's Claude credentials
@@ -2132,6 +2146,400 @@ async fn the_secrets_status_lists_what_runs_read_and_what_is_missing() {
     ofrd.stop().await;
 }
 
+/// Secret values set through the API (ofr's choice): one belongs to a project,
+/// a factory or everyone, the narrowest wins, before ofrd's environment, and
+/// no value comes back. A run reads them as it starts, without a restart.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_secret_set_through_the_api_reaches_the_runs_it_is_for() {
+    if !docker_available().await {
+        return;
+    }
+    let image = git_image().await;
+    let ofrd = Ofrd::start(&[("DEPLOY_TOKEN", "environment-1")]).await;
+    let c = &ofrd.client;
+    let f = repos_factory(
+        "levels",
+        &image,
+        "secrets: [DEPLOY_TOKEN]\n",
+        "description: writes\nsecrets: [DEPLOY_TOKEN]",
+    );
+    let name = c.add_factory(&f.path().to_string_lossy()).await.unwrap().name;
+    let everyone = SecretScope::default();
+    let factory_only = SecretScope {
+        factory: Some(name.clone()),
+        ..Default::default()
+    };
+    let project = |p: &str| SecretScope {
+        project: Some(p.into()),
+        ..Default::default()
+    };
+    let source = async |p: Option<&str>| {
+        let list = c.factory_secrets_for(&name, p).await.unwrap();
+        list.into_iter().find(|s| s.name == "DEPLOY_TOKEN").unwrap()
+    };
+    let app = "stub:acme/app";
+    assert_eq!(source(Some(app)).await.source, Some(SecretSource::Environment));
+    c.set_secret("DEPLOY_TOKEN", &everyone, "for-everyone-22")
+        .await
+        .unwrap();
+    assert_eq!(source(Some(app)).await.source, Some(SecretSource::Everyone));
+    c.set_secret("DEPLOY_TOKEN", &factory_only, "for-factory-333")
+        .await
+        .unwrap();
+    assert_eq!(source(Some(app)).await.source, Some(SecretSource::Factory));
+    let set = c
+        .set_secret("DEPLOY_TOKEN", &project("stub:Acme/App"), "for-app-4444")
+        .await
+        .unwrap();
+    assert_eq!(set.project.as_deref(), Some(app));
+    assert_eq!(source(Some(app)).await.source, Some(SecretSource::Project));
+    assert_eq!(source(None).await.source, Some(SecretSource::Factory));
+
+    let run = async |repos: &[&str]| {
+        c.submit(
+            &name,
+            &SubmitTask {
+                target: Target {
+                    worker: Some("writer".into()),
+                    stage: None,
+                },
+                prompt: "env-shape: DEPLOY_TOKEN".into(),
+                repos: repos.iter().map(|r| r.parse().unwrap()).collect(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+    };
+    let (task, activity) = finish(c, &run(&["acme/app"]).await).await;
+    assert_eq!(task.state, RunState::Succeeded, "{activity:#?}");
+    assert_eq!(messages(&activity), ["DEPLOY_TOKEN has 12 chars, ends 444"]);
+
+    // Two projects of one task that differ stop it, until they agree.
+    c.set_secret("DEPLOY_TOKEN", &project("stub:acme/docs"), "for-docs-55555")
+        .await
+        .unwrap();
+    let both = run(&["acme/app", "acme/docs"]).await;
+    let (q, _) = asks_to_retry(c, &both, 0).await;
+    assert!(
+        q.prompt
+            .contains("`stub:acme/app` and `stub:acme/docs` have different values"),
+        "{}",
+        q.prompt
+    );
+    assert!(!q.prompt.contains("for-app"));
+    c.remove_secret("DEPLOY_TOKEN", &project("stub:acme/docs"))
+        .await
+        .unwrap();
+    c.answer_question(&both.id.to_string(), q.id, &choose("retry", ""))
+        .await
+        .unwrap();
+    let (task, activity) = finish(c, &both).await;
+    assert_eq!(task.state, RunState::Succeeded, "{activity:#?}");
+
+    // The list names what is set, and for whom. Nothing shows a value.
+    let list = c.secrets().await.unwrap();
+    let rows: Vec<_> = list
+        .iter()
+        .map(|s| (s.name.as_str(), s.project.as_deref(), s.factory.as_deref()))
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            ("DEPLOY_TOKEN", None, None),
+            ("DEPLOY_TOKEN", None, Some("levels")),
+            ("DEPLOY_TOKEN", Some(app), None)
+        ]
+    );
+    let shown = serde_json::to_string(&(&list, &set, &activity)).unwrap();
+    assert!(!shown.contains("for-"), "{shown}");
+    use std::os::unix::fs::PermissionsExt;
+    let file = ofrd.data.join("secrets.json");
+    assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+
+    // A store that cannot be read never falls back to a wider value.
+    let kept = std::fs::read(&file).unwrap();
+    std::fs::write(&file, "{").unwrap();
+    assert!(source(Some(app)).await.error.is_some());
+    let task = run(&["acme/app"]).await;
+    let (q, _) = asks_to_retry(c, &task, 0).await;
+    assert!(
+        q.prompt.contains("could not read the secret `DEPLOY_TOKEN`"),
+        "{}",
+        q.prompt
+    );
+    let err = c.set_secret("DEPLOY_TOKEN", &everyone, "would-lose-the-rest").await;
+    assert!(err.is_err(), "a file that cannot be read is not written over");
+    std::fs::write(&file, kept).unwrap();
+    c.answer_question(&task.id.to_string(), q.id, &choose("stop", ""))
+        .await
+        .unwrap();
+
+    let status = |r: Result<SecretView, ofr_client::Error>| match r {
+        Err(ofr_client::Error::Api { status, .. }) => status.as_u16(),
+        x => panic!("{x:?}"),
+    };
+    let both = SecretScope {
+        factory: Some(name.clone()),
+        project: Some(app.into()),
+    };
+    let nobody = SecretScope {
+        factory: Some("nobody".into()),
+        ..Default::default()
+    };
+    assert_eq!(status(c.set_secret("A B", &everyone, "x").await), 400);
+    assert_eq!(status(c.set_secret("A", &everyone, "").await), 400);
+    assert_eq!(status(c.set_secret("A", &both, "x").await), 400);
+    assert_eq!(status(c.set_secret("A", &project("app"), "x").await), 400);
+    assert_eq!(status(c.set_secret("A", &nobody, "x").await), 404);
+    assert_eq!(status(c.remove_secret("A", &everyone).await), 404);
+    ofrd.stop().await;
+}
+
+/// The harness's logins come from one level together, so a project's token is
+/// not mixed with the API key everyone uses. A session that sleeps takes the
+/// values set meanwhile when it wakes.
+#[tokio::test(flavor = "multi_thread")]
+async fn logins_come_from_one_level_and_a_woken_session_takes_new_values() {
+    if !docker_available().await {
+        return;
+    }
+    let ofrd = Ofrd::start_tuned(DataDir::new(), &[], &[("ANTHROPIC_API_KEY", "environment-key")], |c| {
+        c.conversation_sleep = Duration::from_secs(1);
+    })
+    .await;
+    let c = &ofrd.client;
+    let f = factory(&[
+        ("factory.yaml", manifest("secrets: [DEPLOY_TOKEN]\n")),
+        ("runners/box.yaml", runner("")),
+        (
+            "workers/foreman/worker.md",
+            worker("workerRole: foreman\nsecrets: [DEPLOY_TOKEN]", "Foreman."),
+        ),
+    ]);
+    let everyone = SecretScope::default();
+    c.set_secret("CLAUDE_CODE_OAUTH_TOKEN", &everyone, "app-login-1")
+        .await
+        .unwrap();
+    c.set_secret("DEPLOY_TOKEN", &everyone, "first-value-1").await.unwrap();
+    let shapes = "env-shape: DEPLOY_TOKEN\nenv-shape: CLAUDE_CODE_OAUTH_TOKEN\nenv-shape: ANTHROPIC_API_KEY";
+    let task = submit(c, f.path(), None, shapes).await;
+    let id = task.id.to_string();
+    let seen = next_turn(c, &task, 0).await;
+    assert_eq!(
+        messages(&seen),
+        [
+            "DEPLOY_TOKEN has 13 chars, ends e-1",
+            "CLAUDE_CODE_OAUTH_TOKEN has 11 chars, ends n-1",
+            "ANTHROPIC_API_KEY is unset"
+        ]
+    );
+    let seen = until(
+        c,
+        &task,
+        seen.last().unwrap().seq,
+        |a| matches!(&a.kind, ActivityKind::Notice { message } if message.contains("sleeps")),
+    )
+    .await;
+    c.set_secret("DEPLOY_TOKEN", &everyone, "second-value-22")
+        .await
+        .unwrap();
+    c.send_message(&id, &say("env-shape: DEPLOY_TOKEN")).await.unwrap();
+    let seen = next_turn(c, &task, seen.last().unwrap().seq).await;
+    assert_eq!(messages(&seen), ["DEPLOY_TOKEN has 15 chars, ends -22"]);
+    c.end_task(&id, &EndTask::default()).await.unwrap();
+    ofrd.stop().await;
+}
+
+async fn limit_question(c: &Client, task: &TaskView, after: u64) -> (ofr_types::QuestionView, Vec<Activity>) {
+    let seen = until(c, task, after, |a| matches!(a.kind, ActivityKind::LimitReached { .. })).await;
+    let questions = c.task(&task.id.to_string()).await.unwrap().questions;
+    let q = questions.into_iter().find(|q| q.is_open()).expect("an open question");
+    assert_eq!(q.kind, QuestionKind::Limit);
+    assert_eq!(q.answers, ["raise", "stop"]);
+    (q, seen)
+}
+
+fn raise_to(usd: f64) -> Answer {
+    Answer {
+        limit_usd: Some(usd),
+        ..choose("raise", "")
+    }
+}
+
+async fn limits(c: &Client, dir: &Path, task: Option<f64>, month: Option<f64>) -> String {
+    let name = c.add_factory(&dir.to_string_lossy()).await.unwrap().name;
+    let change = ofr_types::ChangeSettings {
+        task_limit_usd: Some(task),
+        month_limit_usd: Some(month),
+    };
+    c.change_settings(&name, &change).await.unwrap();
+    name
+}
+
+/// Spending limits (ofr's choice): a task that has spent its limit asks
+/// whether to raise it or stop, also across a restart. The harness is told
+/// what is left, and goes on in the same session with the new rest.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_task_asks_at_its_spending_limit() {
+    if !docker_available().await {
+        return;
+    }
+    let ofrd = Ofrd::start(&[]).await;
+    let c = &ofrd.client;
+    let f = basic("", "description: helps");
+    let name = c.add_factory(&f.path().to_string_lossy()).await.unwrap().name;
+    let settings = c.factory_settings(&name).await.unwrap().settings;
+    assert_eq!(
+        (settings.task_limit_usd, settings.month_limit_usd),
+        (Some(10.0), Some(150.0))
+    );
+    limits(c, f.path(), Some(1.0), None).await;
+
+    let script = "budget\nonce: cost: 0.6\nonce: cost: 0.65\nhistory\nsay: finished";
+    let task = submit(c, f.path(), Some("helper"), script).await;
+    assert_eq!(task.limit_usd, Some(1.0));
+    let id = task.id.to_string();
+    let (q, seen) = limit_question(c, &task, 0).await;
+    assert_eq!(messages(&seen), ["budget 1.00"]);
+    let limit = q.limit.unwrap();
+    assert_eq!((limit.on, limit.limit_usd), (ofr_types::LimitOn::Task, 1.0));
+    assert!((limit.spent_usd - 1.25).abs() < 1e-9);
+    assert_eq!(q.prompt, "this task has spent $1.25, and its limit is $1.00");
+    for bad in [choose("raise", ""), raise_to(1.2), choose("yes", "")] {
+        let err = c.answer_question(&id, q.id, &bad).await.unwrap_err();
+        assert!(
+            matches!(err, ofr_client::Error::Api { status, .. } if status.as_u16() == 400),
+            "{err}"
+        );
+    }
+
+    let ofrd = Ofrd::start_in(ofrd.crash().await, &[], STUB_LOGIN).await;
+    let c = &ofrd.client;
+    c.answer_question(&id, q.id, &raise_to(3.0)).await.unwrap();
+    let (task, activity) = finish(c, &task).await;
+    assert_eq!(task.state, RunState::Succeeded, "{activity:#?}");
+    assert_eq!(
+        messages(&activity),
+        ["budget 1.00", "budget 1.75", "history 2", "finished"]
+    );
+    assert_eq!(task.limit_usd, Some(3.0));
+    assert!((task.cost_usd.unwrap() - 1.25).abs() < 1e-9);
+    assert_eq!(task.questions[0].answer.as_deref(), Some("raise to $3.00"));
+
+    // Its own limit, and "stop".
+    let own = SubmitTask {
+        target: Target {
+            worker: Some("helper".into()),
+            stage: None,
+        },
+        prompt: "cost: 1".into(),
+        limit_usd: Some(0.5),
+        ..Default::default()
+    };
+    let task = c.submit(&name, &own).await.unwrap();
+    let (q, _) = limit_question(c, &task, 0).await;
+    c.answer_question(&task.id.to_string(), q.id, &choose("stop", ""))
+        .await
+        .unwrap();
+    let (task, _) = finish(c, &task).await;
+    assert_eq!(task.state, RunState::Failed);
+    assert_eq!(
+        task.runs[0].reason.as_deref(),
+        Some("stopped at a spending limit: this task has spent $1.00, and its limit is $0.50")
+    );
+    for bad in [0.0, -1.0] {
+        let bad = SubmitTask {
+            limit_usd: Some(bad),
+            ..own.clone()
+        };
+        assert!(c.submit(&name, &bad).await.is_err());
+    }
+    ofrd.stop().await;
+}
+
+/// The month's limit holds every task of the factory, before it opens a
+/// sandbox too. Raising it in one of them lets the others go on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_factory_asks_at_its_limit_for_the_month() {
+    if !docker_available().await {
+        return;
+    }
+    let ofrd = Ofrd::start(&[]).await;
+    let c = &ofrd.client;
+    let f = basic("", "description: helps");
+    let name = limits(c, f.path(), None, Some(1.0)).await;
+    let first = submit(c, f.path(), Some("helper"), "once: cost: 1.5\nsay: first").await;
+    assert_eq!(first.limit_usd, None);
+    let (q, _) = limit_question(c, &first, 0).await;
+    assert_eq!(q.limit.unwrap().on, ofr_types::LimitOn::Month);
+    let second = submit(c, f.path(), Some("helper"), "say: second").await;
+    let (_, seen) = limit_question(c, &second, 0).await;
+    assert!(!kinds(&seen).contains(&"sandbox_ready".to_string()), "{seen:#?}");
+
+    let text = Answer {
+        answer: "raise 20".into(),
+        ..Default::default()
+    };
+    c.answer_question(&first.id.to_string(), q.id, &text).await.unwrap();
+    for (task, said) in [(first, "first"), (second, "second")] {
+        let (task, activity) = finish(c, &task).await;
+        assert_eq!(task.state, RunState::Succeeded, "{activity:#?}");
+        assert_eq!(messages(&activity), [said]);
+    }
+    let settings = c.factory_settings(&name).await.unwrap();
+    assert_eq!(settings.settings.month_limit_usd, Some(20.0));
+    assert_eq!(settings.month_spent_usd, 1.5);
+
+    // So does a change of the settings.
+    limits(c, f.path(), None, Some(1.0)).await;
+    let third = submit(c, f.path(), Some("helper"), "say: third").await;
+    limit_question(c, &third, 0).await;
+    limits(c, f.path(), None, None).await;
+    let (third, _) = finish(c, &third).await;
+    assert_eq!(third.state, RunState::Succeeded);
+    ofrd.stop().await;
+}
+
+/// What spawned runs spend counts for the task. One at the limit ends, since
+/// its parent is an agent, and the parent's session is told the new rest.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_spawned_run_spends_from_the_tasks_limit() {
+    if !docker_available().await {
+        return;
+    }
+    let ofrd = Ofrd::start(&[]).await;
+    let c = &ofrd.client;
+    let f = basic("", "description: helps");
+    limits(c, f.path(), Some(1.0), None).await;
+    let task = submit(c, f.path(), None, "budget\ncost: 0.1\nspawn: helper: cost: 0.7").await;
+    let id = task.id.to_string();
+    let seen = next_turn(c, &task, 0).await;
+    assert_eq!(messages(&seen)[0], "budget 1.00");
+    // Its session was told $1 and has spent $0.10 of that; $0.20 is left.
+    c.send_message(&id, &say("budget\nhistory\nspawn: helper: cost: 0.7"))
+        .await
+        .unwrap();
+    let after = seen.last().unwrap().seq;
+    let seen = next_turn(c, &task, after).await;
+    assert_eq!(messages(&seen)[..2], ["budget 0.20", "history 2"]);
+    let runs = c.task(&id).await.unwrap().runs;
+    let child = runs.last().unwrap();
+    assert_eq!(child.state, RunState::Failed);
+    assert_eq!(
+        child.reason.as_deref(),
+        Some("this task has spent $1.50, and its limit is $1.00")
+    );
+    // The foreman's next turn asks.
+    c.send_message(&id, &say("say: on")).await.unwrap();
+    let (q, _) = limit_question(c, &task, seen.last().unwrap().seq).await;
+    c.answer_question(&id, q.id, &raise_to(5.0)).await.unwrap();
+    let seen = next_turn(c, &task, seen.last().unwrap().seq).await;
+    assert_eq!(messages(&seen), ["on"]);
+    c.end_task(&id, &EndTask::default()).await.unwrap();
+    ofrd.stop().await;
+}
+
 /// A factory with a blueprint, from the YAML under `blueprint:`, and workers.
 fn with_blueprint(blueprint: &str, workers: &[&str]) -> tempfile::TempDir {
     let mut files = vec![
@@ -2209,6 +2617,7 @@ fn answer(text: &str) -> Answer {
     Answer {
         answer: text.into(),
         choice: None,
+        limit_usd: None,
         by: Some("tester".into()),
     }
 }
@@ -2918,11 +3327,6 @@ async fn a_gate_offers_the_answers_it_names() {
     assert_eq!(open.answers, ["approved", "changes"]);
     assert_eq!(open.choice, None);
 
-    let choose = |choice: &str, comment: &str| Answer {
-        answer: comment.into(),
-        choice: Some(choice.into()),
-        by: None,
-    };
     let status = |r: Result<ofr_types::QuestionView, ofr_client::Error>| match r {
         Err(ofr_client::Error::Api { status, .. }) => status.as_u16(),
         x => panic!("{x:?}"),
@@ -3260,30 +3664,305 @@ async fn nested_scopes_and_questions_survive_restarts() {
     ofrd.stop().await;
 }
 
-/// A turn ofrd's crash cut off is not run again (no automatic retries): the
-/// next ofrd ends it as ERROR, and the task with it.
+/// The question a run asks after it was cut off, once it waits for the answer.
+async fn asks_to_retry(client: &Client, task: &TaskView, after: u64) -> (ofr_types::QuestionView, u64) {
+    let seen = until(client, task, after, |a| {
+        matches!(a.kind, ActivityKind::RetryAsked { .. })
+    })
+    .await;
+    let q = client
+        .task(&task.id.to_string())
+        .await
+        .unwrap()
+        .questions
+        .into_iter()
+        .find(|q| q.is_open())
+        .expect("an open question");
+    assert_eq!(q.kind, QuestionKind::Retry);
+    assert_eq!(q.answers, ["retry", "stop"]);
+    (q, seen.last().unwrap().seq)
+}
+
+/// Restart recovery (ofr's choice; the spec is silent): a turn cut off by a
+/// crash is not run again by itself. The next ofrd asks, with the agent
+/// stopped, and "retry" goes on in the same session and sandbox.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_turn_cut_off_by_a_crash_ends_in_error() {
+async fn a_turn_cut_off_by_a_crash_asks_and_goes_on() {
     if !docker_available().await {
         return;
     }
     let ofrd = Ofrd::start(&[]).await;
     let f = basic("", "description: helps");
-    let task = submit(&ofrd.client, f.path(), Some("helper"), "say: waiting\nsleep: 120").await;
+    let script = "say: waiting\nonce: sleep: 120\nhistory\nsay: finished";
+    let task = submit(&ofrd.client, f.path(), Some("helper"), script).await;
+    let id = task.id.to_string();
     until(&ofrd.client, &task, 0, |a| {
         matches!(a.kind, ActivityKind::Message { .. })
     })
     .await;
-    let dir = ofrd.crash().await;
+    let ofrd = Ofrd::start_in(ofrd.crash().await, &[], STUB_LOGIN).await;
+    let c = &ofrd.client;
+    let (q, _) = asks_to_retry(c, &task, 0).await;
+    assert_eq!(q.prompt, INTERRUPTED);
+    assert_eq!(c.task(&id).await.unwrap().state, RunState::Blocked);
+    let label = format!("label=ofr.task={id}");
+    assert_eq!(
+        containers_running(&label).await,
+        0,
+        "the agent should not go on by itself"
+    );
 
-    let ofrd = Ofrd::start_in(dir, &[], STUB_LOGIN).await;
-    let (done, activity) = finish(&ofrd.client, &task).await;
-    assert_eq!(done.state, RunState::Error, "{activity:#?}");
-    assert_eq!(done.runs[0].reason.as_deref(), Some(INTERRUPTED));
-    assert!(kinds(&activity).contains(&"task_recovered".to_string()));
-    let label = format!("label=ofr.task={}", task.id);
+    // Only the two answers settle it, and a question about the work is not it.
+    let err = c.answer_question(&id, q.id, &answer("perhaps")).await.unwrap_err();
+    assert!(err.to_string().contains("retry, stop"), "{err}");
+
+    // It still waits after another restart.
+    let ofrd = Ofrd::start_in(ofrd.stop().await, &[], STUB_LOGIN).await;
+    let c = &ofrd.client;
+    c.answer_question(&id, q.id, &choose("retry", "say: with a hint"))
+        .await
+        .unwrap();
+    let (done, activity) = finish(c, &task).await;
+    assert_eq!(done.state, RunState::Succeeded, "{activity:#?}");
+    assert_eq!(done.runs.len(), 1);
+    assert_eq!(done.runs[0].result.as_deref(), Some("finished"));
+    let said = messages(&activity);
+    assert!(said.contains(&"history 2".to_string()), "{said:?}");
+    assert!(said.contains(&"with a hint".to_string()), "{said:?}");
     assert!(containers_gone(&label).await, "the sandbox was not removed");
     ofrd.stop().await;
+}
+
+/// A turn that ends in an error asks too. What the agent did through the
+/// control server in it does not count, so a stage is not left twice, and
+/// "stop" ends the run as the error says.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_turn_asks_and_starts_over_from_its_own_beginning() {
+    if !docker_available().await {
+        return;
+    }
+    let ofrd = Ofrd::start(&[]).await;
+    let c = &ofrd.client;
+    let f = gated();
+    let start = "finish: review | | look\nonce: fail";
+    let task = submit_to(c, f.path(), Target::default(), start).await;
+    let id = task.id.to_string();
+    let (q, after) = asks_to_retry(c, &task, 0).await;
+    assert!(q.prompt.starts_with("the harness reported an error"), "{}", q.prompt);
+    c.answer_question(&id, q.id, &choose("retry", "")).await.unwrap();
+    let seen = until(c, &task, after, is_question).await;
+    assert_eq!(edges(&seen), ["start->review"]);
+    // The stage's own turn: a gate answer it fails on, tried again after a
+    // restart has replayed all of this.
+    let gate = "once: fail\nhistory";
+    c.answer_gate(&id, "review", "approval", &answer(gate)).await.unwrap();
+    let (q, after) = asks_to_retry(c, &task, seen.last().unwrap().seq).await;
+    assert_eq!(q.stage, "review");
+    let ofrd = Ofrd::start_in(ofrd.stop().await, &[], STUB_LOGIN).await;
+    let c = &ofrd.client;
+    c.answer_question(&id, q.id, &choose("retry", "")).await.unwrap();
+    let seen = until(c, &task, after, |a| {
+        matches!(a.kind, ActivityKind::DecisionAsked { .. })
+    })
+    .await;
+    assert!(messages(&seen).contains(&"history 3".to_string()), "{seen:#?}");
+    c.answer_decision(&id, "review", &answer("fail")).await.unwrap();
+    let (q, _) = asks_to_retry(c, &task, seen.last().unwrap().seq).await;
+    c.answer_question(&id, q.id, &choose("stop", "")).await.unwrap();
+    let (done, activity) = finish(c, &task).await;
+    assert_eq!(done.state, RunState::Failed, "{activity:#?}");
+    assert_eq!(edges(&activity), ["start->review"]);
+    ofrd.stop().await;
+}
+
+/// When the sandbox is gone, "retry" starts the run over in a new one, told
+/// what was said before, and a later restart replays that.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retry_without_its_sandbox_starts_over() {
+    if !docker_available().await {
+        return;
+    }
+    let ofrd = Ofrd::start(&[]).await;
+    let c = &ofrd.client;
+    let f = basic("", "description: helps");
+    let task = submit(c, f.path(), None, "say: first").await;
+    let id = task.id.to_string();
+    let seen = next_turn(c, &task, 0).await;
+    let label = format!("label=ofr.task={id}");
+    let old = docker_lines(&["ps", "-aq", "--filter", &label]);
+    docker_lines(&["rm", "-f", &old[0]]);
+    c.send_message(&id, &say("history\nsay: second")).await.unwrap();
+    let (q, after) = asks_to_retry(c, &task, seen.last().unwrap().seq).await;
+    c.answer_question(&id, q.id, &choose("retry", "")).await.unwrap();
+    let seen = next_turn(c, &task, after).await;
+    let said = messages(&seen);
+    // The new session is told the first message and its answer, then the second.
+    assert!(said.contains(&"history 1".to_string()), "{said:?}");
+    assert_eq!(said.last().unwrap(), "second");
+    assert_ne!(docker_lines(&["ps", "-aq", "--filter", &label]), old);
+
+    let after = seen.last().unwrap().seq;
+    let ofrd = Ofrd::start_in(ofrd.crash().await, &[], STUB_LOGIN).await;
+    let c = &ofrd.client;
+    c.send_message(&id, &say("history")).await.unwrap();
+    let seen = next_turn(c, &task, after).await;
+    assert_eq!(messages(&seen), ["history 2"]);
+    c.end_task(&id, &EndTask::default()).await.unwrap();
+    let (done, _) = finish(c, &task).await;
+    assert_eq!(done.state, RunState::Succeeded);
+    assert!(containers_gone(&label).await, "the sandboxes were not removed");
+    ofrd.stop().await;
+}
+
+/// A session that is gone while its sandbox is there, as when the crash came
+/// before the agent had kept anything, starts over in that sandbox, asking once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retry_without_its_session_starts_over() {
+    if !docker_available().await {
+        return;
+    }
+    let ofrd = Ofrd::start(&[]).await;
+    let f = basic("", "description: helps");
+    let task = submit(&ofrd.client, f.path(), None, "say: waiting\nonce: sleep: 120\nhistory").await;
+    let id = task.id.to_string();
+    until(&ofrd.client, &task, 0, |a| {
+        matches!(a.kind, ActivityKind::Message { .. })
+    })
+    .await;
+    let label = format!("label=ofr.task={id}");
+    let sandbox = docker_lines(&["ps", "-q", "--filter", &label]).remove(0);
+    let dir = ofrd.crash().await;
+    let forget = "rm -rf /home/*/.stub-agent /root/.stub-agent";
+    docker_lines(&["exec", &sandbox, "sh", "-c", forget]);
+    let ofrd = Ofrd::start_in(dir, &[], STUB_LOGIN).await;
+    let c = &ofrd.client;
+    let (q, after) = asks_to_retry(c, &task, 0).await;
+    c.answer_question(&id, q.id, &choose("retry", "")).await.unwrap();
+    // A new session, in the sandbox that has followed `once` before.
+    let seen = next_turn(c, &task, after).await;
+    assert_eq!(messages(&seen), ["waiting", "history 1"]);
+
+    let ofrd = Ofrd::start_in(ofrd.crash().await, &[], STUB_LOGIN).await;
+    let c = &ofrd.client;
+    c.send_message(&id, &say("history")).await.unwrap();
+    let seen = next_turn(c, &task, seen.last().unwrap().seq).await;
+    assert_eq!(messages(&seen), ["history 2"]);
+    let questions = c.task(&id).await.unwrap().questions;
+    assert_eq!(questions.iter().filter(|q| q.kind == QuestionKind::Retry).count(), 1);
+    c.end_task(&id, &EndTask::default()).await.unwrap();
+    ofrd.stop().await;
+}
+
+/// A run that could not start, such as for a missing secret, asks too, so the
+/// secret can be set and the work goes on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_missing_secret_can_be_set_and_tried_again() {
+    if !docker_available().await {
+        return;
+    }
+    let ofrd = Ofrd::start(&[]).await;
+    let f = basic("secrets: [TOKEN]\n", "description: helps\nsecrets: [TOKEN]");
+    let task = submit(&ofrd.client, f.path(), Some("helper"), "say: ready").await;
+    let id = task.id.to_string();
+    let (q, after) = asks_to_retry(&ofrd.client, &task, 0).await;
+    assert!(q.prompt.contains("`TOKEN`"), "{}", q.prompt);
+    // Still missing: it asks again.
+    ofrd.client
+        .answer_question(&id, q.id, &choose("retry", ""))
+        .await
+        .unwrap();
+    let (q, _) = asks_to_retry(&ofrd.client, &task, after).await;
+    let ofrd = Ofrd::start_in(ofrd.stop().await, &[("TOKEN", "t0ken-value")], STUB_LOGIN).await;
+    ofrd.client
+        .answer_question(&id, q.id, &choose("retry", ""))
+        .await
+        .unwrap();
+    let (done, activity) = finish(&ofrd.client, &task).await;
+    assert_eq!(done.state, RunState::Succeeded, "{activity:#?}");
+    assert_eq!(done.runs[0].reason, None);
+    assert_eq!(messages(&activity), ["ready"]);
+    ofrd.stop().await;
+}
+
+/// A turn with no output for `turn_silence_hours` counts as cut off. Nobody
+/// answering for `conversation_end_days` ends it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_silent_turn_asks_and_nobody_answering_ends_it() {
+    if !docker_available().await {
+        return;
+    }
+    let ofrd = Ofrd::start_tuned(DataDir::new(), &[], STUB_LOGIN, |c| {
+        c.turn_silence = Some(Duration::from_secs(3));
+        c.conversation_end = Duration::from_secs(8);
+    })
+    .await;
+    let c = &ofrd.client;
+    let f = basic("", "description: helps");
+    // Its child works for longer than that, but not in silence.
+    let child = "sleep: 2;say: a;sleep: 2;say: b;sleep: 2;say: c";
+    let script = format!("once: spawn: helper: {child}\nonce: sleep: 120\nsleep: 120");
+    let task = submit(c, f.path(), None, &script).await;
+    let (q, after) = asks_to_retry(c, &task, 0).await;
+    assert!(q.prompt.contains("no output"), "{}", q.prompt);
+    let view = c.task(&task.id.to_string()).await.unwrap();
+    assert_eq!(view.runs[1].state, RunState::Succeeded);
+    c.answer_question(&task.id.to_string(), q.id, &choose("retry", ""))
+        .await
+        .unwrap();
+    asks_to_retry(c, &task, after).await;
+    let seen = until(c, &task, after, |a| {
+        a.run == Some(view.runs[0].id) && matches!(&a.kind, ActivityKind::RunState { state, .. } if state.is_final())
+    })
+    .await;
+    let done = c.task(&task.id.to_string()).await.unwrap();
+    assert_eq!(done.runs[0].state, RunState::Error, "{seen:#?}");
+    let last = done.questions.last().unwrap();
+    assert_eq!(
+        (last.choice.as_deref(), last.answered_by.as_deref()),
+        (Some("stop"), Some("idle"))
+    );
+    ofrd.stop().await;
+}
+
+/// A run its foreman spawned does not ask: it ends with the turn that waited
+/// for it, and trying that turn again goes on without it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_spawned_run_ends_with_the_turn_that_was_cut_off() {
+    if !docker_available().await {
+        return;
+    }
+    let f = basic("", "description: helps");
+    for crash in [true, false] {
+        let ofrd = Ofrd::start(&[]).await;
+        let script = "once: spawn: helper: say: working;sleep: 120\nsay: went on";
+        let task = submit(&ofrd.client, f.path(), None, script).await;
+        until(
+            &ofrd.client,
+            &task,
+            0,
+            |a| matches!(&a.kind, ActivityKind::Message { text, .. } if text == "working"),
+        )
+        .await;
+        let dir = if crash { ofrd.crash().await } else { ofrd.stop().await };
+        let ofrd = Ofrd::start_in(dir, &[], STUB_LOGIN).await;
+        let c = &ofrd.client;
+        let (q, after) = asks_to_retry(c, &task, 0).await;
+        let runs = c.task(&task.id.to_string()).await.unwrap().runs;
+        assert_eq!(runs[1].state, RunState::Error, "crash: {crash}");
+        assert_eq!(runs[0].state, RunState::Blocked);
+        c.answer_question(&task.id.to_string(), q.id, &choose("retry", ""))
+            .await
+            .unwrap();
+        let seen = next_turn(c, &task, after).await;
+        assert_eq!(messages(&seen), ["went on"]);
+        // Ending a conversation that asks this ends it too.
+        c.send_message(&task.id.to_string(), &say("fail")).await.unwrap();
+        asks_to_retry(c, &task, seen.last().unwrap().seq).await;
+        c.end_task(&task.id.to_string(), &EndTask::default()).await.unwrap();
+        let (done, activity) = finish(c, &task).await;
+        assert_eq!(done.state, RunState::Failed, "{activity:#?}");
+        ofrd.stop().await;
+    }
 }
 
 /// A task that had not started when ofrd stopped starts when ofrd is back.
@@ -3327,6 +4006,8 @@ async fn a_queued_task_survives_a_restart() {
         labels: Default::default(),
         repos: vec![],
         factory_commit: None,
+        deliverables: vec![],
+        limit_usd: None,
         cost_usd: None,
     };
     store.put_task(&task).unwrap();
@@ -3390,6 +4071,8 @@ async fn a_task_without_a_journal_ends_in_error() {
         labels: Default::default(),
         repos: vec![],
         factory_commit: None,
+        deliverables: vec![],
+        limit_usd: None,
         cost_usd: None,
     };
     store.put_task(&task).unwrap();
@@ -4045,10 +4728,24 @@ async fn a_slack_mention_starts_its_automation_and_talks_in_its_thread() {
     assert_eq!(result["thread_ts"], "100.1");
     let next = serde_json::json!({"type": "message", "channel": "C_OFR", "channel_type": "channel",
         "user": "U_DANA", "ts": "100.25", "thread_ts": "100.1",
-        "text": "<@U_BOT> say: on it\nend: shipped and announced"});
+        "text": "<@U_BOT> say: on it\nonce: fail\nend: shipped and announced"});
     let (_, body) = send_slack(&ofrd, &slack_envelope("Ev5", next), "slack-signing-123").await;
     let d = delivery(&ofrd, &body["deliveryIds"][0]).await;
     assert!(d.note.as_deref().unwrap().starts_with("sent to the foreman"), "{d:?}");
+    // That turn failed, so the thread is asked, and only its answers settle it.
+    let cut_off = |c: &HashMap<String, String>| c["markdown_text"].contains("The work was cut off");
+    ofrd.slack.wait_for("chat.postMessage", cut_off).await;
+    for (event, ts, text) in [("Ev6", "100.26", "and now?"), ("Ev7", "100.27", "Retry")] {
+        let reply = serde_json::json!({"type": "message", "channel": "C_OFR", "channel_type": "channel",
+            "user": "U_DANA", "ts": ts, "thread_ts": "100.1", "text": text});
+        let (_, body) = send_slack(&ofrd, &slack_envelope(event, reply), "slack-signing-123").await;
+        delivery(&ofrd, &body["deliveryIds"][0]).await;
+    }
+    ofrd.slack
+        .wait_for("chat.postMessage", |c| {
+            c["markdown_text"].contains("`and now?` is not one of the answers")
+        })
+        .await;
     let (done, activity) = finish(&ofrd.client, &task).await;
     assert_eq!(done.state, RunState::Succeeded, "{activity:#?}");
     assert_eq!(done.questions[0].answered_by.as_deref(), Some("slack:U_DANA"));
@@ -5766,6 +6463,106 @@ async fn run_activity(client: &Client, task: &TaskView, run: ofr_types::RunId) -
     })
     .await;
     all.into_iter().filter(|a| a.run == Some(run)).collect()
+}
+
+/// Deliverables (ofr's choice): a run hands over files and links, which stay
+/// after its sandbox is gone. A judge gets the last version of each.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_delivers_files_and_links() {
+    if !docker_available().await {
+        return;
+    }
+    let ofrd = Ofrd::start(&[("DEPLOY_TOKEN", "deploy-abcdef123")]).await;
+    let c = &ofrd.client;
+    let f = basic(
+        "secrets: [DEPLOY_TOKEN]\nscorerDefaults:\n  model: judge-model\n",
+        "description: helps\nsecrets: [DEPLOY_TOKEN]",
+    );
+    let p = f.path().join("scorers/quality/scorer.md");
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    let script = "file: /ofr/evidence/deliverables/list.md\nfile: /ofr/evidence/deliverables/2-The book.txt\nscore: good | read it";
+    std::fs::write(p, scorer("name: Quality\nworkers: [helper]", script)).unwrap();
+
+    let task = submit(
+        c,
+        f.path(),
+        Some("helper"),
+        "shell: mkdir out && printf draft > 'out/The book.txt'\n\
+         deliver: out/The book.txt | The book\n\
+         deliver: https://example.com/pull/1 | The pull request deploy-abcdef123\n\
+         shell: printf final > 'out/The book.txt'\n\
+         deliver: /workspace/out/The book.txt | The book\n\
+         deliver: out/nothing.txt | Nothing\n\
+         deliver: out | A folder\n\
+         deliver: ftp://example.com/a | A link\n\
+         shell: truncate -s 105906176 big.bin\n\
+         deliver: big.bin | Too big",
+    )
+    .await;
+    let id = task.id.to_string();
+    let (task, activity) = finish(c, &task).await;
+    assert_eq!(task.state, RunState::Succeeded, "{activity:#?}");
+    let list: Vec<_> = task
+        .deliverables
+        .iter()
+        .map(|d| {
+            (
+                d.title.as_str(),
+                d.file.as_ref().map(|f| f.name.as_str()),
+                d.url.as_deref(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        list,
+        [
+            ("The book", Some("The book.txt"), None),
+            ("The pull request [redacted]", None, Some("https://example.com/pull/1")),
+            ("The book", Some("The book.txt"), None),
+        ]
+    );
+    assert_eq!(kinds(&activity).iter().filter(|k| *k == "delivered").count(), 3);
+    let refused: Vec<String> = activity
+        .iter()
+        .filter_map(|a| match &a.kind {
+            ActivityKind::ToolResult {
+                output, is_error: true, ..
+            } => Some(output.clone()),
+            _ => None,
+        })
+        .collect();
+    let why = ["no such file", "make an archive", "http(s) link", "larger than 100 MB"];
+    assert_eq!(refused.len(), why.len(), "{refused:#?}");
+    for (said, why) in refused.iter().zip(why) {
+        assert!(said.contains(why), "{said}");
+    }
+
+    scores(c, &task, 1).await;
+    assert!(containers_gone(&format!("label=ofr.task={id}")).await);
+    let file = task.deliverables[2].file.as_ref().unwrap();
+    assert_eq!(
+        (file.media_type.as_str(), file.size_bytes),
+        ("text/plain; charset=utf-8", 5)
+    );
+    assert_eq!(c.deliverable(&id, task.deliverables[2].id).await.unwrap(), "final");
+    assert_eq!(c.deliverable(&id, task.deliverables[0].id).await.unwrap(), "draft");
+    let status = async |d| match c.deliverable(&id, d).await {
+        Err(ofr_client::Error::Api { status, .. }) => status.as_u16(),
+        x => panic!("{x:?}"),
+    };
+    assert_eq!(status(task.deliverables[1].id).await, 400);
+    assert_eq!(status(ofr_types::DeliverableId::new()).await, 404);
+
+    let task = c.task(&id).await.unwrap();
+    let judge = task.runs.iter().find(|r| r.scorer.is_some()).unwrap();
+    let said = messages(&run_activity(c, &task, judge.id).await);
+    assert!(
+        said[0].contains("- The pull request [redacted]: https://example.com/pull/1")
+            && said[0].contains("- The book: the file `2-The book.txt`"),
+        "{said:#?}"
+    );
+    assert_eq!(said[1], "final");
+    ofrd.stop().await;
 }
 
 /// §5.7 scorers, §4 scorer chain: a scorer that targets a worker judges each

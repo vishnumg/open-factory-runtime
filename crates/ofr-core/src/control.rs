@@ -3,9 +3,9 @@
 //! Every run gets its own URL and a random bearer token, valid only while the
 //! run is in progress. The harness sees the server under the reserved name
 //! `ofr`. With a blueprint, the tools are `finish_stage` and `open_gate`, and
-//! core starts every child run (§5.2, §5.3); without one, `spawn_worker`. The
-//! foreman of a conversation also gets `end_task` and `follow_pull_request`
-//! (ofr's choice).
+//! core starts every child run (§5.2, §5.3); without one, `spawn_worker`. Both
+//! add `deliver`, to hand over a file or a link. The foreman of a conversation
+//! also gets `end_task` and `follow_pull_request` (ofr's choice).
 
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
@@ -49,12 +49,14 @@ pub(crate) struct RunControl {
     /// The run is a scorer's judge (§5.7): its only tool is `submit_score`,
     /// which takes one of these labels.
     pub labels: Option<Vec<String>>,
+    /// Where its agent works, for `deliver`.
+    pub place: crate::deliverables::Place,
     /// Where the run is in the blueprint, shared with the scope driver.
     pub point: Arc<Mutex<Point>>,
 }
 
 /// What a run may do in the blueprint right now, and what it did this turn.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct Point {
     /// The stage whose gates this run checks now, and those gates in order.
     pub stage: Option<String>,
@@ -485,6 +487,25 @@ fn end_task_tool() -> Tool {
     )
 }
 
+fn deliver_tool() -> Tool {
+    Tool::new(
+        "deliver",
+        "Hand over a result of your work to the person: a finished file, such as a document or a picture, or a \
+         link, such as a pull request. A file is copied at once and stays after your sandbox is gone, so call \
+         this when it is done. To replace something, deliver it again under the same title.",
+        object_schema(json!({
+            "type": "object",
+            "properties": {
+                "title": {"type": "string", "description": "What it is, in a few words."},
+                "path": {"type": "string", "description": "The file in your sandbox, at most 100 MB. Make an archive to deliver a folder."},
+                "url": {"type": "string", "description": "The http(s) link, instead of `path`."}
+            },
+            "required": ["title"],
+            "additionalProperties": false
+        })),
+    )
+}
+
 fn follow_pull_request_tool() -> Tool {
     Tool::new(
         "follow_pull_request",
@@ -544,6 +565,7 @@ impl ServerHandler for RunTools {
         } else {
             vec![spawn_worker_tool()]
         };
+        tools.push(deliver_tool());
         if self.control.conversation {
             tools.push(end_task_tool());
             tools.push(follow_pull_request_tool());
@@ -577,6 +599,15 @@ impl ServerHandler for RunTools {
                     point.open_gate(&args)
                 };
                 return Ok(match result {
+                    Ok(text) => CallToolResult::success(vec![ContentBlock::text(text)]).into(),
+                    Err(text) => tool_error(text),
+                });
+            }
+            "deliver" => {
+                let Some(inner) = self.inner.upgrade() else {
+                    return Ok(tool_error("ofrd is shutting down"));
+                };
+                return Ok(match crate::deliverables::deliver(&inner, &self.control, &args).await {
                     Ok(text) => CallToolResult::success(vec![ContentBlock::text(text)]).into(),
                     Err(text) => tool_error(text),
                 });

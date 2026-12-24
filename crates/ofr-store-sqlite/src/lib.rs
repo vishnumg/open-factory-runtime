@@ -10,8 +10,8 @@ use anyhow::Context;
 use jiff::Timestamp;
 use ofr_core::{ActivityFilter, ScoreFilter, Store, TaskFilter};
 use ofr_types::{
-    Activity, BenchmarkRunId, DeliveryView, FactoryView, QuestionView, RunId, RunState, RunView, ScoreView,
-    SendMessage, Target, TaskId, TaskView,
+    Activity, BenchmarkRunId, DeliverableView, DeliveryView, FactorySettings, FactoryView, QuestionView, RunId,
+    RunState, RunView, ScoreView, SendMessage, Target, TaskId, TaskView,
 };
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde_json::Value;
@@ -145,6 +145,21 @@ CREATE TABLE followed_pull_requests (
     PRIMARY KEY (task, url)
 );
 "#,
+    r#"
+ALTER TABLE tasks ADD COLUMN limit_usd REAL;
+CREATE TABLE factory_settings (
+    factory TEXT PRIMARY KEY,
+    body TEXT NOT NULL
+);
+"#,
+    r#"
+CREATE TABLE deliverables (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    task TEXT NOT NULL REFERENCES tasks (id),
+    body TEXT NOT NULL
+);
+CREATE INDEX deliverables_task ON deliverables (task, seq);
+"#,
 ];
 
 /// Deliveries kept per factory and source; older ones are dropped (ofr's choice).
@@ -255,6 +270,8 @@ fn task_from_row(r: &Row<'_>) -> rusqlite::Result<TaskView> {
         repos: json_column(r, "repos")?,
         factory_commit: r.get("factory_commit")?,
         cost_usd: None,
+        limit_usd: r.get("limit_usd")?,
+        deliverables: vec![],
     })
 }
 
@@ -263,8 +280,15 @@ impl SqliteStore {
     fn fill(conn: &Connection, task: &mut TaskView) -> anyhow::Result<()> {
         task.runs = Self::runs_of(conn, task.id)?;
         task.questions = Self::questions_of(conn, task.id)?;
+        task.deliverables = Self::deliverables_of(conn, task.id)?;
         task.cost_usd = task.runs.iter().filter_map(|r| r.cost_usd).reduce(|a, b| a + b);
         Ok(())
+    }
+
+    fn deliverables_of(conn: &Connection, task: TaskId) -> anyhow::Result<Vec<DeliverableView>> {
+        let mut stmt = conn.prepare_cached("SELECT body FROM deliverables WHERE task = ?1 ORDER BY seq")?;
+        let rows = stmt.query_map([task.to_string()], |r| r.get::<_, String>(0))?;
+        rows.map(|b| Ok(serde_json::from_str(&b?)?)).collect()
     }
 
     fn runs_of(conn: &Connection, task: TaskId) -> rusqlite::Result<Vec<RunView>> {
@@ -345,8 +369,8 @@ impl Store for SqliteStore {
 
     fn put_task(&self, t: &TaskView) -> anyhow::Result<()> {
         self.conn.lock().unwrap().execute(
-            "INSERT INTO tasks (id, hex, factory, target, prompt, state, created_at, finished_at, stage, stage_display, trigger, trial, labels, repos, factory_commit)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+            "INSERT INTO tasks (id, hex, factory, target, prompt, state, created_at, finished_at, stage, stage_display, trigger, trial, labels, repos, factory_commit, limit_usd)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
              ON CONFLICT (id) DO UPDATE SET state = excluded.state, finished_at = excluded.finished_at,
                 stage = excluded.stage, stage_display = excluded.stage_display",
             params![
@@ -365,9 +389,61 @@ impl Store for SqliteStore {
                 serde_json::to_string(&t.labels)?,
                 serde_json::to_string(&t.repos)?,
                 t.factory_commit,
+                t.limit_usd,
             ],
         )?;
         Ok(())
+    }
+
+    fn put_deliverable(&self, task: TaskId, deliverable: &DeliverableView) -> anyhow::Result<()> {
+        self.conn.lock().unwrap().execute(
+            "INSERT INTO deliverables (task, body) VALUES (?1, ?2)",
+            params![task.to_string(), serde_json::to_string(deliverable)?],
+        )?;
+        Ok(())
+    }
+
+    fn set_task_limit(&self, id: TaskId, limit_usd: Option<f64>) -> anyhow::Result<()> {
+        self.conn.lock().unwrap().execute(
+            "UPDATE tasks SET limit_usd = ?2 WHERE id = ?1",
+            params![id.to_string(), limit_usd],
+        )?;
+        Ok(())
+    }
+
+    fn spent(&self, factory: &str, since: Timestamp) -> anyhow::Result<f64> {
+        // As text, `…00.1Z` sorts before `…00Z`, but after `…00`.
+        let since = ts(&since);
+        let since = since.trim_end_matches('Z');
+        let spent = self.conn.lock().unwrap().query_row(
+            "SELECT TOTAL(r.cost_usd) FROM tasks t JOIN runs r ON r.task = t.id
+             WHERE t.factory = ?1 AND (r.finished_at IS NULL OR r.finished_at >= ?2)",
+            params![factory, since],
+            |r| r.get(0),
+        )?;
+        Ok(spent)
+    }
+
+    fn put_factory_settings(&self, factory: &str, settings: &FactorySettings) -> anyhow::Result<()> {
+        self.conn.lock().unwrap().execute(
+            "INSERT INTO factory_settings (factory, body) VALUES (?1, ?2)
+             ON CONFLICT (factory) DO UPDATE SET body = excluded.body",
+            params![factory, serde_json::to_string(settings)?],
+        )?;
+        Ok(())
+    }
+
+    fn factory_settings(&self, factory: &str) -> anyhow::Result<FactorySettings> {
+        let conn = self.conn.lock().unwrap();
+        let body: Option<String> = conn
+            .query_row("SELECT body FROM factory_settings WHERE factory = ?1", [factory], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        Ok(match body {
+            Some(b) => serde_json::from_str(&b)?,
+            None => FactorySettings::default(),
+        })
     }
 
     fn put_run(&self, r: &RunView) -> anyhow::Result<()> {
@@ -842,6 +918,8 @@ mod tests {
             repos: vec![],
             factory_commit: None,
             cost_usd: None,
+            limit_usd: None,
+            deliverables: vec![],
         }
     }
 
@@ -888,6 +966,7 @@ mod tests {
             prompt: "Approve?".into(),
             outputs: Some("'approved'".into()),
             note: None,
+            limit: None,
             opened_at: Timestamp::now(),
             answers: vec![],
             answer: None,
@@ -1083,6 +1162,48 @@ mod tests {
         assert_eq!(on("Acme/app"), [app], "names match in any letter case");
         assert_eq!(on("gitlab:acme/app"), [app]);
         assert_eq!(on("github:acme/app"), []);
+    }
+
+    #[test]
+    fn a_month_costs_what_ran_in_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteStore::in_memory(dir.path()).unwrap();
+        let june: Timestamp = "2026-06-01T00:00:00Z".parse().unwrap();
+        for (factory, cost, finished) in [
+            ("f", 1.0, Some("2026-05-31T23:59:59.9Z")),
+            ("f", 2.0, Some("2026-06-01T00:00:00.1Z")),
+            ("f", 4.0, None),
+            ("g", 8.0, None),
+        ] {
+            let t = task(factory);
+            store.put_task(&t).unwrap();
+            let mut r = run(t.id, None);
+            r.cost_usd = Some(cost);
+            r.finished_at = finished.map(|f| f.parse().unwrap());
+            store.put_run(&r).unwrap();
+        }
+        assert_eq!(store.spent("f", june).unwrap(), 6.0);
+        assert_eq!(store.spent("nobody", june).unwrap(), 0.0);
+    }
+
+    #[test]
+    fn a_raised_limit_outlives_later_saves_of_the_task() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteStore::in_memory(dir.path()).unwrap();
+        let mut t = task("f");
+        t.limit_usd = Some(10.0);
+        store.put_task(&t).unwrap();
+        store.set_task_limit(t.id, Some(20.0)).unwrap();
+        store.put_task(&t).unwrap();
+        assert_eq!(store.task(t.id).unwrap().unwrap().limit_usd, Some(20.0));
+
+        assert_eq!(store.factory_settings("f").unwrap(), FactorySettings::default());
+        let none = FactorySettings {
+            month_limit_usd: None,
+            ..Default::default()
+        };
+        store.put_factory_settings("f", &none).unwrap();
+        assert_eq!(store.factory_settings("f").unwrap(), none);
     }
 
     #[test]

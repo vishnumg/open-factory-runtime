@@ -19,6 +19,7 @@ use sha2::{Digest, Sha256};
 
 use crate::journal::FACTORY_ENTRIES;
 use crate::runtime::{DEFAULT_FORGE, Runtime, RuntimeError};
+use crate::secrets::ReadFor;
 
 /// The largest file a change may write.
 pub const MAX_FILE_BYTES: usize = 1024 * 1024;
@@ -227,8 +228,14 @@ impl Runtime {
     /// logins of the harnesses its workers use, and the clone tokens of the
     /// forges its repositories are on. Whether each has a value and where
     /// from; never the values.
-    pub async fn factory_secrets(&self, name: &str) -> Result<Vec<SecretStatus>, RuntimeError> {
+    /// With a `project`, as a task started on that repository reads them.
+    pub async fn factory_secrets(&self, name: &str, project: Option<&str>) -> Result<Vec<SecretStatus>, RuntimeError> {
         let loaded = self.loaded(name)?;
+        let project = project.map(crate::secrets::project_named).transpose()?;
+        let reads = ReadFor {
+            factory: name,
+            projects: project.as_slice(),
+        };
         let a = &self.inner.adapters;
         let m = loaded.factory.manifest();
         let mut wanted: Vec<(String, SecretRole)> =
@@ -266,7 +273,7 @@ impl Runtime {
         let mut seen = HashSet::new();
         let mut out = vec![];
         for (n, role) in wanted.into_iter().filter(|(n, _)| seen.insert(n.clone())) {
-            let (source, error) = match a.secrets.source(name, &n).await {
+            let (source, error) = match self.inner.secrets.source(reads, &n).await {
                 Ok(source) => (source, None),
                 Err(e) => (None, Some(format!("{e:#}"))),
             };
@@ -314,6 +321,11 @@ impl Runtime {
         let a = &self.inner.adapters;
         let (root, entry) = crate::runtime::plan(&loaded, &start.target, "")?;
         let repos = crate::runtime::launch_repos(&loaded.factory, &start.repos)?;
+        let projects = crate::runtime::projects(&repos, None, None);
+        let reads = ReadFor {
+            factory: name,
+            projects: &projects,
+        };
         let resolved = loaded.factory.resolve();
 
         // Every secret some worker's run reads, with the names that would do.
@@ -385,7 +397,7 @@ impl Runtime {
         for mut w in wanted {
             let mut set = false;
             for n in &w.names {
-                match a.secrets.source(name, n).await {
+                match self.inner.secrets.source(reads, n).await {
                     Ok(source) => set |= source.is_some(),
                     // A run that cannot read the store ends, whatever else is set.
                     Err(e) => w.error = Some(format!("{e:#}")),

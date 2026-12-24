@@ -20,7 +20,7 @@ Every run is one agent session in its own sandbox. A run has one of seven states
 | `BLOCKED` | Waiting for a person: a gate, a question, or the next message in a conversation |
 | `SUCCEEDED` | Finished successfully |
 | `FAILED` | The agent ran and failed (with a reason) |
-| `ERROR` | The run could not start or was cut off, such as a missing secret or a failing setup command |
+| `ERROR` | The run could not start or was cut off, and was [not tried again](#when-work-is-cut-off) |
 | `CANCELLED` | Cancelled by a person |
 
 A task's state is its root run's state, shown as `BLOCKED` while any of its runs
@@ -43,7 +43,7 @@ A program such as a web UI starts and finds tasks through the `/v1` API:
   any value, `label` may be repeated, and repositories match in any letter case.
 
 A task shows its `labels`, its `repos` (also when a schedule, a GitHub event or
-Slack started it), what it has cost so far (`costUsd`, judging included) and the Git
+Slack started it), what it has cost so far (`costUsd`, judging included), what it may cost (`limitUsd`) and the Git
 commit of the factory it runs (`factoryCommit`). The commit is absent when the
 factory's directory is in no Git checkout, or its files differ from the commit.
 
@@ -53,13 +53,13 @@ factory's directory is in no Git checkout, or its files differ from the commit.
 - **The harness's agent**, by default the `claude` binary. It is mounted read-only
   into the sandbox, so the image needs no installation. Set its path in
   [ofrd.toml](ofrd.md#harnesses) if it is not on `PATH`.
-- **The agent's credentials** where `ofrd` reads secrets (its environment, or Infisical), unless
+- **The agent's credentials** as a [secret](ofrd.md#secrets), unless
   the harness's `auth` names a secret. For Claude: `CLAUDE_CODE_OAUTH_TOKEN`
   (created with `claude setup-token`) or `ANTHROPIC_API_KEY`. For other agents,
   see [Harnesses](harnesses.md). Your own login, such as `~/.claude`, is never
   copied into a sandbox.
-- **Secrets** the factory declares, read by name from `ofrd`'s environment or
-  from Infisical ([Secrets](ofrd.md#secrets)).
+- **Secrets** the factory declares, set with `ofr secret set`, in `ofrd`'s
+  environment or in Infisical ([Secrets](ofrd.md#secrets)).
 - **git** in the runner image, when the run spec lists repositories.
 
 ## Runners
@@ -207,6 +207,99 @@ requests), so no webhook or public address is needed.
 - `ofr` only reads. Opening, updating and merging pull requests stays with your
   agents and you.
 
+## When work is cut off
+
+A run that is cut off does not end its task. The task waits, `BLOCKED`, and asks
+whether to try again. That happens when:
+
+- `ofrd` stopped, or the machine did, in the middle of a turn;
+- the agent reported an error or exited, such as while its model was unavailable;
+- the agents wrote nothing for `turn_silence_hours` (default 2);
+- the run could not start, such as for a missing secret or a failing setup command.
+
+```sh
+ofr answer TASK retry   # go on where it stopped
+ofr answer TASK stop    # end it, as ERROR or FAILED
+```
+
+In a Slack thread, reply `retry` or `stop`. A program answers with
+`POST /v1/tasks/{id}/questions/{question}` and `{"choice": "retry"}`; an `answer`
+beside it is a comment the agent reads.
+
+`retry` continues the same session in the same sandbox, with its files, and reads
+secrets again, so you can set a missing one first. If the sandbox is gone, the run
+starts over in a new one and is told what was said before. ofr never tries again by
+itself. With no answer for `conversation_end_days` (default 7), the task ends as if
+you had said `stop`.
+
+A run started with `spawn_worker` does not ask: its failure goes back to the agent
+that started it. Benchmark trials and judges do not ask either.
+
+## Deliverables
+
+An agent hands over a finished file or a link with the `deliver` tool of the `ofr`
+MCP server, under a title. ofr copies a file out of the sandbox at that moment, at
+most 100 MB, and keeps it after the sandbox is gone. Every worker has the tool; say
+in a worker's instructions what it should deliver.
+
+```sh
+ofr deliverables TASK          # list them
+ofr deliverables TASK -o DIR   # and save the files there
+```
+
+A task lists them as `deliverables`, each with its `id`, `run`, `title`,
+`deliveredAt` and either `file` (`name`, `mediaType`, `sizeBytes`) or `url`.
+`GET /v1/tasks/{id}/deliverables/{d}` returns the file. One delivered again under the
+same title is a newer version; the earlier ones stay. A task delivers at most 100
+things. Judges get the newest version of each; see
+[Evaluation](evaluation.md).
+
+## Spending limits
+
+A factory has two limits, both on until you change them:
+
+- **a task**: $10, everything its runs and their judges cost;
+- **a month**: $150, all the factory's tasks in a calendar month, in the time
+  zone `ofrd` runs in.
+
+```sh
+ofr factory limits NAME                       # show them, and what this month cost
+ofr factory limits NAME --task 25 --month none
+ofr run "..." --limit 5                       # this task's own limit
+```
+
+At a limit the task waits, `BLOCKED`, and asks:
+
+```sh
+ofr answer TASK "raise 20"   # set the limit that was reached to $20, and go on
+ofr answer TASK stop         # end it, as FAILED
+```
+
+In a Slack thread, reply `raise 20` or `stop`. A program answers with
+`POST /v1/tasks/{id}/questions/{question}` and `{"choice": "raise", "limitUsd": 20}`;
+the question's `limit` has the numbers (`on`, which is `task` or `month`, `limitUsd`
+and `spentUsd`). Raising the month's limit changes the factory's setting, and every
+task that waited for it goes on. With no answer for `conversation_end_days`, the
+task ends as if you had said `stop`.
+
+Costs are Claude Code's estimates, not a bill, and `ofrd` learns them when a turn
+ends. So Claude Code is also told what is left (`--max-budget-usd`) and stops by
+itself in the middle of a turn. A task can still go past its limit: by one reply of
+the model, and more when several of its runs, or several tasks, work at the same
+time, since each is told the same rest.
+
+Other [harnesses](harnesses.md) take no budget, so with them a task stops only
+between turns. pi and some ACP agents say what a session costs. Codex, Gemini CLI and
+UHP servers do not, so what they spend does not count toward either limit.
+
+A run started with `spawn_worker` ends at the limit without asking, and so do
+benchmark trials and judges. A new limit for tasks applies to those started after
+the change.
+
+`GET /v1/factories/{f}/settings` returns `taskLimitUsd` and `monthLimitUsd`, `null`
+without a limit, and `monthSpentUsd`. `PATCH` changes the fields it is given.
+`POST /v1/factories/{f}/tasks` takes `limitUsd`.
+
 ## Restarts
 
 Restarting `ofrd`, to upgrade it or after a reboot or crash, keeps tasks that were
@@ -215,9 +308,8 @@ waiting:
 - A task waiting at a gate or for an answer is still waiting, and `ofr answer`
   works as before. Once answered, its agent continues in the same container with
   its whole conversation. A container the host stopped is started again.
-- A task whose agent was in the middle of a turn when `ofrd` stopped ends as
-  `ERROR` (`interrupted: ofrd stopped during this turn`). Start it again with
-  `ofr run`. ofr never retries automatically.
+- A task whose agent was in the middle of a turn when `ofrd` stopped asks whether
+  to try again, as below.
 
 Each task runs from a snapshot of its factory taken when the factory was added, so
 edits reach only tasks started after the next `ofr factory add`.

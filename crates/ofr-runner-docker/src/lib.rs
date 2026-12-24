@@ -568,6 +568,18 @@ impl Runner for DockerRunner {
         removed
     }
 
+    async fn exists(&self, id: &str) -> anyhow::Result<bool> {
+        match self
+            .docker
+            .inspect_container(id, None::<bollard::query_parameters::InspectContainerOptions>)
+            .await
+        {
+            Ok(_) => Ok(true),
+            Err(bollard::errors::Error::DockerResponseServerError { status_code: 404, .. }) => Ok(false),
+            Err(e) => Err(e).context("looking for the container"),
+        }
+    }
+
     async fn stop(&self, id: &str) -> anyhow::Result<()> {
         match self
             .docker

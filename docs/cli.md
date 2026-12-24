@@ -6,9 +6,9 @@ command talks to the `ofrd` daemon.
 
 - [Global options](#global-options)
 - [Authoring](#authoring): `init`, `validate`, `config`
-- [Tasks](#tasks): `run`, `ps`, `attach`, `answer`, `say`, `end`, `cancel`
-- [Factories](#factories): `factory add`, `factory ls`, `factory new`, `factory rm`
-- [Secrets](#secrets): `secret ls`
+- [Tasks](#tasks): `run`, `ps`, `attach`, `answer`, `say`, `end`, `deliverables`, `cancel`
+- [Factories](#factories): `factory add`, `factory ls`, `factory new`, `factory limits`, `factory rm`
+- [Secrets](#secrets): `secret ls`, `secret set`, `secret rm`
 - [Automations](#automations): `automation ls`, `automation fire`, `deliveries`
 - [Exit codes](#exit-codes)
 
@@ -81,6 +81,7 @@ Submits a task, as a manual trigger does (§5.4): a target and a prompt.
 | `--stage S` | Start the blueprint at stage `S`. |
 | `--repo REPO` | Also prepare this repository for every run of the task. `OWNER/NAME` or `FORGE:OWNER/NAME`. Repeatable. |
 | `--label NAME=VALUE` | Keep a name and value of your own with the task, to find it by. Repeatable. |
+| `--limit USD` | What the task may spend before it [asks you](running-tasks.md#spending-limits). Default: the factory's limit for a task. |
 | `-f, --file DIR` | The factory directory. Default: the current directory. |
 | `--factory NAME` | A factory ofrd already hosts, by name. |
 | `-d, --detach` | Print the task id and return at once, like `docker run -d`. |
@@ -127,6 +128,12 @@ stage that is running returns.
 
 Ends a conversation with the foreman. The task ends SUCCEEDED.
 
+### `ofr deliverables TASK [-o DIR]`
+
+Lists what a task [handed over](running-tasks.md#deliverables): files and links.
+With `-o`, saves the newest version of each file in `DIR`. A file that is there already is not
+replaced.
+
 ### `ofr cancel TASK`
 
 Stops a task and every run in it.
@@ -159,15 +166,18 @@ See [Evaluation](evaluation.md#benchmarks).
 | `ofr factory add [DIR]` | Adds a factory from a directory, or reloads it if it is already added. Run it again after editing a factory. |
 | `ofr factory ls` | Lists the factories ofrd hosts. |
 | `ofr factory new DIR [--name NAME]` | Writes the starter factory into an empty or missing directory on ofrd's machine and adds it. |
+| `ofr factory limits NAME [--task USD] [--month USD]` | Shows what the factory may [spend](running-tasks.md#spending-limits) before it asks you, after changing what is given. `none` removes a limit. |
 | `ofr factory rm NAME` | Stops hosting a factory. Its files are left in place. Refused while any of its tasks is open. |
 
 ## Secrets
 
 | Command | Description |
 | --- | --- |
-| `ofr secret ls` | Lists the secrets the factory's runs need (declared, harness login, clone token, registry credential), and where each value comes from (`environment`, `infisical`), or `missing`, or `unreadable` when the store could not be read. Never the values. |
+| `ofr secret ls` | Lists the secrets the factory's runs need (declared, harness login, clone token, registry credential), and where each value comes from (`project`, `factory`, `everyone`, `environment`, `infisical`), or `missing`, or `unreadable` when the store could not be read. Never the values. `-f DIR` or `--factory NAME` chooses the factory; `--project REPO` shows them as a task on that repository reads them. |
+| `ofr secret set NAME` | Sets a value for everyone, or with `--factory NAME` or `--project REPO` for one factory or repository. Asks for the value, or reads it from standard input. |
+| `ofr secret rm NAME` | Removes a value set in ofr, for everyone or for the given `--factory` or `--project`. |
 
-It takes `-f DIR` or `--factory NAME` to choose the factory. See
+See
 [Secrets](ofrd.md#secrets).
 
 ## Cloud identity

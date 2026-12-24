@@ -12,7 +12,7 @@
 
 use std::io::BufRead;
 
-use ofr_conformance::{Agent, arg, history_file, out, remember, turn, unescape};
+use ofr_conformance::{Agent, SPENT, arg, history_file, out, over_budget, remember, turn, unescape};
 use serde_json::{Value, json};
 
 /// The session's id.
@@ -88,7 +88,8 @@ impl Agent for Claude {
             }
             out(
                 json!({"type": "result", "subtype": "success", "is_error": false, "result": report,
-                               "session_id": session, "num_turns": 1, "duration_ms": 1, "total_cost_usd": 0.0,
+                               "session_id": session, "num_turns": 1, "duration_ms": 1,
+                               "total_cost_usd": SPENT.lock().unwrap().1,
                                "origin": {"kind": "task-notification"}}),
             );
         });
@@ -120,6 +121,9 @@ async fn main() {
         eprintln!("No conversation found with session ID: {session}");
         std::process::exit(1);
     }
+    let costs = history_file(&session).with_extension("cost");
+    let before = std::fs::read_to_string(&costs).ok().and_then(|c| c.parse().ok());
+    SPENT.lock().unwrap().1 = before.unwrap_or(0.0);
     let model = arg(&args, "--model").unwrap_or_else(|| "default".into());
     let mcp: Value = arg(&args, "--mcp-config")
         .and_then(|p| std::fs::read_to_string(p).ok())
@@ -160,10 +164,23 @@ async fn main() {
         }
         turns += 1;
         remember(&session, &prompt);
-        let (last, is_error) = turn(&claude, &mcp, &prompt, &mut n).await;
+        let (last, is_error) = match over_budget() {
+            true => (String::new(), true),
+            false => turn(&claude, &mcp, &prompt, &mut n).await,
+        };
+        let total = SPENT.lock().unwrap().1;
+        std::fs::write(&costs, total.to_string()).unwrap();
+        if over_budget() {
+            out(
+                json!({"type": "result", "subtype": "error_max_budget_usd", "is_error": true,
+                       "errors": ["Reached maximum budget"], "session_id": session, "num_turns": turns,
+                       "duration_ms": 1, "total_cost_usd": total}),
+            );
+            continue;
+        }
         out(
             json!({"type": "result", "subtype": "success", "is_error": is_error, "result": last,
-                   "session_id": session, "num_turns": turns, "duration_ms": 1, "total_cost_usd": 0.0,
+                   "session_id": session, "num_turns": turns, "duration_ms": 1, "total_cost_usd": total,
                    "usage": {"input_tokens": 1, "output_tokens": 1}}),
         );
     }

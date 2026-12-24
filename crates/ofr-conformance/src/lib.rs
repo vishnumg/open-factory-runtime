@@ -17,9 +17,18 @@
 //! - `sleep: SECONDS`: the agent waits.
 //! - `fail`: the turn ends with an error result.
 //! - `exit: CODE`: the process exits at once, with no result.
+//! - `once: INSTRUCTION`: the agent follows INSTRUCTION the first time this
+//!   sandbox sees it, and skips it after, as when a turn is tried again.
+//! - `cost: USD`: the agent spends that much. The total goes with every result,
+//!   and with the session when it is resumed, as claude's does. Once this
+//!   process has spent its `--max-budget-usd`, the turn ends with claude's
+//!   error for that, and so does every later turn.
+//! - `budget`: the agent writes `budget USD`, from `--max-budget-usd`.
 //! - `finish: TO | OUTPUTS | INPUTS`: the agent calls `finish_stage`; empty parts are left out.
 //! - `gate: NAME | NOTE`: the agent calls `open_gate`.
 //! - `end: SUMMARY`: the agent calls `end_task`.
+//! - `deliver: PATH-OR-URL | TITLE`: the agent calls `deliver`.
+//! - `shell: COMMAND`: the agent runs COMMAND, writing nothing.
 //! - `follow: URL`: the agent calls `follow_pull_request`.
 //! - `score: LABEL | REASONING`: the agent, as a scorer's judge, calls `submit_score`.
 //! - `visit`: the agent writes `visit N`, counting the messages that asked so in
@@ -74,6 +83,19 @@ pub fn arg(args: &[String], name: &str) -> Option<String> {
         .position(|a| a == name)
         .and_then(|i| args.get(i + 1))
         .cloned()
+}
+
+/// What this process and its session have spent.
+pub static SPENT: std::sync::Mutex<(f64, f64)> = std::sync::Mutex::new((0.0, 0.0));
+
+fn budget() -> Option<f64> {
+    let args: Vec<String> = std::env::args().collect();
+    arg(&args, "--max-budget-usd").and_then(|b| b.parse().ok())
+}
+
+/// Whether this process has spent its `--max-budget-usd`.
+pub fn over_budget() -> bool {
+    budget().is_some_and(|b| SPENT.lock().unwrap().0 >= b)
 }
 
 /// Where a session's messages are kept, in the agent's home directory.
@@ -170,7 +192,39 @@ pub async fn turn(agent: &dyn Agent, mcp: &Value, prompt: &str, n: &mut u32) -> 
                 agent.say(&last);
             }
             "sleep" => tokio::time::sleep(std::time::Duration::from_secs(rest.parse().unwrap_or(1))).await,
+            "cost" => {
+                let usd: f64 = rest.parse().unwrap();
+                {
+                    let mut spent = SPENT.lock().unwrap();
+                    spent.0 += usd;
+                    spent.1 += usd;
+                }
+                if over_budget() {
+                    return (last, true);
+                }
+            }
+            "budget" => {
+                last = budget().map_or("no budget".into(), |b| format!("budget {b:.2}"));
+                agent.say(&last);
+            }
             "fail" => is_error = true,
+            "once" => {
+                let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
+                let name: String = rest
+                    .chars()
+                    .map(|c| if c.is_alphanumeric() { c } else { '-' })
+                    .collect();
+                let mark = std::path::Path::new(&home).join(format!(".stub-once-{name}"));
+                if !mark.exists() {
+                    std::fs::write(&mark, "").unwrap();
+                    let failed;
+                    (last, failed) = Box::pin(turn(agent, mcp, rest, n)).await;
+                    is_error |= failed;
+                    if over_budget() {
+                        return (last, true);
+                    }
+                }
+            }
             "background" => agent.background(rest, mcp, n),
             "mutter" => agent.mutter(rest.parse().unwrap_or(1)),
             "exit" => std::process::exit(rest.parse().unwrap_or(1)),
@@ -214,6 +268,18 @@ pub async fn turn(agent: &dyn Agent, mcp: &Value, prompt: &str, n: &mut u32) -> 
             }
             "end" => {
                 last = tool(agent, mcp, n, "end_task", json!({"summary": unescape(rest)})).await;
+            }
+            "deliver" => {
+                let (what, title) = rest
+                    .split_once('|')
+                    .map(|(a, b)| (a.trim(), b.trim()))
+                    .unwrap_or((rest, rest));
+                let key = if what.contains("://") { "url" } else { "path" };
+                last = tool(agent, mcp, n, "deliver", json!({key: what, "title": title})).await;
+            }
+            "shell" => {
+                let out = std::process::Command::new("sh").args(["-c", rest]).output().unwrap();
+                last = String::from_utf8_lossy(&out.stdout).trim().to_string();
             }
             "follow" => {
                 last = tool(agent, mcp, n, "follow_pull_request", json!({"url": rest})).await;

@@ -15,8 +15,8 @@ use futures::Stream;
 use ofr_ofs::model::{InstanceShape, RunnerFile};
 use ofr_ofs::{ResolvedHarness, RunSpec};
 use ofr_types::{
-    Activity, ActivityKind, BenchmarkRunId, DeliveryView, FactoryView, QuestionView, RepoRequest, RunId, RunState,
-    RunView, ScoreView, SecretSource, SendMessage, TaskId, TaskView,
+    Activity, ActivityKind, BenchmarkRunId, DeliverableView, DeliveryView, FactorySettings, FactoryView, QuestionView,
+    RepoRequest, RunId, RunState, RunView, ScoreView, SecretSource, SendMessage, TaskId, TaskView,
 };
 use serde_json::{Map, Value};
 use tokio::io::AsyncWrite;
@@ -32,6 +32,15 @@ pub trait Store: Send + Sync {
     fn delete_factory(&self, name: &str) -> anyhow::Result<()>;
     /// Insert or update a task row. `runs` is ignored: runs are rows of their own.
     fn put_task(&self, task: &TaskView) -> anyhow::Result<()>;
+    /// Add something a task handed over.
+    fn put_deliverable(&self, task: TaskId, deliverable: &DeliverableView) -> anyhow::Result<()>;
+    /// Change what a task may spend, which [`Store::put_task`] only sets for a new one.
+    fn set_task_limit(&self, id: TaskId, limit_usd: Option<f64>) -> anyhow::Result<()>;
+    /// What the factory's runs have cost that ended since then or still run.
+    fn spent(&self, factory: &str, since: jiff::Timestamp) -> anyhow::Result<f64>;
+    fn put_factory_settings(&self, factory: &str, settings: &FactorySettings) -> anyhow::Result<()>;
+    /// A factory's settings, or the defaults. They stay when it is removed.
+    fn factory_settings(&self, factory: &str) -> anyhow::Result<FactorySettings>;
     /// Insert or update a run row.
     fn put_run(&self, run: &RunView) -> anyhow::Result<()>;
     /// A task with its runs.
@@ -173,10 +182,10 @@ impl ActivityFilter {
 pub const OFRD_SECRETS: &str = "";
 
 /// Secret values by name, read for one factory's runs. Factory files hold
-/// names only (§5.1). ofr only reads secrets: their values are set and kept in
-/// the store the adapter reads, such as ofrd's environment or a secret manager,
-/// never through ofr. The factory is passed so a store can keep factories'
-/// values apart (ofr's choice: factories are isolated).
+/// names only (§5.1). An adapter only reads: its values are set and kept in the
+/// store it reads, such as ofrd's environment or a secret manager. Values set
+/// through ofr's API come before an adapter's, and core keeps those itself.
+/// The factory is passed so a store can keep factories' values apart (ofr's choice: factories are isolated).
 #[async_trait]
 pub trait Secrets: Send + Sync {
     /// The value of `name` for runs of `factory`: `None` when the store has
@@ -184,18 +193,6 @@ pub trait Secrets: Send + Sync {
     async fn get(&self, factory: &str, name: &str) -> anyhow::Result<Option<String>>;
     /// Where that value comes from, when there is one.
     async fn source(&self, factory: &str, name: &str) -> anyhow::Result<Option<SecretSource>>;
-}
-
-/// The value of a secret, for a caller that carries on without it: a store
-/// that cannot be read counts as missing, and is logged.
-pub(crate) async fn secret_or_none(secrets: &dyn Secrets, factory: &str, name: &str) -> Option<String> {
-    match secrets.get(factory, name).await {
-        Ok(v) => v,
-        Err(e) => {
-            tracing::warn!(factory, secret = name, error = %format!("{e:#}"), "could not read a secret");
-            None
-        }
-    }
 }
 
 /// A code forge (`codeForges`, §5.1): where a run's repositories are cloned from.
@@ -339,6 +336,8 @@ pub trait Runner: Send + Sync {
     /// stopped, as after the host restarted. Used to resume a task after ofrd
     /// restarts. `network` is the one the sandbox was created with.
     async fn attach(&self, id: &str, network: SandboxNetwork) -> Result<Arc<dyn Sandbox>, String>;
+    /// Whether a sandbox this runner created still exists, stopped or not.
+    async fn exists(&self, id: &str) -> anyhow::Result<bool>;
     /// Remove a sandbox by its id, if it still exists.
     async fn remove(&self, id: &str) -> anyhow::Result<()>;
     /// Stop a sandbox but keep it, to [`Runner::attach`] later: an idle
@@ -444,6 +443,9 @@ pub struct HarnessSession {
     /// Continue the run's earlier session, whose state is in the sandbox,
     /// instead of starting a new one: ofrd restarted while the run waited.
     pub resume: bool,
+    /// What the harness may spend from now on, before it ends the turn as
+    /// [`HarnessOutcome::over_budget`].
+    pub budget_usd: Option<f64>,
     pub emit: Arc<dyn Fn(ActivityKind) + Send + Sync>,
     /// A turn the agent took by itself, answering no message, ended: one a
     /// background subagent finishing started, between or during the turns
@@ -460,6 +462,8 @@ pub struct HarnessOutcome {
     pub is_error: bool,
     /// The session's cost so far.
     pub cost_usd: Option<f64>,
+    /// The turn was ended because [`HarnessSession::budget_usd`] was spent.
+    pub over_budget: bool,
 }
 
 /// An agent harness (`harness.type`).
@@ -491,6 +495,19 @@ pub trait Harness: Send + Sync {
     /// Start a session. One run is one session; inline stages and gate answers
     /// are further messages in it (§5.3).
     async fn start(&self, session: HarnessSession) -> anyhow::Result<Box<dyn Session>>;
+}
+
+/// What [`Session::send`] fails with when the session to resume does not
+/// exist: its files are gone, or it was cut off before it kept anything.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionLost;
+
+impl std::error::Error for SessionLost {}
+
+impl std::fmt::Display for SessionLost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the agent has no session to resume")
+    }
 }
 
 /// A harness session in progress.

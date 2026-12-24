@@ -287,6 +287,7 @@ impl Lines for Mapper {
                     result: text,
                     is_error,
                     cost_usd: None,
+                    over_budget: false,
                 });
             }
             _ => {}

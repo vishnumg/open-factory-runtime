@@ -311,6 +311,7 @@ impl Events {
             result: turn.error.or(turn.text),
             is_error,
             cost_usd: Some(self.cost),
+            over_budget: false,
         };
         let answers = self.asked.load(Ordering::SeqCst) > 0;
         (self.emit)(ActivityKind::Result {

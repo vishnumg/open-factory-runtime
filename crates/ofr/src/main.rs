@@ -119,6 +119,10 @@ enum Command {
         /// A name and value of your own to keep with the task and find it by.
         #[arg(long = "label", value_name = "NAME=VALUE", value_parser = label)]
         labels: Vec<(String, String)>,
+        /// What the task may spend before it asks you. Default: the
+        /// factory's limit for a task.
+        #[arg(long, value_name = "USD")]
+        limit: Option<f64>,
     },
     /// List tasks, newest first: unfinished ones (queued, in progress or
     /// blocked) unless --all.
@@ -184,6 +188,15 @@ enum Command {
         #[arg(long, value_name = "NAME")]
         by: Option<String>,
     },
+    /// List what a task handed over: files and links.
+    Deliverables {
+        /// The task id, or a unique prefix of it.
+        task: String,
+        /// Save the newest version of each file in this directory. A file that is there already is
+        /// not replaced.
+        #[arg(short, long, value_name = "DIR")]
+        output: Option<PathBuf>,
+    },
     /// Judge a task with the factory's scorers now, whatever their sampling
     /// rates (§5.7). A new score of a unit replaces the earlier one.
     Score {
@@ -225,8 +238,8 @@ enum Command {
     /// Manage the factories ofrd hosts.
     #[command(subcommand)]
     Factory(FactoryCommand),
-    /// A factory's secrets: which its runs need, and whether ofrd can read
-    /// each one (from its environment). Values are never shown.
+    /// Secrets: which a factory's runs need and where each comes from, and
+    /// setting their values. Values are never shown.
     #[command(subcommand)]
     Secret(SecretCommand),
     /// A factory's automations (§5.4): list them, or fire one now.
@@ -343,7 +356,44 @@ enum SecretCommand {
     Ls {
         #[command(flatten)]
         which: Which,
+        /// As a task on this repository reads them. OWNER/NAME or FORGE:OWNER/NAME.
+        #[arg(long, value_name = "REPO")]
+        project: Option<String>,
     },
+    /// Set a secret's value for a project, a factory or, without either,
+    /// everyone. Asks for the value, or reads it from standard input. Runs
+    /// that start from now on read it.
+    Set {
+        name: String,
+        #[command(flatten)]
+        whom: Whom,
+    },
+    /// Remove a value set with `ofr secret set` or in the app.
+    Rm {
+        name: String,
+        #[command(flatten)]
+        whom: Whom,
+    },
+}
+
+/// Whom a secret's value is for. Default: everyone.
+#[derive(clap::Args, Clone)]
+struct Whom {
+    /// Only tasks on this repository. OWNER/NAME or FORGE:OWNER/NAME.
+    #[arg(long, value_name = "REPO", conflicts_with = "factory")]
+    project: Option<String>,
+    /// Only this factory's tasks, by name.
+    #[arg(long)]
+    factory: Option<String>,
+}
+
+impl From<Whom> for ofr_types::SecretScope {
+    fn from(w: Whom) -> Self {
+        Self {
+            project: w.project,
+            factory: w.factory,
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -366,6 +416,30 @@ enum FactoryCommand {
     /// Stop hosting a factory. Its files stay where they are. Refused while
     /// any of its tasks is open.
     Rm { name: String },
+    /// Show or change what a factory may spend before it asks you.
+    Limits {
+        name: String,
+        /// The limit in dollars of each new task, or `none`.
+        #[arg(long, value_name = "USD", value_parser = limit)]
+        task: Option<Limit>,
+        /// The limit in dollars of all its tasks in a calendar month, or `none`.
+        #[arg(long, value_name = "USD", value_parser = limit)]
+        month: Option<Limit>,
+    },
+}
+
+/// A spending limit in dollars, or none.
+#[derive(Clone, Copy)]
+struct Limit(Option<f64>);
+
+fn limit(s: &str) -> Result<Limit, String> {
+    match s {
+        "none" => Ok(Limit(None)),
+        s => match s.trim_start_matches('$').parse() {
+            Ok(usd) => Ok(Limit(Some(usd))),
+            Err(_) => Err(format!("`{s}` is not an amount in dollars, nor `none`")),
+        },
+    }
 }
 
 /// `NAME=VALUE`, for `--label`.
@@ -415,6 +489,7 @@ fn main() -> ExitCode {
                         detach,
                         repos,
                         labels,
+                        limit,
                     } => {
                         let args = daemon::RunArgs {
                             prompt: prompt.clone(),
@@ -425,6 +500,7 @@ fn main() -> ExitCode {
                             detach: *detach,
                             repos: repos.clone(),
                             labels: labels.clone(),
+                            limit: *limit,
                         };
                         daemon::run(&ctx, args).await
                     }
@@ -447,6 +523,7 @@ fn main() -> ExitCode {
                     }
                     Command::Attach { task } => daemon::attach(&ctx, task).await,
                     Command::Cancel { task } => daemon::cancel(&ctx, task).await,
+                    Command::Deliverables { task, output } => daemon::deliverables(&ctx, task, output.as_deref()).await,
                     Command::Score { task, run, scorer } => {
                         daemon::score(&ctx, task, run.as_deref(), scorer.as_deref()).await
                     }
@@ -482,9 +559,23 @@ fn main() -> ExitCode {
                     Command::Factory(FactoryCommand::New { dir, name }) => {
                         daemon::factory_new(&ctx, dir, name.as_deref()).await
                     }
+                    Command::Factory(FactoryCommand::Limits { name, task, month }) => {
+                        let change = ofr_types::ChangeSettings {
+                            task_limit_usd: task.map(|l| l.0),
+                            month_limit_usd: month.map(|l| l.0),
+                        };
+                        daemon::factory_limits(&ctx, name, &change).await
+                    }
                     Command::Factory(FactoryCommand::Rm { name }) => daemon::factory_rm(&ctx, name).await,
-                    Command::Secret(SecretCommand::Ls { which }) => {
-                        daemon::secret_ls(&ctx, which.factory.as_deref(), which.dir.as_deref()).await
+                    Command::Secret(SecretCommand::Ls { which, project }) => {
+                        let project = project.as_deref();
+                        daemon::secret_ls(&ctx, which.factory.as_deref(), which.dir.as_deref(), project).await
+                    }
+                    Command::Secret(SecretCommand::Set { name, whom }) => {
+                        daemon::secret_set(&ctx, name, &whom.clone().into()).await
+                    }
+                    Command::Secret(SecretCommand::Rm { name, whom }) => {
+                        daemon::secret_rm(&ctx, name, &whom.clone().into()).await
                     }
                     Command::Automation(AutomationCommand::Ls { which }) => {
                         daemon::automation_ls(&ctx, which.factory.as_deref(), which.dir.as_deref()).await

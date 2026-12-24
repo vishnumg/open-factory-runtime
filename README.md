@@ -26,8 +26,10 @@ choice is documented in [Spec conformance](docs/spec-conformance.md).
   Diagnostics name the file, line, column and rule.
 - **Blueprints.** Runs stages, edges, gates and nested scopes end to end (§5.3).
   Gates pause a task until a person answers.
-- **Sandboxed runs.** Every run is a `claude -p` session in its own Docker
-  container, with its repositories cloned into the workspace before it starts.
+- **Sandboxed runs.** Every run is an agent session in its own Docker container,
+  with its repositories cloned into the workspace before it starts.
+- **Harnesses.** Runs Claude Code, Codex, Gemini CLI and pi, and other agents
+  through the Agent Client Protocol (ACP) or the Unified Harness Protocol (UHP).
 - **Automations.** Starts tasks from cron schedules, custom webhooks (§5.4, §5.6),
   GitHub events and Slack.
 - **Conversations.** A task the foreman runs is a conversation: reply in the
@@ -57,7 +59,7 @@ choice is documented in [Spec conformance](docs/spec-conformance.md).
 | Runners, resource limits and private images | §5.5 | Implemented (local Docker; Linux on the host's architecture, no computer use) |
 | Network policy enforcement | §5.1 | Implemented (local Docker) |
 | Cloud identity (`cloudProviders`) | §5.1 | Implemented (AWS, GCP; needs an HTTPS `ingress_url`) |
-| Harnesses other than `claude-code` | §4 | Planned. Factories using them validate and resolve |
+| Harnesses | §4 | Implemented (`claude-code`, `codex`, `gemini`, `pi`; others through ACP and UHP; not `oz`) |
 | Scorers | §5.7 | Implemented (judge runs; verdicts also sent to Langfuse) |
 | Benchmarks | §5.8 | Implemented (trials are tasks; correctness judge; comparison per configuration) |
 | Traces (OTLP, Langfuse) | Not in the spec | Implemented |
@@ -70,11 +72,12 @@ The architecture and roadmap are on the
 - Linux
 - Rust 1.89 or later, to build from source
 - Docker, for running tasks
-- The [Claude Code](https://code.claude.com/docs) `claude`
-  binary on the host. It is mounted read-only into each sandbox, so images do not
-  need to install it.
-- Credentials for Claude in the daemon's environment: `CLAUDE_CODE_OAUTH_TOKEN`
-  (from `claude setup-token`) or `ANTHROPIC_API_KEY`
+- The agent your factory uses, on the host: by default the
+  [Claude Code](https://code.claude.com/docs) `claude` binary. It is mounted
+  read-only into each sandbox, so images do not need to install it.
+- Its credentials in the daemon's environment. For Claude:
+  `CLAUDE_CODE_OAUTH_TOKEN` (from `claude setup-token`) or `ANTHROPIC_API_KEY`.
+  For other agents, see [Harnesses](docs/harnesses.md)
 
 `ofr init`, `ofr validate` and `ofr config` work offline and need only the `ofr`
 binary.
@@ -131,6 +134,7 @@ pauses at each gate for your answer. See [Running tasks](docs/running-tasks.md).
 | --- | --- |
 | [Command reference](docs/cli.md) | Every `ofr` command, its options, exit codes and JSON output |
 | [Running tasks](docs/running-tasks.md) | Tasks and runs, blueprints, gates, conversations with the foreman, restarts |
+| [Harnesses](docs/harnesses.md) | Claude Code, Codex, Gemini CLI and pi; other agents through ACP and UHP; credentials, models and limits of each |
 | [Automations and webhooks](docs/automations.md) | Schedules, custom webhooks, GitHub events, ingress setup |
 | [Slack](docs/slack.md) | Starting and answering tasks from Slack, app manifest |
 | [Network policy](docs/network-policy.md) | Limiting a run's egress, platform hosts, finding blocked hosts, how it is enforced |
@@ -163,7 +167,8 @@ ofr (CLI) ──► ofr-client ──► ofrd (/v1 API, webhook ingress)
 | `ofr-ofs` | Spec library: load, validate, resolve, and the starter factory |
 | `ofr-types` | The `/v1` API contract: ids, run states, activity, request and response bodies |
 | `ofr-core` | Tasks, runs, the blueprint walk, the per-run MCP control server, automations, restart recovery, adapter traits |
-| `ofr-store-sqlite`, `ofr-secrets-env`, `ofr-secrets-infisical`, `ofr-runner-docker`, `ofr-harness-claude-cli`, `ofr-forge-github`, `ofr-integration-slack` | The first adapters |
+| `ofr-store-sqlite`, `ofr-secrets-env`, `ofr-secrets-infisical`, `ofr-runner-docker`, `ofr-forge-github`, `ofr-integration-slack` | Adapters |
+| `ofr-harness-claude-cli`, `ofr-harness-codex`, `ofr-harness-gemini`, `ofr-harness-pi`, `ofr-harness-acp`, `ofr-harness-uhp` | Harness adapters, on the shared `ofr-harness-kit` |
 | `ofrd` | The daemon |
 | `ofr-client` | The `/v1` client |
 | `ofr` | The command line |

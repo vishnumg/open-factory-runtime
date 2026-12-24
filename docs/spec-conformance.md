@@ -274,6 +274,13 @@ The spec has no follow-ups; Warp's follow-ups continue the same conversation.
 - The child runs of the root scope stay open until a conversation ends, so each
   follow-up continues the same worker sessions. Their run scorers therefore judge
   them when the task ends. Tasks that are not conversations end at `end`, as before.
+- The spec has no event for work a task produced; in Warp the foreman acts when its
+  pull request merges. A conversation's foreman has the tool `follow_pull_request
+  {url}`, for pull requests on the factory's `codeForges`. `ofrd` checks each one
+  every minute with the forge's clone token, and a merge becomes a message from the
+  forge (`by: github`), delivered once like any message. Unmerged closes, comments,
+  reviews and checks are not delivered. This is not a trigger: §5.4 events still
+  only start tasks.
 - The foreman ends the task with the `end_task` tool (its summary becomes the
   result); `POST /v1/tasks/{id}/end` ends it at once, or when the current turn
   ends. Both end `SUCCEEDED`; cancel still cancels.

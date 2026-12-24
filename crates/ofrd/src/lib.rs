@@ -72,6 +72,7 @@ pub async fn runtime(config: &Config) -> anyhow::Result<Runtime> {
             Some(0) => None,
             Some(h) => Some(std::time::Duration::from_secs(h * 3600)),
         },
+        follow_interval: defaults.follow_interval,
         identity_key: Some(data.join("oidc-signing-key.der")),
         secrets_file: Some(data.join("secrets.json")),
         ingress_url: config.ingress_base_url(),

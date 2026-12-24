@@ -29,6 +29,7 @@
 //! - `end: SUMMARY`: the agent calls `end_task`.
 //! - `deliver: PATH-OR-URL | TITLE`: the agent calls `deliver`.
 //! - `shell: COMMAND`: the agent runs COMMAND, writing nothing.
+//! - `follow: URL`: the agent calls `follow_pull_request`.
 //! - `score: LABEL | REASONING`: the agent, as a scorer's judge, calls `submit_score`.
 //! - `visit`: the agent writes `visit N`, counting the messages that asked so in
 //!   this process, which shows a session was continued.
@@ -279,6 +280,9 @@ pub async fn turn(agent: &dyn Agent, mcp: &Value, prompt: &str, n: &mut u32) -> 
             "shell" => {
                 let out = std::process::Command::new("sh").args(["-c", rest]).output().unwrap();
                 last = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            }
+            "follow" => {
+                last = tool(agent, mcp, n, "follow_pull_request", json!({"url": rest})).await;
             }
             "score" => {
                 let (label, reasoning) = rest

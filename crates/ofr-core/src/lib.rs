@@ -18,6 +18,8 @@
 //! A task the foreman runs, started by hand or in a thread, is a conversation:
 //! after each of the foreman's turns it waits for your next message (see `chat`).
 //!
+//! Its foreman can follow pull requests, and hears when one merges (see `follow`).
+//!
 //! Scorers judge runs, stage visits and whole tasks in judge runs of their
 //! own (see `scoring`, §5.7).
 //!
@@ -36,6 +38,7 @@ mod conversation;
 mod deliverables;
 pub mod egress;
 mod files;
+mod follow;
 pub mod identity;
 pub mod ingress;
 mod journal;

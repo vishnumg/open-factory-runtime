@@ -175,6 +175,10 @@ message.
   foreman names the stage it concerns, and the blueprint's edges and gates apply
   from there to `end`, where the task waits for you again. Each stage continues the
   worker run and conversation it had.
+- The foreman can follow a pull request with its `follow_pull_request` tool. When you
+  merge it, the foreman gets a message with the branch and commit, shown in the task
+  as a message from `github`, and carries on. See
+  [Following pull requests](#following-pull-requests).
 - `ofr end TASK` ends the conversation. The foreman can also end it with its
   `end_task` tool. Either way, the task ends `SUCCEEDED`.
 - After `conversation_sleep_minutes` (default 30) with no message and no output from
@@ -186,6 +190,22 @@ message.
 
 Tasks aimed at another worker, and tasks started by schedules, webhooks and forge
 events, end after their turn.
+
+### Following pull requests
+
+The foreman of a conversation names each pull request it wants to hear about, by
+URL. It must be on one of the factory's `codeForges`. `ofrd` asks the forge about
+each followed pull request once a minute, with the token it clones with
+(`GITHUB_TOKEN` on GitHub, which needs read access to the repository's pull
+requests), so no webhook or public address is needed.
+
+- Only a merge is reported, once. A merge that happens while `ofrd` is stopped is
+  reported when it starts again.
+- Comments, reviews, checks and closing without a merge are not reported.
+- A pull request is followed until it merges or the task ends, which is after
+  `conversation_end_days` with no message at the latest.
+- `ofr` only reads. Opening, updating and merging pull requests stays with your
+  agents and you.
 
 ## When work is cut off
 

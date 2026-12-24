@@ -4,8 +4,8 @@
 //! run is in progress. The harness sees the server under the reserved name
 //! `ofr`. With a blueprint, the tools are `finish_stage` and `open_gate`, and
 //! core starts every child run (§5.2, §5.3); without one, `spawn_worker`. Both
-//! add `deliver`, to hand over a file or a link. The
-//! foreman of a conversation also gets `end_task` (ofr's choice).
+//! add `deliver`, to hand over a file or a link. The foreman of a conversation
+//! also gets `end_task` and `follow_pull_request` (ofr's choice).
 
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
@@ -43,7 +43,8 @@ pub(crate) struct RunControl {
     pub worker: String,
     /// Whether the factory has a blueprint, which decides the tool set.
     pub blueprint: bool,
-    /// The run is a conversation's foreman, so it gets `end_task`.
+    /// The run is a conversation's foreman, so it gets `end_task` and
+    /// `follow_pull_request`.
     pub conversation: bool,
     /// The run is a scorer's judge (§5.7): its only tool is `submit_score`,
     /// which takes one of these labels.
@@ -505,6 +506,23 @@ fn deliver_tool() -> Tool {
     )
 }
 
+fn follow_pull_request_tool() -> Tool {
+    Tool::new(
+        "follow_pull_request",
+        "Hear when a pull request of this task is merged: ofr then sends you a message with the branch and \
+         commit, also long after your turn. You hear nothing else about it, such as comments, checks or it \
+         being closed. It is followed until it merges or the task ends.",
+        object_schema(json!({
+            "type": "object",
+            "properties": {
+                "url": {"type": "string", "description": "The pull request's URL."}
+            },
+            "required": ["url"],
+            "additionalProperties": false
+        })),
+    )
+}
+
 fn submit_score_tool(labels: &[String]) -> Tool {
     Tool::new(
         "submit_score",
@@ -550,6 +568,7 @@ impl ServerHandler for RunTools {
         tools.push(deliver_tool());
         if self.control.conversation {
             tools.push(end_task_tool());
+            tools.push(follow_pull_request_tool());
         }
         Ok(ListToolsResult::with_all_items(tools))
     }
@@ -601,6 +620,18 @@ impl ServerHandler for RunTools {
                     .unwrap()
                     .end_task(self.control.blueprint, &args);
                 return Ok(match result {
+                    Ok(text) => CallToolResult::success(vec![ContentBlock::text(text)]).into(),
+                    Err(text) => tool_error(text),
+                });
+            }
+            "follow_pull_request" if self.control.conversation => {
+                let Some(url) = args.get("url").and_then(Value::as_str) else {
+                    return Ok(tool_error("follow_pull_request needs a `url` string"));
+                };
+                let Some(inner) = self.inner.upgrade() else {
+                    return Ok(tool_error("ofrd is shutting down"));
+                };
+                return Ok(match crate::follow::follow(&inner, &self.control, url).await {
                     Ok(text) => CallToolResult::success(vec![ContentBlock::text(text)]).into(),
                     Err(text) => tool_error(text),
                 });

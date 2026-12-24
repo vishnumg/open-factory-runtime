@@ -536,7 +536,8 @@ async fn submit(client: &Client, dir: &Path, worker: Option<&str>, prompt: &str)
 }
 
 /// All activity of a task, until its root run ends. A conversation waiting
-/// for your turn is ended, as a person who has nothing to add would.
+/// for your turn is ended, as a person who has nothing to add would, and a
+/// run that was cut off or could not start is not tried again.
 async fn finish(client: &Client, task: &TaskView) -> (TaskView, Vec<Activity>) {
     let root = task.runs[0].id;
     let mut stream = Box::pin(
@@ -564,6 +565,9 @@ async fn finish(client: &Client, task: &TaskView) -> (TaskView, Vec<Activity>) {
                         let _ = client.end_task(&id, &EndTask::default()).await;
                     }
                 }
+                if let ActivityKind::RetryAsked { question, .. } = &a.kind {
+                    let _ = client.answer_question(&task.id.to_string(), *question, &choose("stop", "")).await;
+                }
                 seen.push(a);
                 if done { break; }
             }
@@ -579,6 +583,15 @@ async fn finish(client: &Client, task: &TaskView) -> (TaskView, Vec<Activity>) {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     panic!("task row never reached a final state");
+}
+
+/// One of a question's answers, with a comment.
+fn choose(choice: &str, comment: &str) -> Answer {
+    Answer {
+        answer: comment.into(),
+        choice: Some(choice.into()),
+        by: None,
+    }
 }
 
 fn messages(activity: &[Activity]) -> Vec<String> {
@@ -1913,8 +1926,8 @@ async fn check_lists_the_secrets_a_task_would_miss() {
 }
 
 /// Stopping ofrd while a client follows a run interrupts its turn: the run
-/// ends as ERROR (ofr's choice, as Warp ends infrastructure-killed tasks), the
-/// stream ends, and the sandbox is removed.
+/// asks whether to try again (ofr's choice; Warp ends infrastructure-killed
+/// tasks), the stream ends, and the sandbox stops but keeps its files.
 #[tokio::test(flavor = "multi_thread")]
 async fn stopping_ofrd_interrupts_running_turns() {
     if !docker_available().await {
@@ -1939,28 +1952,26 @@ async fn stopping_ofrd_interrupts_running_turns() {
     }
     let data = ofrd.data.clone();
     let _dir = ofrd.stop().await;
-    let mut last = None;
     while let Some(a) = stream.next().await {
-        if let Ok(a) = a {
-            last = Some(a.kind);
-        }
+        drop(a);
     }
-    assert!(
-        matches!(
-            &last,
-            Some(ActivityKind::RunState {
-                state: RunState::Error,
-                ..
-            })
-        ),
-        "the stream should end on the interrupted run, got {last:?}"
-    );
     let store = ofr_store_sqlite::SqliteStore::open(&data.join("ofr.db"), &data.join("blobs")).unwrap();
     let stored = ofr_core::Store::task(&store, task.id).unwrap().unwrap();
-    assert_eq!(stored.state, RunState::Error);
-    assert_eq!(stored.runs[0].reason.as_deref(), Some(INTERRUPTED));
+    assert_eq!(stored.state, RunState::Blocked);
+    let q = &stored.questions[0];
+    assert_eq!(q.kind, QuestionKind::Retry);
+    assert_eq!(q.prompt, INTERRUPTED);
     let label = format!("label=ofr.run={}", stored.runs[0].id);
-    assert!(containers_gone(&label).await, "the sandbox was not removed");
+    assert_eq!(
+        containers_running(&label).await,
+        0,
+        "the agent should not go on by itself"
+    );
+    assert_eq!(
+        docker_lines(&["ps", "-aq", "--filter", &label]).len(),
+        1,
+        "its files should stay"
+    );
 }
 
 /// With `auth.source: environment` (the default), ofrd's Claude credentials
@@ -2836,11 +2847,6 @@ async fn a_gate_offers_the_answers_it_names() {
     assert_eq!(open.answers, ["approved", "changes"]);
     assert_eq!(open.choice, None);
 
-    let choose = |choice: &str, comment: &str| Answer {
-        answer: comment.into(),
-        choice: Some(choice.into()),
-        by: None,
-    };
     let status = |r: Result<ofr_types::QuestionView, ofr_client::Error>| match r {
         Err(ofr_client::Error::Api { status, .. }) => status.as_u16(),
         x => panic!("{x:?}"),
@@ -3178,30 +3184,305 @@ async fn nested_scopes_and_questions_survive_restarts() {
     ofrd.stop().await;
 }
 
-/// A turn ofrd's crash cut off is not run again (no automatic retries): the
-/// next ofrd ends it as ERROR, and the task with it.
+/// The question a run asks after it was cut off, once it waits for the answer.
+async fn asks_to_retry(client: &Client, task: &TaskView, after: u64) -> (ofr_types::QuestionView, u64) {
+    let seen = until(client, task, after, |a| {
+        matches!(a.kind, ActivityKind::RetryAsked { .. })
+    })
+    .await;
+    let q = client
+        .task(&task.id.to_string())
+        .await
+        .unwrap()
+        .questions
+        .into_iter()
+        .find(|q| q.is_open())
+        .expect("an open question");
+    assert_eq!(q.kind, QuestionKind::Retry);
+    assert_eq!(q.answers, ["retry", "stop"]);
+    (q, seen.last().unwrap().seq)
+}
+
+/// Restart recovery (ofr's choice; the spec is silent): a turn cut off by a
+/// crash is not run again by itself. The next ofrd asks, with the agent
+/// stopped, and "retry" goes on in the same session and sandbox.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_turn_cut_off_by_a_crash_ends_in_error() {
+async fn a_turn_cut_off_by_a_crash_asks_and_goes_on() {
     if !docker_available().await {
         return;
     }
     let ofrd = Ofrd::start(&[]).await;
     let f = basic("", "description: helps");
-    let task = submit(&ofrd.client, f.path(), Some("helper"), "say: waiting\nsleep: 120").await;
+    let script = "say: waiting\nonce: sleep: 120\nhistory\nsay: finished";
+    let task = submit(&ofrd.client, f.path(), Some("helper"), script).await;
+    let id = task.id.to_string();
     until(&ofrd.client, &task, 0, |a| {
         matches!(a.kind, ActivityKind::Message { .. })
     })
     .await;
-    let dir = ofrd.crash().await;
+    let ofrd = Ofrd::start_in(ofrd.crash().await, &[], STUB_LOGIN).await;
+    let c = &ofrd.client;
+    let (q, _) = asks_to_retry(c, &task, 0).await;
+    assert_eq!(q.prompt, INTERRUPTED);
+    assert_eq!(c.task(&id).await.unwrap().state, RunState::Blocked);
+    let label = format!("label=ofr.task={id}");
+    assert_eq!(
+        containers_running(&label).await,
+        0,
+        "the agent should not go on by itself"
+    );
 
-    let ofrd = Ofrd::start_in(dir, &[], STUB_LOGIN).await;
-    let (done, activity) = finish(&ofrd.client, &task).await;
-    assert_eq!(done.state, RunState::Error, "{activity:#?}");
-    assert_eq!(done.runs[0].reason.as_deref(), Some(INTERRUPTED));
-    assert!(kinds(&activity).contains(&"task_recovered".to_string()));
-    let label = format!("label=ofr.task={}", task.id);
+    // Only the two answers settle it, and a question about the work is not it.
+    let err = c.answer_question(&id, q.id, &answer("perhaps")).await.unwrap_err();
+    assert!(err.to_string().contains("retry, stop"), "{err}");
+
+    // It still waits after another restart.
+    let ofrd = Ofrd::start_in(ofrd.stop().await, &[], STUB_LOGIN).await;
+    let c = &ofrd.client;
+    c.answer_question(&id, q.id, &choose("retry", "say: with a hint"))
+        .await
+        .unwrap();
+    let (done, activity) = finish(c, &task).await;
+    assert_eq!(done.state, RunState::Succeeded, "{activity:#?}");
+    assert_eq!(done.runs.len(), 1);
+    assert_eq!(done.runs[0].result.as_deref(), Some("finished"));
+    let said = messages(&activity);
+    assert!(said.contains(&"history 2".to_string()), "{said:?}");
+    assert!(said.contains(&"with a hint".to_string()), "{said:?}");
     assert!(containers_gone(&label).await, "the sandbox was not removed");
     ofrd.stop().await;
+}
+
+/// A turn that ends in an error asks too. What the agent did through the
+/// control server in it does not count, so a stage is not left twice, and
+/// "stop" ends the run as the error says.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_turn_asks_and_starts_over_from_its_own_beginning() {
+    if !docker_available().await {
+        return;
+    }
+    let ofrd = Ofrd::start(&[]).await;
+    let c = &ofrd.client;
+    let f = gated();
+    let start = "finish: review | | look\nonce: fail";
+    let task = submit_to(c, f.path(), Target::default(), start).await;
+    let id = task.id.to_string();
+    let (q, after) = asks_to_retry(c, &task, 0).await;
+    assert!(q.prompt.starts_with("the harness reported an error"), "{}", q.prompt);
+    c.answer_question(&id, q.id, &choose("retry", "")).await.unwrap();
+    let seen = until(c, &task, after, is_question).await;
+    assert_eq!(edges(&seen), ["start->review"]);
+    // The stage's own turn: a gate answer it fails on, tried again after a
+    // restart has replayed all of this.
+    let gate = "once: fail\nhistory";
+    c.answer_gate(&id, "review", "approval", &answer(gate)).await.unwrap();
+    let (q, after) = asks_to_retry(c, &task, seen.last().unwrap().seq).await;
+    assert_eq!(q.stage, "review");
+    let ofrd = Ofrd::start_in(ofrd.stop().await, &[], STUB_LOGIN).await;
+    let c = &ofrd.client;
+    c.answer_question(&id, q.id, &choose("retry", "")).await.unwrap();
+    let seen = until(c, &task, after, |a| {
+        matches!(a.kind, ActivityKind::DecisionAsked { .. })
+    })
+    .await;
+    assert!(messages(&seen).contains(&"history 3".to_string()), "{seen:#?}");
+    c.answer_decision(&id, "review", &answer("fail")).await.unwrap();
+    let (q, _) = asks_to_retry(c, &task, seen.last().unwrap().seq).await;
+    c.answer_question(&id, q.id, &choose("stop", "")).await.unwrap();
+    let (done, activity) = finish(c, &task).await;
+    assert_eq!(done.state, RunState::Failed, "{activity:#?}");
+    assert_eq!(edges(&activity), ["start->review"]);
+    ofrd.stop().await;
+}
+
+/// When the sandbox is gone, "retry" starts the run over in a new one, told
+/// what was said before, and a later restart replays that.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retry_without_its_sandbox_starts_over() {
+    if !docker_available().await {
+        return;
+    }
+    let ofrd = Ofrd::start(&[]).await;
+    let c = &ofrd.client;
+    let f = basic("", "description: helps");
+    let task = submit(c, f.path(), None, "say: first").await;
+    let id = task.id.to_string();
+    let seen = next_turn(c, &task, 0).await;
+    let label = format!("label=ofr.task={id}");
+    let old = docker_lines(&["ps", "-aq", "--filter", &label]);
+    docker_lines(&["rm", "-f", &old[0]]);
+    c.send_message(&id, &say("history\nsay: second")).await.unwrap();
+    let (q, after) = asks_to_retry(c, &task, seen.last().unwrap().seq).await;
+    c.answer_question(&id, q.id, &choose("retry", "")).await.unwrap();
+    let seen = next_turn(c, &task, after).await;
+    let said = messages(&seen);
+    // The new session is told the first message and its answer, then the second.
+    assert!(said.contains(&"history 1".to_string()), "{said:?}");
+    assert_eq!(said.last().unwrap(), "second");
+    assert_ne!(docker_lines(&["ps", "-aq", "--filter", &label]), old);
+
+    let after = seen.last().unwrap().seq;
+    let ofrd = Ofrd::start_in(ofrd.crash().await, &[], STUB_LOGIN).await;
+    let c = &ofrd.client;
+    c.send_message(&id, &say("history")).await.unwrap();
+    let seen = next_turn(c, &task, after).await;
+    assert_eq!(messages(&seen), ["history 2"]);
+    c.end_task(&id, &EndTask::default()).await.unwrap();
+    let (done, _) = finish(c, &task).await;
+    assert_eq!(done.state, RunState::Succeeded);
+    assert!(containers_gone(&label).await, "the sandboxes were not removed");
+    ofrd.stop().await;
+}
+
+/// A session that is gone while its sandbox is there, as when the crash came
+/// before the agent had kept anything, starts over in that sandbox, asking once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retry_without_its_session_starts_over() {
+    if !docker_available().await {
+        return;
+    }
+    let ofrd = Ofrd::start(&[]).await;
+    let f = basic("", "description: helps");
+    let task = submit(&ofrd.client, f.path(), None, "say: waiting\nonce: sleep: 120\nhistory").await;
+    let id = task.id.to_string();
+    until(&ofrd.client, &task, 0, |a| {
+        matches!(a.kind, ActivityKind::Message { .. })
+    })
+    .await;
+    let label = format!("label=ofr.task={id}");
+    let sandbox = docker_lines(&["ps", "-q", "--filter", &label]).remove(0);
+    let dir = ofrd.crash().await;
+    let forget = "rm -rf /home/*/.stub-claude /root/.stub-claude";
+    docker_lines(&["exec", &sandbox, "sh", "-c", forget]);
+    let ofrd = Ofrd::start_in(dir, &[], STUB_LOGIN).await;
+    let c = &ofrd.client;
+    let (q, after) = asks_to_retry(c, &task, 0).await;
+    c.answer_question(&id, q.id, &choose("retry", "")).await.unwrap();
+    // A new session, in the sandbox that has followed `once` before.
+    let seen = next_turn(c, &task, after).await;
+    assert_eq!(messages(&seen), ["waiting", "history 1"]);
+
+    let ofrd = Ofrd::start_in(ofrd.crash().await, &[], STUB_LOGIN).await;
+    let c = &ofrd.client;
+    c.send_message(&id, &say("history")).await.unwrap();
+    let seen = next_turn(c, &task, seen.last().unwrap().seq).await;
+    assert_eq!(messages(&seen), ["history 2"]);
+    let questions = c.task(&id).await.unwrap().questions;
+    assert_eq!(questions.iter().filter(|q| q.kind == QuestionKind::Retry).count(), 1);
+    c.end_task(&id, &EndTask::default()).await.unwrap();
+    ofrd.stop().await;
+}
+
+/// A run that could not start, such as for a missing secret, asks too, so the
+/// secret can be set and the work goes on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_missing_secret_can_be_set_and_tried_again() {
+    if !docker_available().await {
+        return;
+    }
+    let ofrd = Ofrd::start(&[]).await;
+    let f = basic("secrets: [TOKEN]\n", "description: helps\nsecrets: [TOKEN]");
+    let task = submit(&ofrd.client, f.path(), Some("helper"), "say: ready").await;
+    let id = task.id.to_string();
+    let (q, after) = asks_to_retry(&ofrd.client, &task, 0).await;
+    assert!(q.prompt.contains("`TOKEN`"), "{}", q.prompt);
+    // Still missing: it asks again.
+    ofrd.client
+        .answer_question(&id, q.id, &choose("retry", ""))
+        .await
+        .unwrap();
+    let (q, _) = asks_to_retry(&ofrd.client, &task, after).await;
+    let ofrd = Ofrd::start_in(ofrd.stop().await, &[("TOKEN", "t0ken-value")], STUB_LOGIN).await;
+    ofrd.client
+        .answer_question(&id, q.id, &choose("retry", ""))
+        .await
+        .unwrap();
+    let (done, activity) = finish(&ofrd.client, &task).await;
+    assert_eq!(done.state, RunState::Succeeded, "{activity:#?}");
+    assert_eq!(done.runs[0].reason, None);
+    assert_eq!(messages(&activity), ["ready"]);
+    ofrd.stop().await;
+}
+
+/// A turn with no output for `turn_silence_hours` counts as cut off. Nobody
+/// answering for `conversation_end_days` ends it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_silent_turn_asks_and_nobody_answering_ends_it() {
+    if !docker_available().await {
+        return;
+    }
+    let ofrd = Ofrd::start_tuned(DataDir::new(), &[], STUB_LOGIN, |c| {
+        c.turn_silence = Some(Duration::from_secs(3));
+        c.conversation_end = Duration::from_secs(8);
+    })
+    .await;
+    let c = &ofrd.client;
+    let f = basic("", "description: helps");
+    // Its child works for longer than that, but not in silence.
+    let child = "sleep: 2;say: a;sleep: 2;say: b;sleep: 2;say: c";
+    let script = format!("once: spawn: helper: {child}\nonce: sleep: 120\nsleep: 120");
+    let task = submit(c, f.path(), None, &script).await;
+    let (q, after) = asks_to_retry(c, &task, 0).await;
+    assert!(q.prompt.contains("no output"), "{}", q.prompt);
+    let view = c.task(&task.id.to_string()).await.unwrap();
+    assert_eq!(view.runs[1].state, RunState::Succeeded);
+    c.answer_question(&task.id.to_string(), q.id, &choose("retry", ""))
+        .await
+        .unwrap();
+    asks_to_retry(c, &task, after).await;
+    let seen = until(c, &task, after, |a| {
+        a.run == Some(view.runs[0].id) && matches!(&a.kind, ActivityKind::RunState { state, .. } if state.is_final())
+    })
+    .await;
+    let done = c.task(&task.id.to_string()).await.unwrap();
+    assert_eq!(done.runs[0].state, RunState::Error, "{seen:#?}");
+    let last = done.questions.last().unwrap();
+    assert_eq!(
+        (last.choice.as_deref(), last.answered_by.as_deref()),
+        (Some("stop"), Some("idle"))
+    );
+    ofrd.stop().await;
+}
+
+/// A run its foreman spawned does not ask: it ends with the turn that waited
+/// for it, and trying that turn again goes on without it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_spawned_run_ends_with_the_turn_that_was_cut_off() {
+    if !docker_available().await {
+        return;
+    }
+    let f = basic("", "description: helps");
+    for crash in [true, false] {
+        let ofrd = Ofrd::start(&[]).await;
+        let script = "once: spawn: helper: say: working;sleep: 120\nsay: went on";
+        let task = submit(&ofrd.client, f.path(), None, script).await;
+        until(
+            &ofrd.client,
+            &task,
+            0,
+            |a| matches!(&a.kind, ActivityKind::Message { text, .. } if text == "working"),
+        )
+        .await;
+        let dir = if crash { ofrd.crash().await } else { ofrd.stop().await };
+        let ofrd = Ofrd::start_in(dir, &[], STUB_LOGIN).await;
+        let c = &ofrd.client;
+        let (q, after) = asks_to_retry(c, &task, 0).await;
+        let runs = c.task(&task.id.to_string()).await.unwrap().runs;
+        assert_eq!(runs[1].state, RunState::Error, "crash: {crash}");
+        assert_eq!(runs[0].state, RunState::Blocked);
+        c.answer_question(&task.id.to_string(), q.id, &choose("retry", ""))
+            .await
+            .unwrap();
+        let seen = next_turn(c, &task, after).await;
+        assert_eq!(messages(&seen), ["went on"]);
+        // Ending a conversation that asks this ends it too.
+        c.send_message(&task.id.to_string(), &say("fail")).await.unwrap();
+        asks_to_retry(c, &task, seen.last().unwrap().seq).await;
+        c.end_task(&task.id.to_string(), &EndTask::default()).await.unwrap();
+        let (done, activity) = finish(c, &task).await;
+        assert_eq!(done.state, RunState::Failed, "{activity:#?}");
+        ofrd.stop().await;
+    }
 }
 
 /// A task that had not started when ofrd stopped starts when ofrd is back.
@@ -3963,10 +4244,24 @@ async fn a_slack_mention_starts_its_automation_and_talks_in_its_thread() {
     assert_eq!(result["thread_ts"], "100.1");
     let next = serde_json::json!({"type": "message", "channel": "C_OFR", "channel_type": "channel",
         "user": "U_DANA", "ts": "100.25", "thread_ts": "100.1",
-        "text": "<@U_BOT> say: on it\nend: shipped and announced"});
+        "text": "<@U_BOT> say: on it\nonce: fail\nend: shipped and announced"});
     let (_, body) = send_slack(&ofrd, &slack_envelope("Ev5", next), "slack-signing-123").await;
     let d = delivery(&ofrd, &body["deliveryIds"][0]).await;
     assert!(d.note.as_deref().unwrap().starts_with("sent to the foreman"), "{d:?}");
+    // That turn failed, so the thread is asked, and only its answers settle it.
+    let cut_off = |c: &HashMap<String, String>| c["markdown_text"].contains("The work was cut off");
+    ofrd.slack.wait_for("chat.postMessage", cut_off).await;
+    for (event, ts, text) in [("Ev6", "100.26", "and now?"), ("Ev7", "100.27", "Retry")] {
+        let reply = serde_json::json!({"type": "message", "channel": "C_OFR", "channel_type": "channel",
+            "user": "U_DANA", "ts": ts, "thread_ts": "100.1", "text": text});
+        let (_, body) = send_slack(&ofrd, &slack_envelope(event, reply), "slack-signing-123").await;
+        delivery(&ofrd, &body["deliveryIds"][0]).await;
+    }
+    ofrd.slack
+        .wait_for("chat.postMessage", |c| {
+            c["markdown_text"].contains("`and now?` is not one of the answers")
+        })
+        .await;
     let (done, activity) = finish(&ofrd.client, &task).await;
     assert_eq!(done.state, RunState::Succeeded, "{activity:#?}");
     assert_eq!(done.questions[0].answered_by.as_deref(), Some("slack:U_DANA"));

@@ -18,7 +18,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use futures::Stream;
-use ofr_core::{ExecOptions, Harness, HarnessAuthValue, HarnessOutcome, HarnessSession, Mount, ProcessOutput, Session};
+use ofr_core::{
+    ExecOptions, Harness, HarnessAuthValue, HarnessOutcome, HarnessSession, Mount, ProcessOutput, Session, SessionLost,
+};
 use ofr_types::ActivityKind;
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncWrite, AsyncWriteExt};
@@ -653,6 +655,9 @@ impl Session for ClaudeSession {
         let err = String::from_utf8_lossy(&self.shared.stderr.lock().unwrap())
             .trim()
             .to_string();
+        if err.contains("No conversation found with session ID") {
+            return Err(SessionLost.into());
+        }
         Err(anyhow!(
             "claude exited{} before giving a result{}",
             code.map(|c| format!(" with {c}")).unwrap_or_default(),

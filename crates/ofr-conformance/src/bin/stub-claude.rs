@@ -21,6 +21,8 @@
 //! - `sleep: SECONDS`: the agent waits.
 //! - `fail`: the turn ends with an error result.
 //! - `exit: CODE`: the process exits at once, with no result.
+//! - `once: INSTRUCTION`: the agent follows INSTRUCTION the first time this
+//!   sandbox sees it, and skips it after, as when a turn is tried again.
 //! - `finish: TO | OUTPUTS | INPUTS`: the agent calls `finish_stage`; empty parts are left out.
 //! - `gate: NAME | NOTE`: the agent calls `open_gate`.
 //! - `end: SUMMARY`: the agent calls `end_task`.
@@ -213,6 +215,20 @@ async fn turn(session: &str, mcp: &Value, prompt: &str, n: &mut u32) -> (String,
             }
             "sleep" => tokio::time::sleep(std::time::Duration::from_secs(rest.parse().unwrap_or(1))).await,
             "fail" => is_error = true,
+            "once" => {
+                let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
+                let name: String = rest
+                    .chars()
+                    .map(|c| if c.is_alphanumeric() { c } else { '-' })
+                    .collect();
+                let mark = std::path::Path::new(&home).join(format!(".stub-once-{name}"));
+                if !mark.exists() {
+                    std::fs::write(&mark, "").unwrap();
+                    let failed;
+                    (last, failed) = Box::pin(turn(session, mcp, rest, n)).await;
+                    is_error |= failed;
+                }
+            }
             "background" => {
                 let mut parts = rest.splitn(4, '|').map(str::trim);
                 let secs: u64 = parts.next().and_then(|p| p.parse().ok()).unwrap_or(1);

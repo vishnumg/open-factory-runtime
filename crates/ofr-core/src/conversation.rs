@@ -35,6 +35,9 @@ enum Out {
     Result,
 }
 
+/// How to answer whether to try again, in a thread.
+const RETRY_HOW: &str = "_Reply `retry` in this thread to go on where it stopped, or `stop` to end the task._";
+
 /// A task's way to its thread.
 pub(crate) struct Outbox {
     pub thread: ThreadRef,
@@ -129,6 +132,13 @@ impl Outbox {
                 self.post(format!(
                     "**Question** (stage `{stage}`): {prompt}\n_Reply in this thread to answer._"
                 ));
+            }
+            ActivityKind::RetryAsked { stage, reason, .. } => {
+                let at = match stage.as_str() {
+                    "" => String::new(),
+                    s => format!(" (stage `{s}`)"),
+                };
+                self.post(format!("**The work was cut off**{at}: {reason}\n{RETRY_HOW}"));
             }
             ActivityKind::Answered {
                 stage,
@@ -275,7 +285,11 @@ impl Runtime {
                 Err(e) => format!("could not send to the foreman: {e}"),
             });
         }
-        let name = |q: &ofr_types::QuestionView| q.gate.clone().unwrap_or_else(|| q.stage.clone());
+        let name = |q: &ofr_types::QuestionView| match &q.gate {
+            _ if q.kind == QuestionKind::Retry => "try-again".into(),
+            Some(gate) => gate.clone(),
+            None => q.stage.clone(),
+        };
         // "approve-plan: yes" names the question; with one open, any reply answers it.
         let named = text.split_once(':').and_then(|(n, rest)| {
             let n = n.trim();
@@ -298,10 +312,9 @@ impl Runtime {
         if answer.is_empty() {
             return Some("the reply is empty".into());
         }
-        match self.answer(
+        match self.answer_question(
             &task.to_string(),
-            &q.stage,
-            q.gate.as_deref(),
+            &q.id.to_string(),
             Answer {
                 answer: answer.to_string(),
                 choice: None,
@@ -312,7 +325,12 @@ impl Runtime {
                 out.react(&reply.message, "white_check_mark");
                 Some(format!("answered {} of task {}", name(&q), task.short()))
             }
-            Err(e) => Some(format!("could not answer {}: {e}", name(&q))),
+            Err(e) => {
+                if q.kind == QuestionKind::Retry {
+                    out.post(format!("{e}\n{RETRY_HOW}"));
+                }
+                Some(format!("could not answer {}: {e}", name(&q)))
+            }
         }
     }
 }

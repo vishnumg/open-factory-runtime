@@ -1099,6 +1099,11 @@ pub struct ScoreRequest {
     pub scorer: Option<String>,
 }
 
+/// The answer that goes on after a run was cut off.
+pub const RETRY: &str = "retry";
+/// The answer that ends a run that was cut off.
+pub const STOP: &str = "stop";
+
 /// What a question asks for.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1111,6 +1116,9 @@ pub enum QuestionKind {
     /// The foreman's turn ended and it waits for your next message: the task
     /// is a conversation (ofr's choice). Answered with `POST /v1/tasks/{id}/messages`.
     Reply,
+    /// The run was cut off or could not start (ofr's choice): [`RETRY`] goes on
+    /// where it stopped, [`STOP`] ends it. The prompt says what happened.
+    Retry,
 }
 
 /// A question a run put to a person: a blueprint gate (§5.3), the missing
@@ -1348,7 +1356,15 @@ pub enum ActivityKind {
         stage: String,
         prompt: String,
     },
-    /// A person answered a gate or a decision.
+    /// The run was cut off or could not start, and it asks a person whether to
+    /// try again or stop; it is BLOCKED until answered. `stage` is empty
+    /// outside a blueprint.
+    RetryAsked {
+        question: QuestionId,
+        stage: String,
+        reason: String,
+    },
+    /// A person answered a gate, a decision, or whether to try again.
     Answered {
         question: QuestionId,
         stage: String,

@@ -20,7 +20,7 @@ Every run is one agent session in its own sandbox. A run has one of seven states
 | `BLOCKED` | Waiting for a person: a gate, a question, or the next message in a conversation |
 | `SUCCEEDED` | Finished successfully |
 | `FAILED` | The agent ran and failed (with a reason) |
-| `ERROR` | The run could not start or was cut off, such as a missing secret or a failing setup command |
+| `ERROR` | The run could not start or was cut off, and was [not tried again](#when-work-is-cut-off) |
 | `CANCELLED` | Cancelled by a person |
 
 A task's state is its root run's state, shown as `BLOCKED` while any of its runs
@@ -186,6 +186,34 @@ message.
 Tasks aimed at another worker, and tasks started by schedules, webhooks and forge
 events, end after their turn.
 
+## When work is cut off
+
+A run that is cut off does not end its task. The task waits, `BLOCKED`, and asks
+whether to try again. That happens when:
+
+- `ofrd` stopped, or the machine did, in the middle of a turn;
+- the agent reported an error or exited, such as while its model was unavailable;
+- the agents wrote nothing for `turn_silence_hours` (default 2);
+- the run could not start, such as for a missing secret or a failing setup command.
+
+```sh
+ofr answer TASK retry   # go on where it stopped
+ofr answer TASK stop    # end it, as ERROR or FAILED
+```
+
+In a Slack thread, reply `retry` or `stop`. A program answers with
+`POST /v1/tasks/{id}/questions/{question}` and `{"choice": "retry"}`; an `answer`
+beside it is a comment the agent reads.
+
+`retry` continues the same session in the same sandbox, with its files, and reads
+secrets again, so you can set a missing one first. If the sandbox is gone, the run
+starts over in a new one and is told what was said before. ofr never tries again by
+itself. With no answer for `conversation_end_days` (default 7), the task ends as if
+you had said `stop`.
+
+A run started with `spawn_worker` does not ask: its failure goes back to the agent
+that started it. Benchmark trials and judges do not ask either.
+
 ## Restarts
 
 Restarting `ofrd`, to upgrade it or after a reboot or crash, keeps tasks that were
@@ -194,9 +222,8 @@ waiting:
 - A task waiting at a gate or for an answer is still waiting, and `ofr answer`
   works as before. Once answered, its agent continues in the same container with
   its whole conversation. A container the host stopped is started again.
-- A task whose agent was in the middle of a turn when `ofrd` stopped ends as
-  `ERROR` (`interrupted: ofrd stopped during this turn`). Start it again with
-  `ofr run`. ofr never retries automatically.
+- A task whose agent was in the middle of a turn when `ofrd` stopped asks whether
+  to try again, as below.
 
 Each task runs from a snapshot of its factory taken when the factory was added, so
 edits reach only tasks started after the next `ofr factory add`.

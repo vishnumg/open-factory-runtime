@@ -52,7 +52,7 @@ pub(crate) struct RunControl {
 }
 
 /// What a run may do in the blueprint right now, and what it did this turn.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct Point {
     /// The stage whose gates this run checks now, and those gates in order.
     pub stage: Option<String>,

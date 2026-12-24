@@ -37,6 +37,7 @@ api_cors_origins = ["http://localhost:5173"]
 
 conversation_sleep_minutes = 30
 conversation_end_days = 7
+turn_silence_hours = 2
 
 policy_subnets = "10.213.0.0/16"
 min_free_disk_gb = 10
@@ -72,9 +73,10 @@ project_id = "cm..."
 | Key | Default | Description |
 | --- | --- | --- |
 | `conversation_sleep_minutes` | `30` | Minutes a conversation, or a task waiting at a gate, stays idle before its sandboxes are stopped. Every message and every line an agent writes, background subagents included, starts the time again. Stopped sandboxes are kept, and the next message or the answer starts them |
-| `conversation_end_days` | `7` | Days an idle conversation waits before it ends `SUCCEEDED` |
+| `conversation_end_days` | `7` | Days an idle conversation waits before it ends `SUCCEEDED`, or one that was cut off waits for `retry` before it ends |
+| `turn_silence_hours` | `2` | Hours a turn may go without any output from the task's agents before it is stopped and [asks whether to try again](running-tasks.md#when-work-is-cut-off). `0` lets it wait forever. |
 
-Both must be at least 1.
+The first two must be at least 1.
 
 ### Sandboxes
 
@@ -242,7 +244,7 @@ ofrd-service restart                # after any secret or ofrd.toml change; wait
 The unit keeps the `PATH` of the shell that ran `install`, so `ofrd` finds
 `docker` and `claude` as that shell does. To keep `ofrd` running while you are
 logged out, run `loginctl enable-linger`. `OFRD_ENV_FILE` overrides the env file.
-Waiting tasks survive a restart; a turn cut off mid-way ends in `ERROR`. The
+Waiting tasks survive a restart; a turn cut off mid-way asks whether to try again. The
 control centre shows these commands wherever a change needs a restart.
 
 ## Reaching ofrd from outside

@@ -13,7 +13,7 @@ use futures::StreamExt;
 use ofr_client::{ActivityQuery, Client, Error, Host, TaskQuery};
 use ofr_types::{
     Activity, ActivityKind, Answer, AutomationView, DeliveryOutcome, DeliveryView, FactoryView, FireAutomation,
-    QuestionKind, QuestionView, RunId, RunState, SubmitTask, Target, TaskView,
+    QuestionKind, QuestionView, RETRY, RunId, RunState, STOP, SubmitTask, Target, TaskView,
 };
 use serde_json::json;
 use tokio::io::AsyncBufReadExt;
@@ -626,14 +626,12 @@ async fn post_answer(
         choice: None,
         by: answerer(by),
     };
-    match &q.gate {
-        Some(g) => client.answer_gate(task, &q.stage, g, &body).await,
-        None => client.answer_decision(task, &q.stage, &body).await,
-    }
+    client.answer_question(task, q.id, &body).await
 }
 
 fn describe(q: &QuestionView) -> String {
     match &q.gate {
+        _ if q.kind == QuestionKind::Retry => "whether to try again".into(),
         Some(g) => format!("gate `{g}` of stage `{}`", q.stage),
         None => format!("the question at stage `{}`", q.stage),
     }
@@ -883,6 +881,11 @@ async fn follow(ctx: &Ctx, client: &Client, task: &TaskView) -> u8 {
                         ActivityKind::DecisionAsked { question, stage, prompt } => {
                             open.push(question_of(&a, *question, stage, None, prompt));
                         }
+                        ActivityKind::RetryAsked { question, stage, reason } => {
+                            let mut q = question_of(&a, *question, stage, None, reason);
+                            q.kind = QuestionKind::Retry;
+                            open.push(q);
+                        }
                         ActivityKind::YourTurn { question, message } => {
                             let mut q = question_of(&a, *question, "", None, message);
                             q.kind = QuestionKind::Reply;
@@ -897,7 +900,7 @@ async fn follow(ctx: &Ctx, client: &Client, task: &TaskView) -> u8 {
                         }
                         _ => {}
                     }
-                    if interactive && !open.is_empty() && matches!(a.kind, ActivityKind::GateOpened { .. } | ActivityKind::DecisionAsked { .. }) {
+                    if interactive && !open.is_empty() && matches!(a.kind, ActivityKind::GateOpened { .. } | ActivityKind::DecisionAsked { .. } | ActivityKind::RetryAsked { .. }) {
                         eprintln!("type the answer to {} and press Enter:", describe(&open[0]));
                     }
                     if interactive && matches!(a.kind, ActivityKind::YourTurn { .. }) {
@@ -1132,6 +1135,12 @@ impl Printer {
                 "{} {}\nanswer with: ofr answer {} --stage {stage} \"<answer>\"",
                 self.bold(&format!("question at {stage}:")),
                 prompt.trim(),
+                self.task
+            ),
+            ActivityKind::RetryAsked { reason, .. } => format!(
+                "{} {}\ngo on or end it with: ofr answer {} {RETRY} (or {STOP})",
+                self.bold("the work was cut off:"),
+                reason.trim(),
                 self.task
             ),
             ActivityKind::YourTurn { .. } => self.bold("your turn"),

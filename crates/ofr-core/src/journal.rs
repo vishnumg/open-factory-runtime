@@ -12,8 +12,10 @@
 //! of being done again, and nothing is recorded or broadcast twice. Replay ends
 //! where the journal does. A task that was waiting for a person waits again,
 //! and when the answer comes its agent's session resumes in the same sandbox. A
-//! turn the journal shows started but never ended was cut off: it ends as ERROR.
-//! Nothing that ended is started again (no automatic retries).
+//! turn the journal shows started but never ended was cut off: the run asks a
+//! person whether to try again. Nothing is tried again without that answer.
+//! Trying again adds to the journal: the next turn, or, when the run has to
+//! start over in a new sandbox, that sandbox opening.
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -28,6 +30,9 @@ use crate::control::Finish;
 
 /// Why a cut-off run ended.
 pub(crate) const INTERRUPTED: &str = "interrupted: ofrd stopped during this turn";
+
+/// Why a run an agent spawned ended with the turn that waited for it.
+pub(crate) const CUT_OFF: &str = "the turn that started this run was cut off";
 
 /// One step of a task's journal, for one run.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

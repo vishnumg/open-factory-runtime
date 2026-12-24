@@ -292,6 +292,8 @@ pub trait Runner: Send + Sync {
     /// stopped, as after the host restarted. Used to resume a task after ofrd
     /// restarts. `network` is the one the sandbox was created with.
     async fn attach(&self, id: &str, network: SandboxNetwork) -> Result<Arc<dyn Sandbox>, String>;
+    /// Whether a sandbox this runner created still exists, stopped or not.
+    async fn exists(&self, id: &str) -> anyhow::Result<bool>;
     /// Remove a sandbox by its id, if it still exists.
     async fn remove(&self, id: &str) -> anyhow::Result<()>;
     /// Stop a sandbox but keep it, to [`Runner::attach`] later: an idle
@@ -442,6 +444,19 @@ pub trait Harness: Send + Sync {
     /// Start a session. One run is one session; inline stages and gate answers
     /// are further messages in it (§5.3).
     async fn start(&self, session: HarnessSession) -> anyhow::Result<Box<dyn Session>>;
+}
+
+/// What [`Session::send`] fails with when the session to resume does not
+/// exist: its files are gone, or it was cut off before it kept anything.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionLost;
+
+impl std::error::Error for SessionLost {}
+
+impl std::fmt::Display for SessionLost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the agent has no session to resume")
+    }
 }
 
 /// A harness session in progress.

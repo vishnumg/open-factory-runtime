@@ -71,6 +71,11 @@ pub async fn runtime(config: &Config) -> anyhow::Result<Runtime> {
             .conversation_end_days
             .map(|d| std::time::Duration::from_secs(d * 24 * 3600))
             .unwrap_or(defaults.conversation_end),
+        turn_silence: match config.turn_silence_hours {
+            None => defaults.turn_silence,
+            Some(0) => None,
+            Some(h) => Some(std::time::Duration::from_secs(h * 3600)),
+        },
         identity_key: Some(data.join("oidc-signing-key.der")),
         ingress_url: config.ingress_base_url(),
         telemetry: telemetry::config(config, &data, |name| std::env::var(name).ok())?,

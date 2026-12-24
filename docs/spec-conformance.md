@@ -273,9 +273,13 @@ infrastructure-killed task as `ERROR`, not retryable.
   replays each unfinished task from the top, taking those steps from the journal
   without repeating, recording or broadcasting them, until it reaches where the
   task was. Tasks that were waiting for a person, or had not started, continue.
-- A turn, or a sandbox being prepared, that was cut off ends as `ERROR`, and its
-  stage and task fail as they would for any failed run. Nothing that ended is
-  started again: there are no automatic retries.
+- A turn, or a sandbox being prepared, that was cut off, that failed, or that
+  wrote nothing for `turn_silence_hours`, puts a `retry` question to a person
+  instead of ending its task: `retry` goes on in the same session and sandbox, or
+  starts the run over when they are gone, and `stop` (also after
+  `conversation_end_days` without an answer) ends the run as `ERROR` or `FAILED`,
+  and its stage and task with it. Nothing is tried again without that answer. Runs
+  an agent spawned, benchmark trials and judges end without asking.
 - A resumed run keeps its container, started again if the host stopped it. Its
   session continues with `claude --resume`, with a new control-server token, and
   its secrets are read again, never stored.
@@ -283,8 +287,8 @@ infrastructure-killed task as `ERROR`, not retryable.
   (`factory.yaml`, `stages/`, `workers/`, `skills/` and the other §2
   directories), so an edit reaches only tasks started after `ofr factory add`
   runs again. Copies no factory or task uses are removed.
-- Stopping `ofrd` interrupts turns in progress and leaves waiting tasks and their
-  containers for the next `ofrd`.
+- Stopping `ofrd` interrupts turns in progress, which then ask, and leaves waiting
+  tasks and their containers for the next `ofrd`.
 
 ## Scorers
 

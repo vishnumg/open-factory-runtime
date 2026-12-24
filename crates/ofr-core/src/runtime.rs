@@ -13,7 +13,7 @@ use ofr_ofs::RunSpec;
 use ofr_ofs::model::{AuthSource, InstanceShape, LinuxPlatform, Os, Platform, RunnerFile};
 use ofr_types::{
     ACTIVITY_SCHEMA, Activity, ActivityKind, Answer, EndTask, FactoryView, QuestionId, QuestionKind, QuestionView,
-    RepoRequest, RunId, RunState, RunView, SendMessage, SubmitTask, TaskId, TaskView,
+    RETRY, RepoRequest, RunId, RunState, RunView, STOP, SendMessage, SubmitTask, TaskId, TaskView,
 };
 use serde_json::{Map, Value};
 use tokio::sync::broadcast;
@@ -22,7 +22,7 @@ use tokio_util::sync::CancellationToken;
 use crate::adapters::*;
 use crate::control::{CONTROL_SERVER_NAME, ControlServer, Point, RunControl};
 use crate::egress::{Egress, EgressPolicy};
-use crate::journal::{INTERRUPTED, Recovery, Replay, Step};
+use crate::journal::{CUT_OFF, INTERRUPTED, Recovery, Replay, Step};
 use crate::scope::Entry;
 
 /// Where a run finds the payload of the event that started its task.
@@ -45,6 +45,9 @@ pub struct RuntimeConfig {
     pub conversation_sleep: std::time::Duration,
     /// How long a conversation waits for your message before it ends.
     pub conversation_end: std::time::Duration,
+    /// How long a turn may go without any output from the task's agents
+    /// before it counts as cut off. `None` lets it wait forever.
+    pub turn_silence: Option<std::time::Duration>,
     /// Where ofrd keeps its OIDC signing key for cloud identity, created on
     /// first start. `None` turns cloud identity off.
     pub identity_key: Option<PathBuf>,
@@ -63,6 +66,7 @@ impl Default for RuntimeConfig {
             control_host: None,
             conversation_sleep: std::time::Duration::from_secs(30 * 60),
             conversation_end: std::time::Duration::from_secs(7 * 24 * 3600),
+            turn_silence: Some(std::time::Duration::from_secs(2 * 3600)),
             identity_key: None,
             ingress_url: None,
             telemetry: None,
@@ -176,6 +180,9 @@ pub(crate) struct TaskCtx {
     opening: Mutex<HashMap<RunId, String>>,
     /// Turns and sandbox preparations in progress, which a stop interrupts.
     active: AtomicUsize,
+    /// Runs their agent spawned with `spawn_worker` that have not ended: the
+    /// run that waits for each, and what ends it when that run is cut off.
+    spawned: Mutex<HashMap<RunId, (RunId, CancellationToken)>>,
     /// The thread the task talks in, when it started in one.
     pub outbox: Option<crate::conversation::Outbox>,
     /// The task's flow, aborted when ofrd stops while the task waits.
@@ -218,6 +225,17 @@ impl TaskCtx {
     /// When the task, which began to wait at `since`, has been idle for `period`.
     pub fn idle_at(&self, since: tokio::time::Instant, period: std::time::Duration) -> tokio::time::Instant {
         since.max(*self.last_active.lock().unwrap()) + period
+    }
+
+    /// What ends `run` when the run that spawned it is cut off.
+    fn cut_off(&self, run: RunId) -> CancellationToken {
+        let spawned = self.spawned.lock().unwrap();
+        spawned.get(&run).map(|(_, t)| t.clone()).unwrap_or_default()
+    }
+
+    /// Whether an agent's `spawn_worker` call in `run` waits for its answer.
+    fn waits_for_spawned(&self, run: RunId) -> bool {
+        self.spawned.lock().unwrap().values().any(|(by, _)| *by == run)
     }
 
     /// The run spec for a run of `worker`: the automation's for the root
@@ -371,6 +389,47 @@ impl Inner {
         Ok(())
     }
 
+    /// Record the answer to the open question `q` and let its run go on.
+    fn settle(
+        &self,
+        ctx: &TaskCtx,
+        q: &QuestionView,
+        answer: Answer,
+        what: &str,
+    ) -> Result<QuestionView, RuntimeError> {
+        let (choice, text) = chosen(q, &answer).map_err(RuntimeError::Invalid)?;
+        let Some(waiter) = ctx.waiters.lock().unwrap().remove(&q.id) else {
+            return Err(ended(ctx.id, what));
+        };
+        let answered = QuestionView {
+            answer: Some(text),
+            choice,
+            answered_by: answer.by.filter(|b| !b.trim().is_empty()),
+            answered_at: Some(Timestamp::now()),
+            ..q.clone()
+        };
+        // A failed save leaves the question waiting, not dropped.
+        if let Err(e) = self.adapters.store.put_question(&answered) {
+            ctx.waiters.lock().unwrap().insert(q.id, waiter);
+            return Err(e.into());
+        }
+        emit(
+            self,
+            ctx,
+            Some(q.run),
+            ActivityKind::Answered {
+                question: q.id,
+                stage: q.stage.clone(),
+                gate: q.gate.clone(),
+                answer: answered.answer.clone().unwrap_or_default(),
+                choice: answered.choice.clone(),
+                by: answered.answered_by.clone(),
+            },
+        );
+        let _ = waiter.send(answered.clone());
+        Ok(answered)
+    }
+
     /// Take the messages waiting for the foreman, as one text and who sent
     /// the last. `save` puts them where a restart finds them before they
     /// leave the queue.
@@ -488,9 +547,10 @@ impl Runtime {
         async move { token.cancelled().await }
     }
 
-    /// Stop. Turns in progress end as ERROR (interrupted), and their tasks end;
-    /// tasks waiting for a person are left as they are, with their sandboxes,
-    /// for the next ofrd to pick up.
+    /// Stop. Turns in progress are interrupted, and ask whether to try again;
+    /// those, like all tasks waiting for a person, are left as they are, with
+    /// their sandboxes, for the next ofrd to pick up. Interrupted tasks that do
+    /// not ask, such as benchmark trials, end.
     pub async fn shutdown(&self) {
         let busy: Vec<TaskId> = {
             let tasks = self.inner.tasks.lock().unwrap();
@@ -501,8 +561,15 @@ impl Runtime {
                 .collect()
         };
         self.inner.interrupt.cancel();
-        // The interrupted tasks end and release their sandboxes.
-        while busy.iter().any(|id| self.inner.tasks.lock().unwrap().contains_key(id)) {
+        // The interrupted tasks ask, or end and release their sandboxes.
+        let settled = |id: &TaskId| match self.inner.task_ctx(*id) {
+            Some(ctx) => {
+                ctx.active.load(Ordering::SeqCst) == 0
+                    && self.task(&id.to_string()).is_ok_and(|t| t.state == RunState::Blocked)
+            }
+            None => true,
+        };
+        while !busy.iter().all(settled) {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
         self.halt();
@@ -911,7 +978,12 @@ impl Runtime {
         let open = task
             .questions
             .iter()
-            .find(|q| q.is_open() && q.kind != QuestionKind::Reply && q.stage == stage && q.gate.as_deref() == gate)
+            .find(|q| {
+                q.is_open()
+                    && matches!(q.kind, QuestionKind::Gate | QuestionKind::Decision)
+                    && q.stage == stage
+                    && q.gate.as_deref() == gate
+            })
             .cloned();
         let Some(q) = open else {
             // 404 for what the blueprint lacks, 409 for what is not waiting.
@@ -961,41 +1033,10 @@ impl Runtime {
 
     /// Record a person's answer to the open question `q` and let its run go on.
     fn settle(&self, id: TaskId, q: QuestionView, answer: Answer, what: &str) -> Result<QuestionView, RuntimeError> {
-        let (choice, text) = chosen(&q, &answer).map_err(RuntimeError::Invalid)?;
-        let ctx = self.inner.tasks.lock().unwrap().get(&id).cloned();
-        let waiter = ctx.as_ref().and_then(|c| c.waiters.lock().unwrap().remove(&q.id));
-        let (Some(ctx), Some(waiter)) = (ctx, waiter) else {
-            return Err(RuntimeError::Conflict(format!(
-                "task {} has ended, so {what} can no longer be answered",
-                id.short()
-            )));
-        };
-        let mut answered = q.clone();
-        answered.answer = Some(text);
-        answered.choice = choice;
-        answered.answered_by = answer.by.filter(|b| !b.trim().is_empty());
-        answered.answered_at = Some(Timestamp::now());
-        // A failed save leaves the question waiting, not dropped.
-        if let Err(e) = self.inner.adapters.store.put_question(&answered) {
-            ctx.waiters.lock().unwrap().insert(q.id, waiter);
-            return Err(e.into());
-        }
-        let q = answered;
-        emit(
-            &self.inner,
-            &ctx,
-            Some(q.run),
-            ActivityKind::Answered {
-                question: q.id,
-                stage: q.stage.clone(),
-                gate: q.gate.clone(),
-                answer: q.answer.clone().unwrap_or_default(),
-                choice: q.choice.clone(),
-                by: q.answered_by.clone(),
-            },
-        );
-        let _ = waiter.send(q.clone());
-        Ok(q)
+        // An answer that is not one is refused as such, whatever the task does.
+        chosen(&q, &answer).map_err(RuntimeError::Invalid)?;
+        let ctx = self.inner.task_ctx(id).ok_or_else(|| ended(id, what))?;
+        self.inner.settle(&ctx, &q, answer, what)
     }
 
     /// A person's message to the foreman of a conversation: the answer to
@@ -1068,6 +1109,17 @@ impl Runtime {
             .filter(|b| !b.trim().is_empty())
             .unwrap_or_else(|| "a person".into());
         let ctx = self.conversation(id)?;
+        // Ending a task that asks whether to try again is the answer to that.
+        let retry = self.task(&id.to_string())?.questions.into_iter();
+        if let Some(q) = retry.rev().find(|q| q.is_open() && q.kind == QuestionKind::Retry) {
+            let stop = Answer {
+                answer: String::new(),
+                choice: Some(STOP.into()),
+                by: Some(by),
+            };
+            self.settle(id, q, stop, "whether to try again")?;
+            return self.task(&id.to_string());
+        }
         let open = self.open_reply(id)?;
         let waiter = open.as_ref().and_then(|q| ctx.waiters.lock().unwrap().remove(&q.id));
         match (open, waiter) {
@@ -1361,6 +1413,7 @@ fn new_ctx(
         asleep: tokio::sync::Mutex::new(HashSet::new()),
         opening: Mutex::new(HashMap::new()),
         active: AtomicUsize::new(0),
+        spawned: Mutex::new(HashMap::new()),
         flow: Mutex::new(None),
         conversation,
         inbox: Mutex::new(vec![]),
@@ -1536,8 +1589,19 @@ fn chosen(q: &QuestionView, answer: &Answer) -> Result<(Option<String>, String),
             Ok((Some(choice.clone()), full))
         }
         None if text.is_empty() => Err("the answer is empty".into()),
+        // Whether to try again has no other answers.
+        None if q.kind == QuestionKind::Retry && named(text).is_none() => {
+            Err(format!("`{text}` is not one of the answers: {}", q.answers.join(", ")))
+        }
         None => Ok((named(text).cloned(), text.to_string())),
     }
+}
+
+fn ended(task: TaskId, what: &str) -> RuntimeError {
+    RuntimeError::Conflict(format!(
+        "task {} has ended, so {what} can no longer be answered",
+        task.short()
+    ))
 }
 
 /// The longest `Idempotency-Key` ofr keeps.
@@ -1801,6 +1865,8 @@ pub(crate) fn redact(kind: ActivityKind, secrets: &HashSet<String>) -> ActivityK
 pub(crate) struct Stop {
     pub state: RunState,
     pub reason: String,
+    /// Trying again cannot help, so nobody is asked.
+    pub last: bool,
 }
 
 impl Stop {
@@ -1808,18 +1874,21 @@ impl Stop {
         Self {
             state: RunState::Error,
             reason: reason.into(),
+            last: false,
         }
     }
     pub fn failed(reason: impl Into<String>) -> Self {
         Self {
             state: RunState::Failed,
             reason: reason.into(),
+            last: false,
         }
     }
     pub fn cancelled() -> Self {
         Self {
             state: RunState::Cancelled,
             reason: "cancelled".into(),
+            last: true,
         }
     }
 }
@@ -1929,7 +1998,31 @@ pub(crate) async fn spawn_worker(
     inner.adapters.store.put_run(&run).map_err(|e| format!("{e:#}"))?;
     emit_state(inner, &ctx, &run);
     let spec = ctx.run_spec(worker);
+    let _waiting = Spawned::new(&ctx, caller.run, run.id);
     Ok(Box::pin(execute_run(inner, &ctx, run, spec, prompt)).await)
+}
+
+/// Notes a run an agent spawned, while its `spawn_worker` call waits for it.
+struct Spawned<'a> {
+    ctx: &'a TaskCtx,
+    run: RunId,
+}
+
+impl<'a> Spawned<'a> {
+    fn new(ctx: &'a TaskCtx, by: RunId, run: RunId) -> Self {
+        // Cut off with the run that spawned the caller, too.
+        let cut = ctx.cut_off(by).child_token();
+        ctx.spawned.lock().unwrap().insert(run, (by, cut));
+        Self { ctx, run }
+    }
+}
+
+impl Drop for Spawned<'_> {
+    fn drop(&mut self) {
+        self.ctx.spawned.lock().unwrap().remove(&self.run);
+        // The caller goes on from here, so its silence starts now.
+        self.ctx.touch();
+    }
 }
 
 /// Run one worker for one turn, to a final state. Never returns an error: failures are states.
@@ -1958,9 +2051,56 @@ pub(crate) struct Live {
     /// Where the session lives, to resume it after its sandbox slept.
     pub(crate) home: Option<Resume>,
     pub point: Arc<Mutex<Point>>,
+    /// What was said in the run so far, each message with the agent's reply,
+    /// for a session that has to start over.
+    said: Vec<(String, Option<String>)>,
+    /// What the run's sessions before this one cost, and all of them so far.
+    spent: Option<f64>,
+    cost: Option<f64>,
+    /// The session could not be resumed, so trying again starts over.
+    lost: bool,
 }
 
 impl Live {
+    fn new(run: RunView) -> Self {
+        Self {
+            run,
+            session: None,
+            resume: None,
+            home: None,
+            point: Default::default(),
+            said: vec![],
+            spent: None,
+            cost: None,
+            lost: false,
+        }
+    }
+
+    /// The run was cut off: end its session without waiting for it, and stop
+    /// its sandbox, which ends whatever its agent still does there. Both stay
+    /// to resume.
+    async fn cut(&mut self, inner: &Inner, ctx: &TaskCtx) {
+        self.session = None;
+        close_endpoints(inner, self.run.id);
+        let Some(home) = self.home.clone() else {
+            // It never opened, so what it left is finished with.
+            stop_finished_sandboxes(inner, ctx).await;
+            return;
+        };
+        ctx.asleep.lock().await.remove(&home.sandbox);
+        ctx.sandboxes.lock().unwrap().retain(|s| s.id() != home.sandbox);
+        {
+            let mut kept = ctx.journal_sandboxes.lock().unwrap();
+            if !kept.contains(&home.sandbox) {
+                kept.push(home.sandbox.clone());
+            }
+        }
+        if let Err(e) = inner.adapters.runner.stop(&home.sandbox).await {
+            tracing::warn!(task = %ctx.id, error = %format!("{e:#}"), "could not stop a sandbox");
+        }
+        self.resume = Some(home);
+    }
+
     /// Whether the run's harness session is running.
     pub fn awake(&self) -> bool {
         self.session.is_some()
@@ -2116,140 +2256,358 @@ pub(crate) struct Resume {
 /// A journal that does not match the task's course.
 pub(crate) fn off_course(ctx: &TaskCtx, step: Option<Step>, expected: &str) -> Stop {
     ctx.go_live();
-    Stop::error(format!(
-        "could not continue after ofrd restarted: the journal has {step:?} where {expected} was expected"
-    ))
+    Stop {
+        last: true,
+        ..Stop::error(format!(
+            "could not continue after ofrd restarted: the journal has {step:?} where {expected} was expected"
+        ))
+    }
 }
 
-/// Prepare a run's sandbox and start its harness session. On failure the run
-/// is already in its final state, which is returned.
+/// Prepare a run's sandbox and start its harness session. When that fails, a
+/// person is asked whether to try again; if not, the run is in its final
+/// state, which is returned.
 pub(crate) async fn open_run(
     inner: &Arc<Inner>,
     ctx: &Arc<TaskCtx>,
-    mut run: RunView,
+    run: RunView,
     spec: &RunSpec,
 ) -> Result<Live, Box<RunView>> {
-    let point = Arc::new(Mutex::new(Point::default()));
-    let live = |run: RunView| Live {
-        run,
-        session: None,
-        resume: None,
-        home: None,
-        point: point.clone(),
+    let mut live = Live::new(run);
+    loop {
+        let Err(stop) = open(inner, ctx, &mut live, spec).await else {
+            return Ok(live);
+        };
+        let stop = match try_again(inner, ctx, &mut live, &stop).await {
+            Ok(Some(_)) => continue,
+            Ok(None) => stop,
+            Err(stop) => stop,
+        };
+        return Err(Box::new(close_run(inner, ctx, live, Err(stop)).await));
+    }
+}
+
+/// Open a sandbox and session for the run, or, while replaying the journal,
+/// take the one opened then, to resume before the next turn.
+async fn open(inner: &Arc<Inner>, ctx: &Arc<TaskCtx>, live: &mut Live, spec: &RunSpec) -> Result<(), Stop> {
+    // What an earlier session of the run cost stays; the new one counts from zero.
+    live.spent = live.cost;
+    let home = |sandbox: &str, user: &AgentUser, workdir: &str| Resume {
+        spec: spec.clone(),
+        sandbox: sandbox.to_string(),
+        user: user.clone(),
+        workdir: workdir.to_string(),
     };
     if ctx.replaying() {
-        match ctx.next_step(run.id) {
+        match ctx.next_step(live.run.id) {
             None => {}
             Some(Step::Opening) => {
-                let stored = inner
-                    .adapters
-                    .store
-                    .task(ctx.id)
-                    .ok()
-                    .flatten()
-                    .and_then(|t| t.runs.into_iter().find(|r| r.id == run.id));
-                let mut stored = stored.unwrap_or(run);
-                match ctx.next_step(stored.id) {
+                let stored = inner.adapters.store.task(ctx.id).ok().flatten();
+                if let Some(run) = stored.and_then(|t| t.runs.into_iter().find(|r| r.id == live.run.id)) {
+                    live.run = run;
+                }
+                return match ctx.next_step(live.run.id) {
                     Some(Step::Opened { sandbox, user, workdir }) => {
-                        if !stored.state.is_final() {
-                            stored.state = RunState::Inprogress;
+                        if !live.run.state.is_final() {
+                            live.run.state = RunState::Inprogress;
                         }
-                        let mut l = live(stored);
-                        let home = Resume {
-                            spec: spec.clone(),
-                            sandbox,
-                            user,
-                            workdir,
-                        };
-                        l.resume = Some(home.clone());
-                        l.home = Some(home);
-                        return Ok(l);
+                        let home = home(&sandbox, &user, &workdir);
+                        live.resume = Some(home.clone());
+                        live.home = Some(home);
+                        Ok(())
                     }
-                    Some(Step::OpenFailed { .. }) => return Err(Box::new(stored)),
+                    Some(Step::OpenFailed { state, reason }) => Err(Stop {
+                        state,
+                        reason,
+                        last: false,
+                    }),
                     // Preparing the sandbox was cut off.
                     None => {
                         let stop = Stop::error(INTERRUPTED);
-                        record(
-                            inner,
-                            ctx,
-                            stored.id,
-                            &Step::OpenFailed {
-                                state: stop.state,
-                                reason: stop.reason.clone(),
-                            },
-                        );
-                        return Err(Box::new(close_run(inner, ctx, live(stored), Err(stop)).await));
+                        record_open_failed(inner, ctx, live.run.id, &stop);
+                        Err(stop)
                     }
-                    other => {
-                        let stop = off_course(ctx, other, "the sandbox");
-                        return Err(Box::new(close_run(inner, ctx, live(stored), Err(stop)).await));
-                    }
-                }
+                    other => Err(off_course(ctx, other, "the sandbox")),
+                };
             }
-            other => {
-                let stop = off_course(ctx, other, "the run opening");
-                return Err(Box::new(close_run(inner, ctx, live(run), Err(stop)).await));
-            }
+            other => return Err(off_course(ctx, other, "the run opening")),
         }
     }
-    run.state = RunState::Inprogress;
-    put_state(inner, ctx, &run);
-    record(inner, ctx, run.id, &Step::Opening);
+    live.run.state = RunState::Inprogress;
+    put_state(inner, ctx, &live.run);
+    let id = live.run.id;
+    record(inner, ctx, id, &Step::Opening);
+    let cut_off = ctx.cut_off(id);
     let opened = {
         let _busy = Busy::new(ctx);
         tokio::select! {
-            r = prepare(inner, ctx, &run, spec, point.clone()) => r,
+            r = prepare(inner, ctx, &live.run, spec, live.point.clone()) => r,
             _ = ctx.cancel.cancelled() => Err(Stop::cancelled()),
+            _ = cut_off.cancelled() => Err(Stop::error(CUT_OFF)),
             _ = inner.interrupt.cancelled() => Err(Stop::error(INTERRUPTED)),
         }
     };
     // A sandbox created for a run that then failed to open is finished with
     // it. (After a restart it is not in the journal, and cleanup removes it.)
-    let created = ctx.opening.lock().unwrap().remove(&run.id);
+    let created = ctx.opening.lock().unwrap().remove(&id);
     match opened {
         Ok((session, opened)) => {
-            record(inner, ctx, run.id, &opened);
-            let home = match &opened {
-                Step::Opened { sandbox, user, workdir } => Some(Resume {
-                    spec: spec.clone(),
-                    sandbox: sandbox.clone(),
-                    user: user.clone(),
-                    workdir: workdir.clone(),
-                }),
-                _ => None,
-            };
-            Ok(Live {
-                session: Some(session),
-                home,
-                ..live(run)
-            })
+            record(inner, ctx, id, &opened);
+            if let Step::Opened { sandbox, user, workdir } = &opened {
+                live.home = Some(home(sandbox, user, workdir));
+            }
+            live.resume = None;
+            live.session = Some(session);
+            Ok(())
         }
         Err(stop) => {
             if let Some(id) = created {
                 finish_sandbox(ctx, id);
             }
-            record(
-                inner,
-                ctx,
-                run.id,
-                &Step::OpenFailed {
-                    state: stop.state,
-                    reason: stop.reason.clone(),
-                },
-            );
-            Err(Box::new(close_run(inner, ctx, live(run), Err(stop)).await))
+            record_open_failed(inner, ctx, id, &stop);
+            Err(stop)
         }
     }
 }
 
-/// Send one message and wait for the turn to end. A turn that ends in an
-/// error, or a session that dies, fails the run.
+fn record_open_failed(inner: &Inner, ctx: &TaskCtx, run: RunId, stop: &Stop) {
+    let step = Step::OpenFailed {
+        state: stop.state,
+        reason: stop.reason.clone(),
+    };
+    record(inner, ctx, run, &step);
+}
+
+/// Whether a run that was cut off or could not start asks a person whether to
+/// try again. A run an agent spawned returns to that agent instead, and
+/// judges and benchmark trials run without a person.
+fn asks_again(ctx: &TaskCtx, run: &RunView) -> bool {
+    ctx.judge.is_none() && ctx.trial.is_none() && (run.parent.is_none() || run.stage.is_some())
+}
+
+/// Ask a person whether a run stopped by `stop` tries again (ofr's choice: it
+/// never does by itself). Returns the comment that came with "retry", or
+/// `None` when the run ends as `stop` says.
+async fn try_again(
+    inner: &Arc<Inner>,
+    ctx: &Arc<TaskCtx>,
+    live: &mut Live,
+    stop: &Stop,
+) -> Result<Option<String>, Stop> {
+    if stop.last || ctx.cancel.is_cancelled() {
+        return Ok(None);
+    }
+    let id = live.run.id;
+    let asked = ctx.next_step_is(id, |_| true);
+    if !asked {
+        ctx.go_live();
+        // Nothing of the cut-off turn goes on while the person decides.
+        end_spawned(inner, ctx, id).await;
+        if asks_again(ctx, &live.run) {
+            live.cut(inner, ctx).await;
+        }
+    }
+    if !asks_again(ctx, &live.run) {
+        return Ok(None);
+    }
+    let q = QuestionView {
+        id: QuestionId::new(),
+        task: ctx.id,
+        run: id,
+        kind: QuestionKind::Retry,
+        stage: live.run.stage.clone().unwrap_or_default(),
+        gate: None,
+        prompt: stop.reason.clone(),
+        outputs: None,
+        note: None,
+        opened_at: Timestamp::now(),
+        answers: vec![RETRY.into(), STOP.into()],
+        answer: None,
+        choice: None,
+        answered_by: None,
+        answered_at: None,
+    };
+    let answer = ask(inner, ctx, live, vec![q]).await?.remove(0);
+    if answer.choice.as_deref() != Some(RETRY) {
+        return Ok(None);
+    }
+    let text = answer.answer.unwrap_or_default();
+    let comment = text.get(RETRY.len()..).unwrap_or_default().trim();
+    Ok(Some(comment.to_string()))
+}
+
+/// End the runs that the agent of `run` spawned and still waits for, and
+/// those they spawned: the turn that waited is over.
+async fn end_spawned(inner: &Inner, ctx: &TaskCtx, run: RunId) {
+    for (by, cut) in ctx.spawned.lock().unwrap().values() {
+        if *by == run {
+            cut.cancel();
+        }
+    }
+    let running = || -> Vec<RunView> {
+        let all = inner.adapters.store.task(ctx.id).ok().flatten().map(|t| t.runs);
+        let all = all.unwrap_or_default();
+        let mut from = vec![run];
+        let mut found = vec![];
+        while let Some(by) = from.pop() {
+            for r in all.iter().filter(|r| r.parent == Some(by) && r.stage.is_none()) {
+                from.push(r.id);
+                if !r.state.is_final() {
+                    found.push(r.clone());
+                }
+            }
+        }
+        found
+    };
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    // Those this ofrd runs end by themselves; the rest ended with an earlier one.
+    while tokio::time::Instant::now() < deadline {
+        let left = running();
+        let ours = |r: &RunView| ctx.spawned.lock().unwrap().contains_key(&r.id);
+        if !left.iter().any(ours) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    for mut r in running() {
+        r.state = RunState::Error;
+        r.reason = Some(CUT_OFF.into());
+        r.finished_at = Some(Timestamp::now());
+        put_state(inner, ctx, &r);
+    }
+}
+
+/// Send one message and wait for the turn to end. When the turn ends in an
+/// error, its session dies or it is cut off, a person is asked whether to try
+/// again: that is another turn in the same session, or, when the session or
+/// its sandbox is gone, in a new one that starts over. If not, the run fails.
 pub(crate) async fn send(
     inner: &Arc<Inner>,
     ctx: &Arc<TaskCtx>,
     live: &mut Live,
     message: &str,
 ) -> Result<HarnessOutcome, Stop> {
+    let before = live.point.lock().unwrap().clone();
+    let mut again: Option<Again> = None;
+    loop {
+        let stop = match attempt(inner, ctx, live, message, again.as_ref()).await {
+            Ok(outcome) => {
+                live.said.push((message.to_string(), outcome.result.clone()));
+                return Ok(outcome);
+            }
+            Err(stop) => stop,
+        };
+        // A person already said to try again, and there was nothing to resume.
+        if let Some(a) = &mut again
+            && (live.lost || ctx.next_step_is(live.run.id, |s| matches!(s, Step::Opening)))
+        {
+            a.reason = stop.reason;
+            continue;
+        }
+        let Some(comment) = try_again(inner, ctx, live, &stop).await? else {
+            return Err(stop);
+        };
+        // What the agent did through the control server in that turn does not
+        // count: it does it again.
+        *live.point.lock().unwrap() = before.clone();
+        again = Some(Again {
+            reason: stop.reason,
+            comment,
+        });
+    }
+}
+
+/// A person said to try a turn again.
+struct Again {
+    /// Why it stopped.
+    reason: String,
+    /// What the person added, or nothing.
+    comment: String,
+}
+
+impl Again {
+    /// The message for the session that was cut off: it may have taken the
+    /// message already, and done part of the work.
+    fn resumed(&self, message: &str) -> String {
+        format!(
+            "Your last turn stopped before it ended ({}). Your files and what you did are as you left them. \
+             Go on from there: check what is done, and finish the rest. Tools you called to end the turn, such \
+             as `finish_stage`, do not count until you call them again.{}\n\nThe message you were working on:\n\n{message}",
+            self.reason,
+            self.added()
+        )
+    }
+
+    /// The message for a session that starts over, with what was said before.
+    /// `kept` is whether it does in the sandbox the earlier one worked in.
+    fn anew(&self, said: &[(String, Option<String>)], message: &str, kept: bool) -> String {
+        let mut text = match (kept, said.is_empty()) {
+            (false, true) => return format!("{message}{}", self.added()),
+            (false, false) => {
+                "You are picking up work whose earlier session and files are lost: this is a new sandbox."
+            }
+            (true, _) => {
+                "You are picking up work whose earlier session is lost. Its files are still here, so check what \
+                 is done before you go on."
+            }
+        }
+        .to_string();
+        if !said.is_empty() {
+            text.push_str(" This was said so far:\n");
+        }
+        for (message, reply) in said {
+            let reply = reply.as_deref().unwrap_or("(no reply)");
+            text.push_str(&format!("\n--- message ---\n{message}\n--- your reply ---\n{reply}\n"));
+        }
+        text.push_str(&format!("\n--- now ---{}\n{message}", self.added()));
+        text
+    }
+
+    fn added(&self) -> String {
+        match self.comment.as_str() {
+            "" => String::new(),
+            c => format!("\n\nThe person who told you to try again adds:\n{c}"),
+        }
+    }
+}
+
+/// One turn, or its replay. An error it ends with fails it.
+async fn attempt(
+    inner: &Arc<Inner>,
+    ctx: &Arc<TaskCtx>,
+    live: &mut Live,
+    message: &str,
+    again: Option<&Again>,
+) -> Result<HarnessOutcome, Stop> {
+    let mut text = match again {
+        Some(a) => a.resumed(message),
+        None => message.to_string(),
+    };
+    if let Some(a) = again {
+        if ctx.next_step_is(live.run.id, |s| matches!(s, Step::Opening)) {
+            // The journal shows a run that started over. Its message was sent
+            // then, or the turn is still to come, in the sandbox it shows.
+            let before = live.home.as_ref().map(|h| h.sandbox.clone());
+            start_over(inner, ctx, live, false).await?;
+            let kept = before == live.home.as_ref().map(|h| h.sandbox.clone());
+            text = a.anew(&live.said, message, kept);
+        } else if !ctx.next_step_is(live.run.id, |_| true) {
+            ctx.go_live();
+            let kept = match &live.home {
+                Some(home) => inner
+                    .adapters
+                    .runner
+                    .exists(&home.sandbox)
+                    .await
+                    .map_err(|e| Stop::error(format!("could not look for the run's sandbox: {e:#}")))?,
+                None => false,
+            };
+            if !kept || live.lost {
+                start_over(inner, ctx, live, kept).await?;
+                text = a.anew(&live.said, message, kept);
+            }
+        }
+    }
     let ended = if ctx.replaying() {
         match ctx.next_step(live.run.id) {
             None => None,
@@ -2277,7 +2635,11 @@ pub(crate) async fn send(
                         cost_usd,
                     }))
                 }
-                Some(Step::TurnFailed { state, reason }) => Some(Err(Stop { state, reason })),
+                Some(Step::TurnFailed { state, reason }) => Some(Err(Stop {
+                    state,
+                    reason,
+                    last: false,
+                })),
                 // The turn was cut off.
                 None => {
                     let stop = Stop::error(INTERRUPTED);
@@ -2303,12 +2665,19 @@ pub(crate) async fn send(
         Some(r) => r,
         None => {
             record(inner, ctx, live.run.id, &Step::TurnStarted);
+            let cut_off = ctx.cut_off(live.run.id);
             let r = {
                 let _busy = Busy::new(ctx);
+                let id = live.run.id;
                 tokio::select! {
-                    r = turn(inner, ctx, live, message) => r,
+                    r = turn(inner, ctx, live, &text) => r,
                     _ = ctx.cancel.cancelled() => Err(Stop::cancelled()),
+                    _ = cut_off.cancelled() => Err(Stop::error(CUT_OFF)),
                     _ = inner.interrupt.cancelled() => Err(Stop::error(INTERRUPTED)),
+                    silent = silence(inner, ctx, id) => Err(Stop::error(format!(
+                        "no output from the agent for {}, so its turn was stopped",
+                        period(silent)
+                    ))),
                 }
             };
             let step = match &r {
@@ -2333,12 +2702,89 @@ pub(crate) async fn send(
         }
     }?;
     live.run.result = outcome.result.clone();
-    live.run.cost_usd = outcome.cost_usd.or(live.run.cost_usd);
+    if let Some(cost) = outcome.cost_usd {
+        live.cost = Some(live.spent.unwrap_or(0.0) + cost);
+        live.run.cost_usd = live.cost;
+    }
     save_run(inner, ctx, &live.run);
     if outcome.is_error {
-        return Err(Stop::failed("the harness reported an error"));
+        let said = outcome.result.as_deref().map(str::trim).filter(|r| !r.is_empty());
+        return Err(Stop::failed(match said {
+            Some(r) => format!("the harness reported an error: {}", tail(r, 1000)),
+            None => "the harness reported an error".into(),
+        }));
     }
     Ok(outcome)
+}
+
+/// Open a new session for a run whose own is gone: in its sandbox when that is
+/// `kept`, otherwise in a new one.
+async fn start_over(inner: &Arc<Inner>, ctx: &Arc<TaskCtx>, live: &mut Live, kept: bool) -> Result<(), Stop> {
+    let Some(home) = live.home.clone() else {
+        return Err(Stop::failed("the run has no sandbox to start over from"));
+    };
+    // When this fails, the next attempt finds out again what is gone.
+    live.lost = false;
+    if !kept {
+        return open(inner, ctx, live, &home.spec).await;
+    }
+    live.spent = live.cost;
+    live.resume = None;
+    let id = live.run.id;
+    record(inner, ctx, id, &Step::Opening);
+    let session = {
+        let _busy = Busy::new(ctx);
+        tokio::select! {
+            r = attach(inner, ctx, &live.run, home.clone(), live.point.clone(), false) => r,
+            _ = ctx.cancel.cancelled() => Err(Stop::cancelled()),
+            _ = inner.interrupt.cancelled() => Err(Stop::error(INTERRUPTED)),
+        }
+    };
+    match session {
+        Ok(session) => {
+            live.session = Some(session);
+            let opened = Step::Opened {
+                sandbox: home.sandbox,
+                user: home.user,
+                workdir: home.workdir,
+            };
+            record(inner, ctx, id, &opened);
+            Ok(())
+        }
+        Err(stop) => {
+            record_open_failed(inner, ctx, id, &stop);
+            Err(stop)
+        }
+    }
+}
+
+/// Resolves once no agent of the task has written anything for
+/// `turn_silence`, unless `run` waits for one it spawned.
+async fn silence(inner: &Inner, ctx: &TaskCtx, run: RunId) -> std::time::Duration {
+    let Some(limit) = inner.config.turn_silence else {
+        return std::future::pending().await;
+    };
+    let mut since = tokio::time::Instant::now();
+    loop {
+        let at = ctx.idle_at(since, limit);
+        if at > tokio::time::Instant::now() {
+            tokio::time::sleep_until(at).await;
+        } else if ctx.waits_for_spawned(run) {
+            since = tokio::time::Instant::now();
+        } else {
+            return limit;
+        }
+    }
+}
+
+/// A period as a person says it.
+fn period(d: std::time::Duration) -> String {
+    let (n, unit) = match d.as_secs() {
+        s if s >= 3600 && s % 3600 == 0 => (s / 3600, "hour"),
+        s if s >= 60 && s % 60 == 0 => (s / 60, "minute"),
+        s => (s, "second"),
+    };
+    format!("{n} {unit}{}", if n == 1 { "" } else { "s" })
 }
 
 /// One turn in the run's session, resuming the session first after a restart.
@@ -2347,7 +2793,7 @@ async fn turn(inner: &Arc<Inner>, ctx: &Arc<TaskCtx>, live: &mut Live, message: 
     if live.session.is_none()
         && let Some(r) = live.resume.take()
     {
-        live.session = Some(resume(inner, ctx, &live.run, r, live.point.clone()).await?);
+        live.session = Some(attach(inner, ctx, &live.run, r, live.point.clone(), true).await?);
     }
     let Some(session) = live.session.as_mut() else {
         return Err(Stop::failed("the harness session is closed"));
@@ -2355,7 +2801,10 @@ async fn turn(inner: &Arc<Inner>, ctx: &Arc<TaskCtx>, live: &mut Live, message: 
     // Turns the agent took by itself before this one are older than its
     // reply; their activity is already recorded.
     ctx.unprompted.lock().unwrap().retain(|(run, _)| *run != live.run.id);
-    session.send(message).await.map_err(|e| Stop::failed(format!("{e:#}")))
+    session.send(message).await.map_err(|e| {
+        live.lost = e.is::<SessionLost>();
+        Stop::failed(format!("{e:#}"))
+    })
 }
 
 /// End a run's session and set its final state.
@@ -2571,6 +3020,11 @@ pub(crate) async fn ask(
                 note: q.note.clone(),
                 answers: q.answers.clone().into(),
             },
+            None if q.kind == QuestionKind::Retry => ActivityKind::RetryAsked {
+                question: q.id,
+                stage: q.stage.clone(),
+                reason: q.prompt.clone(),
+            },
             None => ActivityKind::DecisionAsked {
                 question: q.id,
                 stage: q.stage.clone(),
@@ -2589,9 +3043,31 @@ pub(crate) async fn ask(
     let since = tokio::time::Instant::now();
     let mut sleep_at = since + inner.config.conversation_sleep;
     let mut slept = false;
+    // Nobody saying whether to try again ends the run after a while.
+    let end = questions.iter().find(|q| q.kind == QuestionKind::Retry).cloned();
+    let end_at = tokio::time::Instant::now()
+        + end.as_ref().map_or(inner.config.conversation_end, |q| {
+            let waited = Timestamp::now().duration_since(q.opened_at).unsigned_abs();
+            inner.config.conversation_end.saturating_sub(waited)
+        });
+    let mut ended = end.is_none();
     let answers = loop {
         tokio::select! {
             r = &mut waiting => break r,
+            _ = tokio::time::sleep_until(end_at), if !ended => {
+                ended = true;
+                if let Some(q) = &end {
+                    let stop = Answer {
+                        answer: String::new(),
+                        choice: Some(STOP.into()),
+                        by: Some(crate::chat::IDLE.into()),
+                    };
+                    // Unless an answer is already on its way.
+                    if let Err(e) = inner.settle(ctx, q, stop, "whether to try again") {
+                        tracing::debug!(task = %ctx.id, error = %e, "the question was answered just before");
+                    }
+                }
+            }
             _ = ctx.cancel.cancelled() => {
                 let mut w = ctx.waiters.lock().unwrap();
                 for q in &questions {
@@ -2852,13 +3328,15 @@ async fn start_identity(
     Ok(())
 }
 
-/// Reattach a run's sandbox after a restart and resume its harness session.
-async fn resume(
+/// Reattach a run's sandbox, as after a restart, and `resume` its harness
+/// session or start a new one there.
+async fn attach(
     inner: &Arc<Inner>,
     ctx: &Arc<TaskCtx>,
     run: &RunView,
     r: Resume,
     point: Arc<Mutex<Point>>,
+    resume: bool,
 ) -> Result<Box<dyn Session>, Stop> {
     let c = creds(inner, ctx, run, &r.spec).await?;
     let network = sandbox_network(inner, ctx, run, &r.spec, &c);
@@ -2870,7 +3348,7 @@ async fn resume(
         .map_err(|e| Stop::error(format!("could not resume the run's sandbox: {e}")))?;
     ctx.journal_sandboxes.lock().unwrap().retain(|id| id != sandbox.id());
     ctx.sandboxes.lock().unwrap().push(sandbox.clone());
-    start_session(inner, ctx, run, &r.spec, c, sandbox, r.user, r.workdir, point, true).await
+    start_session(inner, ctx, run, &r.spec, c, sandbox, r.user, r.workdir, point, resume).await
 }
 
 /// The sandbox, setup commands and harness session of a run, and the journal

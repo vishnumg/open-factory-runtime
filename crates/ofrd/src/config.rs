@@ -118,6 +118,9 @@ pub struct Config {
     pub conversation_sleep_minutes: Option<u64>,
     /// Days a conversation waits for your message before it ends SUCCEEDED. Default: 7.
     pub conversation_end_days: Option<u64>,
+    /// Hours a turn may go without any output before it counts as cut off
+    /// and asks whether to try again. Default: 2; 0 lets it wait forever.
+    pub turn_silence_hours: Option<u64>,
     /// The IPv4 range each run with a networkPolicy takes a /29 subnet
     /// from, skipping subnets already in use. Default: `10.213.0.0/16`.
     pub policy_subnets: Option<String>,
@@ -352,6 +355,7 @@ ingress_listen = "127.0.0.1:8088"
 ingress_url = "https://ofr.example.com"
 conversation_sleep_minutes = 10
 conversation_end_days = 2
+turn_silence_hours = 0
 policy_subnets = "10.99.0.0/20"
 min_free_disk_gb = 0
 
@@ -373,6 +377,7 @@ path = "/{factory}"
             (c.conversation_sleep_minutes, c.conversation_end_days),
             (Some(10), Some(2))
         );
+        assert_eq!(c.turn_silence_hours, Some(0));
         assert_eq!(c.socket(), PathBuf::from("/tmp/ofrd.sock"));
         assert_eq!(c.github_token_secret(), "OFR_CLONE_TOKEN");
         assert_eq!(Config::default().github_token_secret(), "GITHUB_TOKEN");

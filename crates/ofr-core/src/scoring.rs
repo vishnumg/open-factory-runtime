@@ -509,6 +509,12 @@ fn transcript(task: &TaskView, items: &[&Activity]) -> String {
                 "*Gate `{gate}` of `{stage}` opened.*{}\n",
                 note.as_ref().map(|n| format!(" Note: {n}")).unwrap_or_default()
             ),
+            ActivityKind::RetryAsked { reason, .. } => {
+                format!(
+                    "*The work was cut off, and a person was asked whether to try again:* {}\n",
+                    reason.trim()
+                )
+            }
             ActivityKind::DecisionAsked { prompt, .. } => format!("*A person was asked:* {}\n", prompt.trim()),
             ActivityKind::Answered { answer, .. } => format!("*A person answered:* {}\n", answer.trim()),
             ActivityKind::UserMessage { text, .. } => format!("**Person:** {}\n", text.trim()),

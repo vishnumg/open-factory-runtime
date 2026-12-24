@@ -26,6 +26,27 @@ Every run is one agent session in its own sandbox. A run has one of seven states
 A task's state is its root run's state, shown as `BLOCKED` while any of its runs
 waits for a person, together with its blueprint position.
 
+## Tasks through the API
+
+A program such as a web UI starts and finds tasks through the `/v1` API:
+
+- `POST /v1/factories/{f}/check` with `{"worker" or "stage", "repos": [{"owner",
+  "name"}]}` lists the secrets such a task would miss, before it starts. `ready` is
+  false while one its own runs need is missing. A secret only a worker it may spawn
+  reads, and the token that clones private repositories, are listed with
+  `required: false`. Any one of a harness login's `names` is enough.
+- `POST /v1/factories/{f}/tasks` with the same fields, a `prompt` and optional
+  `labels` (names and values of the caller's own) starts it. With an
+  `Idempotency-Key` header, sending the request again returns the task the first one
+  started, and the same key with another request is refused with 409.
+- `GET /v1/tasks?label=name=value&repo=owner/name` finds tasks. `label=name` takes
+  any value, `label` may be repeated, and repositories match in any letter case.
+
+A task shows its `labels`, its `repos` (also when a schedule, a GitHub event or
+Slack started it), what it has cost so far (`costUsd`, judging included) and the Git
+commit of the factory it runs (`factoryCommit`). The commit is absent when the
+factory's directory is in no Git checkout, or its files differ from the commit.
+
 ## What a run needs
 
 - **Docker** on the host running `ofrd`.

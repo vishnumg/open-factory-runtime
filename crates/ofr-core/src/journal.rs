@@ -144,6 +144,37 @@ pub(crate) const FACTORY_ENTRIES: &[&str] = &[
     "benchmarks",
 ];
 
+/// The Git commit the factory at `root` is at: its checkout's HEAD, if the
+/// factory's own files are as that commit has them. ofr only reads Git here;
+/// without Git, or in no checkout, there is no commit to show.
+pub(crate) async fn commit_of(root: &Path) -> Option<String> {
+    let git = async |args: &[&str]| {
+        let out = tokio::process::Command::new("git")
+            // Reading must take no lock and start no file monitor.
+            .args(["--no-optional-locks", "-c", "core.fsmonitor=false", "-C"])
+            .arg(root)
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .output()
+            .await
+            .ok()?;
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+    };
+    let read = async {
+        let head = git(&["rev-parse", "--verify", "HEAD"]).await?;
+        let mut status = vec!["status", "--porcelain", "--ignored", "--untracked-files=all", "--"];
+        status.extend(FACTORY_ENTRIES);
+        git(&status).await?.is_empty().then_some(head)
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(10), read)
+        .await
+        .ok()
+        .flatten()
+}
+
 /// Copy a factory tree's entries (§2) from `from` to `to`. Symlinks are not
 /// followed (§2: "Symlinks SHOULD NOT be followed").
 pub(crate) fn copy_factory(from: &Path, to: &Path) -> std::io::Result<()> {

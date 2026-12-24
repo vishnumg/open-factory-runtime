@@ -136,6 +136,21 @@ provider identity federation used by worker runs"); these choices follow Warp:
   each task name its project; the forge's token bounds what a run can reach. A
   repository on a forge `codeForges` does not list is refused.
 
+- **A task's `repos`** are those requested at launch or by its automation, then the
+  repository its GitHub event came from, then those its root run checks out anyway.
+  The event's repository is only shown: `requiredRepos` still decides what is cloned.
+
+## Submitting tasks
+
+The spec has manual triggers with a target and a prompt (§5.4) and says nothing of
+how a caller keeps track of them. In ofr:
+
+- `labels` on a submission are the caller's own. ofr keeps and returns them, filters
+  by them, and never shows them to an agent.
+- An `Idempotency-Key` belongs to one factory and is kept as long as its task.
+- `factoryCommit` is read from Git when the factory is loaded, only if the factory's
+  own files are exactly as that commit has them. ofr changes nothing in Git.
+
 ## Blueprints
 
 Following [Warp's blueprint documentation](https://docs.warp.dev/factories/blueprints/)

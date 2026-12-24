@@ -144,3 +144,13 @@ fn ofrd_hanging_up_is_exit_2() {
     assert!(stderr.contains("error:"), "{stderr}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn a_label_needs_a_name_and_a_value() {
+    for bad in ["project", "=web"] {
+        let o = ofr(&["run", "do it", "--label", bad]);
+        assert_eq!(o.status.code(), Some(2));
+        let stderr = String::from_utf8_lossy(&o.stderr);
+        assert!(stderr.contains("write NAME=VALUE"), "{stderr}");
+    }
+}

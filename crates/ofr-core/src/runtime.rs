@@ -1,6 +1,6 @@
 //! The Runtime: factories, manual triggers, tasks, runs and the activity stream.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write as _;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -13,7 +13,7 @@ use ofr_ofs::RunSpec;
 use ofr_ofs::model::{AuthSource, InstanceShape, LinuxPlatform, Os, Platform, RunnerFile};
 use ofr_types::{
     ACTIVITY_SCHEMA, Activity, ActivityKind, Answer, EndTask, FactoryView, QuestionId, QuestionKind, QuestionView,
-    RunId, RunState, RunView, SendMessage, SubmitTask, TaskId, TaskView,
+    RepoRequest, RunId, RunState, RunView, SendMessage, SubmitTask, TaskId, TaskView,
 };
 use serde_json::{Map, Value};
 use tokio::sync::broadcast;
@@ -314,6 +314,9 @@ pub(crate) struct Start {
     pub trigger: Option<ofr_types::TriggerView>,
     pub payload: Option<Value>,
     pub trial: Option<crate::benchmarks::Trial>,
+    pub labels: BTreeMap<String, String>,
+    /// The submission this task answers: its `Idempotency-Key` and what was asked for.
+    pub submission: Option<(String, String)>,
 }
 
 pub(crate) struct Inner {
@@ -345,6 +348,8 @@ pub(crate) struct Inner {
     interrupt: CancellationToken,
     /// Serializes making factory copies with removing unused ones.
     copies: Mutex<()>,
+    /// Serializes submissions that carry a key, so two at once start one task.
+    submissions: Mutex<()>,
     /// Serializes changes to factories' files.
     pub(crate) changes: tokio::sync::Mutex<()>,
     /// Set once restart recovery has picked up every task, so the copies
@@ -463,6 +468,7 @@ impl Runtime {
             shutdown,
             interrupt: CancellationToken::new(),
             copies: Mutex::new(()),
+            submissions: Mutex::new(()),
             changes: tokio::sync::Mutex::new(()),
             recovered: Default::default(),
             me: me.clone(),
@@ -562,6 +568,7 @@ impl Runtime {
     ) -> Result<FactoryView, RuntimeError> {
         let root = std::path::absolute(path).map_err(|e| RuntimeError::Invalid(format!("{path}: {e}")))?;
         let (_, triggers) = self.check(&root, &root, strict).await?;
+        let commit = crate::journal::commit_of(&root).await;
         // Tasks run from a copy of the factory as it was added, so an edit on
         // disk reaches only tasks started after the factory is added again,
         // and a task ofrd recovers after a restart runs the factory it started with.
@@ -605,7 +612,10 @@ impl Runtime {
         let added_at = added_at
             .or_else(|| factories.get(&manifest.name).map(|f| f.view.added_at))
             .unwrap_or_else(Timestamp::now);
-        let view = view_of(&factory, root_str, added_at);
+        let view = FactoryView {
+            commit,
+            ..view_of(&factory, root_str, added_at)
+        };
         self.inner.adapters.store.put_factory(&view)?;
         let mut loaded = LoadedFactory::new(view.clone(), factory);
         loaded.triggers = triggers;
@@ -693,23 +703,39 @@ impl Runtime {
     }
 
     /// A manual trigger (§5.4): a target and a prompt start a task.
-    pub fn submit(&self, factory: &str, request: SubmitTask) -> Result<TaskView, RuntimeError> {
+    ///
+    /// With a `key`, a request sent again returns the task the first one
+    /// started, and the key with another request is a conflict.
+    pub fn submit(&self, factory: &str, request: SubmitTask, key: Option<&str>) -> Result<TaskView, RuntimeError> {
         let loaded = self.loaded(factory)?;
-        let f = &loaded.factory;
         if request.prompt.trim().is_empty() {
             return Err(RuntimeError::Invalid("the prompt is empty".into()));
         }
-        // Repositories requested at launch (§5.1): declared ones, or any on one of
-        // the factory's codeForges.
-        let mut launch_repos = Vec::new();
-        for r in &request.repos {
-            let repo = f
-                .launch_repo(&r.owner, &r.name, r.code_forge.as_deref())
-                .map_err(RuntimeError::Invalid)?;
-            if !launch_repos.contains(&repo) {
-                launch_repos.push(repo);
+        check_labels(&request.labels).map_err(RuntimeError::Invalid)?;
+        let _submitting;
+        let submission = match key {
+            None => None,
+            Some(k) => {
+                if k.is_empty() || k.len() > MAX_KEY {
+                    return Err(RuntimeError::Invalid(format!(
+                        "an Idempotency-Key is 1 to {MAX_KEY} characters"
+                    )));
+                }
+                let asked = serde_json::to_string(&request).map_err(anyhow::Error::from)?;
+                _submitting = self.inner.submissions.lock().unwrap();
+                if let Some((task, before)) = self.inner.adapters.store.submission(factory, k)? {
+                    if before != asked {
+                        return Err(RuntimeError::Conflict(format!(
+                            "the Idempotency-Key `{k}` already started task {} with another request",
+                            task.short()
+                        )));
+                    }
+                    return self.task(&task.to_string());
+                }
+                Some((k.to_string(), asked))
             }
-        }
+        };
+        let launch_repos = launch_repos(&loaded.factory, &request.repos)?;
         self.start_task(
             &loaded,
             Start {
@@ -720,6 +746,8 @@ impl Runtime {
                 trigger: None,
                 payload: None,
                 trial: None,
+                labels: request.labels,
+                submission,
             },
         )
     }
@@ -744,8 +772,15 @@ impl Runtime {
             questions: vec![],
             trigger: request.trigger.clone(),
             trial: request.trial.as_ref().map(|t| t.r.clone()),
+            labels: request.labels.clone(),
+            repos: repos_of(loaded, &worker, &request),
+            factory_commit: loaded.view.commit.clone(),
+            cost_usd: None,
         };
         let store = &self.inner.adapters.store;
+        if let Some((key, asked)) = &request.submission {
+            store.put_submission(&task.factory, key, task_id, asked)?;
+        }
         store.put_task(&task)?;
         store.put_run(&root)?;
         let recovery = Recovery {
@@ -1218,7 +1253,7 @@ impl Runtime {
 }
 
 /// The root run's worker and where a blueprint is entered, for a target (§5.4).
-fn plan(
+pub(crate) fn plan(
     loaded: &LoadedFactory,
     target: &ofr_types::Target,
     prompt: &str,
@@ -1473,6 +1508,83 @@ fn end_unrecoverable(inner: &Arc<Inner>, id: TaskId, why: &str) {
 }
 
 /// How ofrd shows a factory.
+/// The longest `Idempotency-Key` ofr keeps.
+const MAX_KEY: usize = 200;
+
+/// The caller's labels are kept with the task, so they stay small. A name
+/// holds no `=`, which ends it in `GET /v1/tasks?label=name=value`.
+fn check_labels(labels: &BTreeMap<String, String>) -> Result<(), String> {
+    const COUNT: usize = 32;
+    const NAME: usize = 64;
+    const VALUE: usize = 512;
+    if labels.len() > COUNT {
+        return Err(format!("a task takes at most {COUNT} labels, not {}", labels.len()));
+    }
+    for (k, v) in labels {
+        if k.trim().is_empty() || k.len() > NAME || k.contains('=') {
+            return Err(format!(
+                "`{k}` is not a label name: use 1 to {NAME} characters without `=`"
+            ));
+        }
+        if v.len() > VALUE {
+            return Err(format!("the label `{k}` is longer than {VALUE} characters"));
+        }
+    }
+    Ok(())
+}
+
+/// Repositories requested at launch (§5.1): declared ones, or any on one of
+/// the factory's codeForges.
+pub(crate) fn launch_repos(
+    f: &ofr_ofs::Factory,
+    requested: &[RepoRequest],
+) -> Result<Vec<ofr_ofs::ResolvedRepo>, RuntimeError> {
+    let mut out = Vec::new();
+    for r in requested {
+        let repo = f
+            .launch_repo(&r.owner, &r.name, r.code_forge.as_deref())
+            .map_err(RuntimeError::Invalid)?;
+        if !out.contains(&repo) {
+            out.push(repo);
+        }
+    }
+    Ok(out)
+}
+
+/// The repositories a new task works on, for `TaskView::repos`.
+fn repos_of(loaded: &LoadedFactory, worker: &str, start: &Start) -> Vec<RepoRequest> {
+    let resolved = |r: &ofr_ofs::ResolvedRepo| RepoRequest {
+        owner: r.owner.clone(),
+        name: r.name.clone(),
+        code_forge: Some(r.code_forge.clone().unwrap_or_else(|| DEFAULT_FORGE.into())),
+    };
+    let from_event = start
+        .trigger
+        .as_ref()
+        .filter(|t| t.provider.as_deref() == Some("github"))
+        .and(start.payload.as_ref())
+        .and_then(|p| p["repository"]["full_name"].as_str())
+        .and_then(|n| format!("github:{n}").parse().ok());
+    let own = match &start.root_spec {
+        Some(s) => s.repositories.clone(),
+        None => loaded.factory.worker_run_spec(worker).repositories,
+    };
+    let mut out: Vec<RepoRequest> = vec![];
+    for r in start
+        .launch_repos
+        .iter()
+        .map(resolved)
+        .chain(from_event)
+        .chain(own.iter().map(resolved))
+    {
+        let shown = |x: &RepoRequest| x.to_string().to_ascii_lowercase();
+        if !out.iter().any(|x| shown(x) == shown(&r)) {
+            out.push(r);
+        }
+    }
+    out
+}
+
 fn view_of(factory: &ofr_ofs::Factory, path: String, added_at: Timestamp) -> FactoryView {
     let manifest = factory.manifest();
     FactoryView {
@@ -1483,6 +1595,7 @@ fn view_of(factory: &ofr_ofs::Factory, path: String, added_at: Timestamp) -> Fac
         foreman: factory.foreman().map(|w| w.name.clone()).unwrap_or_default(),
         has_blueprint: manifest.blueprint.is_some(),
         added_at,
+        commit: None,
     }
 }
 

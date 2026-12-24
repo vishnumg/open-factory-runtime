@@ -15,8 +15,8 @@ use futures::Stream;
 use ofr_ofs::RunSpec;
 use ofr_ofs::model::{InstanceShape, RunnerFile};
 use ofr_types::{
-    Activity, ActivityKind, BenchmarkRunId, DeliveryView, FactoryView, QuestionView, RunId, RunState, RunView,
-    ScoreView, SecretSource, SendMessage, TaskId, TaskView,
+    Activity, ActivityKind, BenchmarkRunId, DeliveryView, FactoryView, QuestionView, RepoRequest, RunId, RunState,
+    RunView, ScoreView, SecretSource, SendMessage, TaskId, TaskView,
 };
 use serde_json::{Map, Value};
 use tokio::io::AsyncWrite;
@@ -42,6 +42,11 @@ pub trait Store: Send + Sync {
     fn task_ids_with_prefix(&self, prefix: &str) -> anyhow::Result<Vec<TaskId>>;
     /// Tasks that match `filter`, newest first.
     fn tasks(&self, filter: &TaskFilter) -> anyhow::Result<Vec<TaskView>>;
+    /// Remember that `task` answers the submission `key` to `factory`, before
+    /// the task's own row is written. `request` is what was asked for.
+    fn put_submission(&self, factory: &str, key: &str, task: TaskId, request: &str) -> anyhow::Result<()>;
+    /// The task that answers a submission, if it has a row, and what was asked for.
+    fn submission(&self, factory: &str, key: &str) -> anyhow::Result<Option<(TaskId, String)>>;
     /// Record an activity item, giving it the next sequence number.
     fn append_activity(&self, activity: &mut Activity) -> anyhow::Result<()>;
     /// Recorded activity after `after`, oldest first.
@@ -128,6 +133,11 @@ pub struct TaskFilter {
     /// Only tasks created before this one, for paging.
     pub before: Option<TaskId>,
     pub limit: usize,
+    /// Only tasks with every one of these labels; without a value, any value.
+    pub labels: Vec<(String, Option<String>)>,
+    /// Only tasks that work on this repository, in any letter case. Without a
+    /// `code_forge`, on any forge.
+    pub repo: Option<RepoRequest>,
 }
 
 impl Default for TaskFilter {
@@ -137,6 +147,8 @@ impl Default for TaskFilter {
             states: vec![],
             before: None,
             limit: 50,
+            labels: vec![],
+            repo: None,
         }
     }
 }

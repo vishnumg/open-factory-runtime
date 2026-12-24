@@ -12,6 +12,10 @@ publish = false
 name = "stub-claude"
 path = "src/bin/stub-claude.rs"
 
+[[bin]]
+name = "stub-agent"
+path = "src/bin/stub-agent.rs"
+
 [dependencies]
 bytes.workspace = true
 http-body-util.workspace = true
@@ -30,7 +34,13 @@ ofr-integration-slack.workspace = true
 futures.workspace = true
 ofr-client.workspace = true
 ofr-core.workspace = true
+ofr-harness-acp.workspace = true
 ofr-harness-claude-cli.workspace = true
+ofr-harness-codex.workspace = true
+ofr-harness-gemini.workspace = true
+ofr-harness-kit.workspace = true
+ofr-harness-pi.workspace = true
+ofr-harness-uhp.workspace = true
 ofr-runner-docker.workspace = true
 ofr-secrets-env.workspace = true
 ofr-store-sqlite.workspace = true

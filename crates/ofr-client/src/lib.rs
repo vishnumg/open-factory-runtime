@@ -619,6 +619,21 @@ impl Client {
         .await
     }
 
+    /// `POST /v1/tasks/{id}/questions/{question}`: a person answers a question by its id.
+    pub async fn answer_question(
+        &self,
+        task: &str,
+        question: ofr_types::QuestionId,
+        answer: &Answer,
+    ) -> Result<QuestionView> {
+        self.call(
+            Method::POST,
+            &format!("/v1/tasks/{}/questions/{question}", encode(task)),
+            Self::json(answer),
+        )
+        .await
+    }
+
     /// `POST /v1/tasks/{id}/stages/{stage}/decision`: a person answers a run's
     /// question when no edge's condition held.
     pub async fn answer_decision(&self, task: &str, stage: &str, answer: &Answer) -> Result<QuestionView> {

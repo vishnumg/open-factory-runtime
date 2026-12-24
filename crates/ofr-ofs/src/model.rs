@@ -584,4 +584,25 @@ pub struct Gate {
     pub when: Option<String>,
     pub prompt: String,
     pub outputs: String,
+    /// ofr's extension: the answers a person chooses from. See [`Gate::answers`].
+    #[serde(default, rename = "x-answers", skip_serializing_if = "Option::is_none")]
+    pub x_answers: Option<serde_json::Value>,
+}
+
+impl Gate {
+    /// The answers `x-answers` names, or why it names none.
+    pub fn answers(&self) -> Result<Vec<String>, &'static str> {
+        const SHAPE: &str = "must be a list of different, non-empty texts, such as [approved, changes]";
+        let Some(v) = &self.x_answers else { return Ok(vec![]) };
+        let list = v.as_array().filter(|l| !l.is_empty()).ok_or(SHAPE)?;
+        let mut out: Vec<String> = vec![];
+        for a in list {
+            let a = a.as_str().map(str::trim).filter(|a| !a.is_empty()).ok_or(SHAPE)?;
+            if out.iter().any(|o| o.to_lowercase() == a.to_lowercase()) {
+                return Err(SHAPE);
+            }
+            out.push(a.to_string());
+        }
+        Ok(out)
+    }
 }

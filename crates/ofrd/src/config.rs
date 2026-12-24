@@ -4,6 +4,7 @@
 //! keys are rejected, and secret values never go in this file: secrets come
 //! from ofrd's environment.
 
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
@@ -56,6 +57,57 @@ pub struct InfisicalStore {
     pub path: Option<String>,
 }
 
+/// `[acp.<type>]`: an agent that speaks the Agent Client Protocol, which
+/// factories use as `harness: {type: <type>}`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AcpAgent {
+    /// The command that starts the agent in the sandbox, such as `["goose", "acp"]`.
+    pub command: Vec<String>,
+    /// Host paths mounted read-only at the same path in the sandbox. Default:
+    /// none, for an agent in the runner's image.
+    #[serde(default)]
+    pub mounts: Vec<PathBuf>,
+    /// The secrets, by name, the agent logs in with. The first is the variable
+    /// that takes the value of a harness's `auth` secret.
+    #[serde(default)]
+    pub login_secrets: Vec<String>,
+    /// The hosts the agent connects to: a run with a networkPolicy may always
+    /// reach them.
+    #[serde(default)]
+    pub hosts: Vec<String>,
+    /// The agent's other settings. Not for secrets.
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    /// The ACP authentication method to use, for an agent that asks for one.
+    pub auth_method: Option<String>,
+}
+
+/// `[uhp.<type>]`: a server that speaks the Unified Harness Protocol, which
+/// factories use as `harness: {type: <type>}`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UhpServer {
+    /// The command that starts the server in the sandbox.
+    pub command: Vec<String>,
+    /// The port the server listens on, in the sandbox.
+    pub port: u16,
+    /// The UHP base to configure each run's harness on, such as `hermes`.
+    /// Default: the one harness the server has.
+    pub base: Option<String>,
+    /// The variable the server reads its API key from. ofr makes up a key for each run.
+    pub token_env: Option<String>,
+    /// As for `[acp.<type>]`.
+    #[serde(default)]
+    pub mounts: Vec<PathBuf>,
+    #[serde(default)]
+    pub login_secrets: Vec<String>,
+    #[serde(default)]
+    pub hosts: Vec<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+}
+
 /// `[langfuse]`: export traces to a Langfuse instance. The keys come from
 /// ofrd's environment under Langfuse's own names: `LANGFUSE_SECRET_KEY`, and
 /// `LANGFUSE_PUBLIC_KEY` for an instance that predates Langfuse v4.
@@ -80,6 +132,20 @@ pub struct Config {
     pub data_dir: Option<PathBuf>,
     /// The claude binary mounted into sandboxes. Default: `claude` on PATH.
     pub claude_path: Option<PathBuf>,
+    /// The codex mounted into sandboxes. Default: `codex` on PATH, if any.
+    pub codex_path: Option<PathBuf>,
+    /// The Gemini CLI mounted into sandboxes. Default: `gemini` on PATH, if any.
+    pub gemini_path: Option<PathBuf>,
+    /// The pi mounted into sandboxes. Default: `pi` on PATH, if any.
+    pub pi_path: Option<PathBuf>,
+    /// The Node.js mounted with agents that need it. Default: `node` on PATH.
+    pub node_path: Option<PathBuf>,
+    /// Other agents, by harness type, through the Agent Client Protocol.
+    #[serde(default)]
+    pub acp: BTreeMap<String, AcpAgent>,
+    /// Other agents, by harness type, through the Unified Harness Protocol.
+    #[serde(default)]
+    pub uhp: BTreeMap<String, UhpServer>,
     /// The image for a run whose run spec names no runner. Default: `ubuntu:24.04`.
     pub default_image: Option<String>,
     /// The shape for a runner without `instanceShape`. Default: 2 vCPUs, 4 GB.
@@ -189,6 +255,7 @@ impl Config {
         }
         config.check_api()?;
         config.check_secrets()?;
+        config.check_agents()?;
         if let Some(l) = &config.langfuse {
             if !(l.url.starts_with("https://") || l.url.starts_with("http://")) {
                 return Err(anyhow!("langfuse.url must start with https:// or http://"));
@@ -254,6 +321,48 @@ impl Config {
         Ok(())
     }
 
+    /// A configured agent cannot take the name of one ofr supports itself, and
+    /// its paths and hosts must be usable as they are.
+    fn check_agents(&self) -> anyhow::Result<()> {
+        let acp = self
+            .acp
+            .iter()
+            .map(|(k, a)| ("acp", k, &a.command, &a.mounts, &a.hosts));
+        let uhp = self
+            .uhp
+            .iter()
+            .map(|(k, a)| ("uhp", k, &a.command, &a.mounts, &a.hosts));
+        for (table, kind, command, mounts, hosts) in acp.chain(uhp) {
+            if ofr_ofs::KNOWN_HARNESSES.contains(&kind.as_str()) {
+                return Err(anyhow!(
+                    "[{table}.{kind}]: `{kind}` is a harness type the spec names; give the agent another name, such as {kind}-{table}"
+                ));
+            }
+            if table == "uhp" && self.acp.contains_key(kind) {
+                return Err(anyhow!(
+                    "[uhp.{kind}]: there is an [acp.{kind}] too; harness types are unique"
+                ));
+            }
+            if command.is_empty() {
+                return Err(anyhow!("[{table}.{kind}]: command is empty"));
+            }
+            for m in mounts {
+                if !m.is_absolute() || !m.exists() {
+                    return Err(anyhow!(
+                        "[{table}.{kind}]: the mount {} must be an existing absolute path",
+                        m.display()
+                    ));
+                }
+            }
+            if let Some(h) = hosts.iter().find(|h| h.contains(['/', ':', '*'])) {
+                return Err(anyhow!(
+                    "[{table}.{kind}]: the host `{h}` must be a host name alone, such as api.example.com"
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn check_secrets(&self) -> anyhow::Result<()> {
         let Some(i) = self.secrets.as_ref().and_then(|s| s.infisical.as_ref()) else {
             return Ok(());
@@ -310,6 +419,33 @@ mod tests {
     fn rejects_unknown_keys() {
         let err = Config::parse("socket = \"/tmp/x.sock\"\nvalues = {}\n").unwrap_err();
         assert!(format!("{err:#}").contains("unknown field `values`"), "{err:#}");
+    }
+
+    #[test]
+    fn configured_agents_are_checked() {
+        let c = Config::parse(
+            r#"
+[acp.goose]
+command = ["goose", "acp"]
+login_secrets = ["OPENAI_API_KEY"]
+hosts = ["api.openai.com"]
+env = { GOOSE_PROVIDER = "openai" }
+
+[uhp.hermes]
+command = ["uhp-server"]
+port = 8787
+base = "hermes"
+"#,
+        )
+        .unwrap();
+        assert_eq!(c.acp["goose"].env["GOOSE_PROVIDER"], "openai");
+        assert_eq!(c.uhp["hermes"].port, 8787);
+        let err = |t: &str| format!("{:#}", Config::parse(t).unwrap_err());
+        assert!(err("[acp.codex]\ncommand = [\"x\"]").contains("names; give the agent another name"));
+        assert!(err("[acp.x]\ncommand = []").contains("command is empty"));
+        assert!(err("[acp.x]\ncommand = [\"x\"]\nmounts = [\"relative\"]").contains("existing absolute path"));
+        assert!(err("[acp.x]\ncommand = [\"x\"]\nhosts = [\"https://a.b\"]").contains("host name alone"));
+        assert!(err("[acp.x]\ncommand = [\"x\"]\n[uhp.x]\ncommand = [\"x\"]\nport = 1").contains("types are unique"));
     }
 
     #[test]

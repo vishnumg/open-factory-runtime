@@ -916,9 +916,6 @@ impl Runtime {
     ) -> Result<QuestionView, RuntimeError> {
         let id = self.resolve_task(id)?;
         let task = self.task(&id.to_string())?;
-        if answer.answer.trim().is_empty() {
-            return Err(RuntimeError::Invalid("the answer is empty".into()));
-        }
         let what = match gate {
             Some(g) => format!("gate `{g}` of stage `{stage}`"),
             None => format!("a question at stage `{stage}`"),
@@ -950,6 +947,33 @@ impl Runtime {
                 id.short()
             )));
         };
+        self.settle(id, q, answer, &what)
+    }
+
+    /// A person answers one of a task's questions by its id.
+    pub fn answer_question(&self, id: &str, question: &str, answer: Answer) -> Result<QuestionView, RuntimeError> {
+        let id = self.resolve_task(id)?;
+        let task = self.task(&id.to_string())?;
+        let what = format!("the question {question}");
+        let q = task
+            .questions
+            .iter()
+            .find(|q| q.id.to_string() == question)
+            .ok_or_else(|| RuntimeError::NotFound(format!("task {} has no question {question}", id.short())))?;
+        if q.kind == QuestionKind::Reply {
+            return Err(RuntimeError::Invalid(
+                "it is your turn in a conversation: send a message, or end the task".into(),
+            ));
+        }
+        if !q.is_open() {
+            return Err(RuntimeError::Conflict(format!("{what} is already answered")));
+        }
+        self.settle(id, q.clone(), answer, &what)
+    }
+
+    /// Record a person's answer to the open question `q` and let its run go on.
+    fn settle(&self, id: TaskId, q: QuestionView, answer: Answer, what: &str) -> Result<QuestionView, RuntimeError> {
+        let (choice, text) = chosen(&q, &answer).map_err(RuntimeError::Invalid)?;
         let ctx = self.inner.tasks.lock().unwrap().get(&id).cloned();
         let waiter = ctx.as_ref().and_then(|c| c.waiters.lock().unwrap().remove(&q.id));
         let (Some(ctx), Some(waiter)) = (ctx, waiter) else {
@@ -959,7 +983,8 @@ impl Runtime {
             )));
         };
         let mut answered = q.clone();
-        answered.answer = Some(answer.answer.trim().to_string());
+        answered.answer = Some(text);
+        answered.choice = choice;
         answered.answered_by = answer.by.filter(|b| !b.trim().is_empty());
         answered.answered_at = Some(Timestamp::now());
         // A failed save leaves the question waiting, not dropped.
@@ -977,6 +1002,7 @@ impl Runtime {
                 stage: q.stage.clone(),
                 gate: q.gate.clone(),
                 answer: q.answer.clone().unwrap_or_default(),
+                choice: q.choice.clone(),
                 by: q.answered_by.clone(),
             },
         );
@@ -1508,6 +1534,28 @@ fn end_unrecoverable(inner: &Arc<Inner>, id: TaskId, why: &str) {
 }
 
 /// How ofrd shows a factory.
+/// Which of a question's answers a person chose, and the answer as the agent
+/// reads it. Text that is one of the answers, such as a reply in Slack, chooses it.
+fn chosen(q: &QuestionView, answer: &Answer) -> Result<(Option<String>, String), String> {
+    let text = answer.answer.trim();
+    let named = |c: &str| q.answers.iter().find(|a| a.to_lowercase() == c.trim().to_lowercase());
+    match &answer.choice {
+        Some(c) => {
+            let choice = named(c).ok_or_else(|| match q.answers.as_slice() {
+                [] => "this question takes free text, not a choice".to_string(),
+                list => format!("`{c}` is not one of the answers: {}", list.join(", ")),
+            })?;
+            let full = match text {
+                "" => choice.clone(),
+                comment => format!("{choice}\n\n{comment}"),
+            };
+            Ok((Some(choice.clone()), full))
+        }
+        None if text.is_empty() => Err("the answer is empty".into()),
+        None => Ok((named(text).cloned(), text.to_string())),
+    }
+}
+
 /// The longest `Idempotency-Key` ofr keeps.
 const MAX_KEY: usize = 200;
 
@@ -2537,6 +2585,7 @@ pub(crate) async fn ask(
                 prompt: q.prompt.clone(),
                 outputs: q.outputs.clone().unwrap_or_default(),
                 note: q.note.clone(),
+                answers: q.answers.clone().into(),
             },
             None => ActivityKind::DecisionAsked {
                 question: q.id,
@@ -2657,10 +2706,14 @@ async fn creds(inner: &Arc<Inner>, ctx: &Arc<TaskCtx>, run: &RunView, spec: &Run
         }
         _ => {
             let mut login: Vec<(String, String)> = vec![];
-            for n in harness.login_secrets().iter().chain(harness.login_settings()) {
-                let value = a.secrets.get(factory, n).await.map_err(|e| unreadable(n, e))?;
+            for n in harness
+                .login_secrets(&spec.harness)
+                .into_iter()
+                .chain(harness.login_settings())
+            {
+                let value = a.secrets.get(factory, &n).await.map_err(|e| unreadable(&n, e))?;
                 if let Some(v) = value {
-                    login.push((n.to_string(), v));
+                    login.push((n, v));
                 }
             }
             ctx.secret_values
@@ -2706,7 +2759,7 @@ fn sandbox_network(inner: &Arc<Inner>, ctx: &Arc<TaskCtx>, run: &RunView, spec: 
             host_services,
         };
     };
-    let mut platform = c.harness.hosts(&c.auth);
+    let mut platform = c.harness.hosts(&spec.harness, &c.auth);
     if let Some(p) = &spec.cloud_providers {
         platform.extend(crate::identity::run_identity(p, &run.id.short()).hosts);
     }

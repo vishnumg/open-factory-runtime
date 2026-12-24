@@ -60,6 +60,7 @@ pub fn router(rt: Runtime, system: SystemView) -> Router {
         .route("/v1/slack", get(slack))
         .route("/v1/tasks", get(tasks))
         .route("/v1/tasks/{id}", get(task).delete(cancel))
+        .route("/v1/tasks/{id}/questions/{question}", post(answer_question))
         .route("/v1/tasks/{id}/gates/{stage}/{gate}", post(answer_gate))
         .route("/v1/tasks/{id}/stages/{stage}/decision", post(answer_decision))
         .route("/v1/tasks/{id}/messages", post(send_message))
@@ -386,6 +387,14 @@ async fn task(State(rt): State<Runtime>, Path(id): Path<String>) -> ApiResult<of
 
 async fn cancel(State(rt): State<Runtime>, Path(id): Path<String>) -> ApiResult<ofr_types::TaskView> {
     Ok(Json(rt.cancel(&id)?))
+}
+
+async fn answer_question(
+    State(rt): State<Runtime>,
+    Path((id, question)): Path<(String, String)>,
+    Json(body): Json<Answer>,
+) -> ApiResult<QuestionView> {
+    Ok(Json(rt.answer_question(&id, &question, body)?))
 }
 
 async fn answer_gate(

@@ -50,13 +50,14 @@ factory's directory is in no Git checkout, or its files differ from the commit.
 ## What a run needs
 
 - **Docker** on the host running `ofrd`.
-- **The `claude` binary.** It is mounted read-only into the sandbox, so the image
-  needs no installation. Set `claude_path` in [ofrd.toml](ofrd.md) if it is not
-  on `PATH`.
-- **Claude credentials** where `ofrd` reads secrets (its environment, or Infisical): `CLAUDE_CODE_OAUTH_TOKEN`
-  (created with `claude setup-token`) or `ANTHROPIC_API_KEY`, unless the
-  harness's `auth` names a secret.
-  Your own `~/.claude` login is never copied into a sandbox.
+- **The harness's agent**, by default the `claude` binary. It is mounted read-only
+  into the sandbox, so the image needs no installation. Set its path in
+  [ofrd.toml](ofrd.md#harnesses) if it is not on `PATH`.
+- **The agent's credentials** where `ofrd` reads secrets (its environment, or Infisical), unless
+  the harness's `auth` names a secret. For Claude: `CLAUDE_CODE_OAUTH_TOKEN`
+  (created with `claude setup-token`) or `ANTHROPIC_API_KEY`. For other agents,
+  see [Harnesses](harnesses.md). Your own login, such as `~/.claude`, is never
+  copied into a sandbox.
 - **Secrets** the factory declares, read by name from `ofrd`'s environment or
   from Infisical ([Secrets](ofrd.md#secrets)).
 - **git** in the runner image, when the run spec lists repositories.
@@ -130,6 +131,22 @@ ofr answer 3f9c0a1b2d4e "approved"
 
 Add `--stage` and `--gate` when several gates are open. The answer records who
 gave it: your user name, or `--by NAME`, such as `--by "claude for vishnu"`.
+
+A gate can name the answers a person chooses from, with ofr's extension
+`x-answers`:
+
+```yaml
+gates:
+  approval:
+    prompt: Read the pull request and the review.
+    outputs: "'approved' to hand off, or 'changes' with what to change"
+    x-answers: [approved, changes]
+```
+
+A program such as a web UI then shows a button for each. It answers with
+`POST /v1/tasks/{id}/questions/{question}` and `{"choice": "changes", "answer":
+"an optional comment", "by": "NAME"}`; the agent reads the choice, then the comment.
+Free text without a `choice` still answers any gate.
 
 A task waiting for an answer sleeps like an idle conversation: after
 `conversation_sleep_minutes` (default 30) with no output from an agent, its

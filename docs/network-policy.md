@@ -36,8 +36,16 @@ A run under a policy can always reach these, and `deniedHosts` cannot remove the
 
 - `ofrd`'s control server, which the agent uses for `spawn_worker`,
   `finish_stage` and `open_gate`.
-- The harness's model API. For `claude-code` this is `api.anthropic.com`, or the
-  host of `ANTHROPIC_BASE_URL` when one is set.
+- The harness's model API, or the host of its base URL setting when one is set
+  (`ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL`, `GOOGLE_GEMINI_BASE_URL`):
+
+  | Harness | Hosts |
+  | --- | --- |
+  | `claude-code` | `api.anthropic.com` |
+  | `codex` | `api.openai.com`; with `CODEX_ACCESS_TOKEN`, `chatgpt.com` and `auth.openai.com` |
+  | `gemini` | `generativelanguage.googleapis.com` |
+  | `pi` | The API of the provider its model names |
+  | An ACP or UHP agent | The `hosts` in its [ofrd.toml](ofrd.md#harnesses) section |
 - The code forge hosts of the run's repositories. For GitHub: `github.com`,
   `api.github.com`, `codeload.github.com` and `objects.githubusercontent.com`.
 - The host of each URL MCP server in the run spec.
@@ -75,7 +83,7 @@ pools, which hold only 31. `ofrd` listens on that network's gateway with two thi
 
 The container's `HTTP_PROXY`, `HTTPS_PROXY`, their lowercase forms and `NO_PROXY`
 point at the proxy, and `NODE_USE_ENV_PROXY=1` makes Node's built-in `fetch`
-use it. Claude Code, git over HTTPS, curl, apt, npm, cargo, pip and Go read these
+use it. The supported agents, git over HTTPS, curl, apt, npm, cargo, pip and Go read these
 variables.
 
 Limits:

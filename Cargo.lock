@@ -1581,7 +1581,13 @@ dependencies = [
  "hyper-util",
  "ofr-client",
  "ofr-core",
+ "ofr-harness-acp",
  "ofr-harness-claude-cli",
+ "ofr-harness-codex",
+ "ofr-harness-gemini",
+ "ofr-harness-kit",
+ "ofr-harness-pi",
+ "ofr-harness-uhp",
  "ofr-integration-slack",
  "ofr-ofs",
  "ofr-runner-docker",
@@ -1642,7 +1648,62 @@ dependencies = [
 ]
 
 [[package]]
+name = "ofr-harness-acp"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "ofr-core",
+ "ofr-harness-kit",
+ "ofr-ofs",
+ "ofr-types",
+ "serde_json",
+]
+
+[[package]]
 name = "ofr-harness-claude-cli"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "ofr-core",
+ "ofr-harness-kit",
+ "ofr-ofs",
+ "ofr-types",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "ofr-harness-codex"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "ofr-core",
+ "ofr-harness-kit",
+ "ofr-ofs",
+ "ofr-types",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "ofr-harness-gemini"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "ofr-core",
+ "ofr-harness-kit",
+ "ofr-ofs",
+ "ofr-types",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "ofr-harness-kit"
 version = "0.1.0"
 dependencies = [
  "anyhow",
@@ -1652,8 +1713,45 @@ dependencies = [
  "ofr-ofs",
  "ofr-types",
  "serde_json",
+ "tempfile",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "ofr-harness-pi"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "ofr-core",
+ "ofr-harness-kit",
+ "ofr-ofs",
+ "ofr-types",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "ofr-harness-uhp"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "base64 0.22.1",
+ "bytes",
+ "futures",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "ofr-core",
+ "ofr-harness-kit",
+ "ofr-ofs",
+ "ofr-types",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+ "uuid",
 ]
 
 [[package]]
@@ -1766,7 +1864,13 @@ dependencies = [
  "ofr-client",
  "ofr-core",
  "ofr-forge-github",
+ "ofr-harness-acp",
  "ofr-harness-claude-cli",
+ "ofr-harness-codex",
+ "ofr-harness-gemini",
+ "ofr-harness-kit",
+ "ofr-harness-pi",
+ "ofr-harness-uhp",
  "ofr-integration-slack",
  "ofr-ofs",
  "ofr-runner-docker",

@@ -1,0 +1,17 @@
+[package]
+name = "ofr-harness-acp"
+description = "ofr's generic harness for agents that speak the Agent Client Protocol"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+ofr-core.workspace = true
+ofr-harness-kit.workspace = true
+ofr-ofs.workspace = true
+ofr-types.workspace = true
+serde_json.workspace = true

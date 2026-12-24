@@ -71,6 +71,23 @@ These follow directly from the spec and are not choices:
 - **Cloud identity fails closed**: a run with `cloudProviders` ends as `ERROR`
   when `ofrd` has no HTTPS issuer URL.
 
+## Harnesses
+
+See [Harnesses](harnesses.md). The spec names `oz`, `claude-code`, `codex`, `gemini`
+and `pi`, and leaves how a runtime runs them open:
+
+- **`claude-code`, `codex`, `gemini` and `pi` have dedicated adapters.** `oz` ends
+  the run as `ERROR`: it needs a Warp account and has no local interface that
+  reports activity and continues a session.
+- **Other types are configured in `ofrd.toml`**, as agents that speak ACP or UHP. A
+  factory that uses one is portable only to a runtime that has the same type.
+- **The run's container is the agent's sandbox.** An agent's own sandbox is off and
+  its permission requests are allowed.
+- **What a harness cannot do is said, not hidden**: an MCP server it does not support
+  is left out with a notice, and a `model` it refuses ends the run as `ERROR`.
+- **Skills** go where the agent looks for them in the agent user's home
+  (`~/.claude/skills` or `~/.agents/skills`), so a checkout is left untouched.
+
 ## Network policy
 
 See [Network policy](network-policy.md). The spec defines `{}` and the replace
@@ -126,8 +143,6 @@ provider identity federation used by worker runs"); these choices follow Warp:
 - **A run with exactly one repository starts inside it**: setup commands and the
   agent run in `/workspace/<name>`, as Warp works from the repository root. With
   several repositories, or none, they start in `/workspace`.
-- Skills go to the agent user's `~/.claude/skills`, so a checkout is left
-  untouched.
 - `--repo` and `SubmitTask.repos` implement §5.1's "requested at launch": they
   prepare repositories for every run of the task. §5.1 requires only
   `requiredRepos` to be declared, so ofr also accepts a repository factory.yaml
@@ -167,6 +182,10 @@ where §5.3 is silent:
   checked by the enclosing scope's worker after the scope returns. Every open gate
   must be answered before the stage finishes. The worker judges whether an answer
   satisfies the gate's `outputs`, and may open the gate again.
+- **`x-answers` on a gate** (ofr's extension) lists the answers a person chooses
+  from: different, non-empty texts, checked by `ofr validate`. §5.3 has only
+  `outputs`, a sentence for the worker, which stays what the worker judges by. Text
+  that is one of the answers, in any letter case, counts as choosing it.
 - When no edge's condition holds, the worker ends its turn with a question; the
   run is `BLOCKED` until a person replies.
 - A stage-targeted task starts in the run of the worker driving that stage's
@@ -280,7 +299,7 @@ infrastructure-killed task as `ERROR`, not retryable.
   stage and task fail as they would for any failed run. Nothing that ended is
   started again: there are no automatic retries.
 - A resumed run keeps its container, started again if the host stopped it. Its
-  session continues with `claude --resume`, with a new control-server token, and
+  session continues where the agent kept it, such as with `claude --resume`, with a new control-server token, and
   its secrets are read again, never stored.
 - Each task runs from a copy of its factory taken when the factory was added
   (`factory.yaml`, `stages/`, `workers/`, `skills/` and the other §2

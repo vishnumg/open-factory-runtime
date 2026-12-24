@@ -286,6 +286,11 @@ infrastructure-killed task as `ERROR`, not retryable.
   `conversation_end_days` without an answer) ends the run as `ERROR` or `FAILED`,
   and its stage and task with it. Nothing is tried again without that answer. Runs
   an agent spawned, benchmark trials and judges end without asking.
+- **Spending limits**: a task (default $10) or a factory in a calendar month
+  (default $150) that has spent its limit puts a `limit` question to a person
+  before its next run or turn: `raise` it, or `stop`, which ends the run as
+  `FAILED`. The harness gets what is left as its own budget. Runs an agent
+  spawned, benchmark trials and judges end without asking.
 - A resumed run keeps its container, started again if the host stopped it. Its
   session continues with `claude --resume`, with a new control-server token, and
   its secrets are read again, so it takes values set meanwhile.

@@ -403,6 +403,7 @@ fn question(
         prompt,
         outputs,
         note,
+        limit: None,
         opened_at: Timestamp::now(),
         answers: vec![],
         answer: None,

@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use ofr_types::{ActivityKind, Answer, QuestionKind, RunState, SendMessage, TaskId, ThreadRef};
+use ofr_types::{ActivityKind, Answer, LimitOn, QuestionKind, RunState, SendMessage, TaskId, ThreadRef};
 use tokio::sync::mpsc;
 
 use crate::adapters::{Integration, Store};
@@ -38,6 +38,7 @@ enum Out {
 
 /// How to answer whether to try again, in a thread.
 const RETRY_HOW: &str = "_Reply `retry` in this thread to go on where it stopped, or `stop` to end the task._";
+const LIMIT_HOW: &str = "_Reply `raise 20` in this thread to set a limit of $20 and go on, or `stop`._";
 
 /// A task's way to its thread.
 pub(crate) struct Outbox {
@@ -140,6 +141,15 @@ impl Outbox {
                     s => format!(" (stage `{s}`)"),
                 };
                 self.post(format!("**The work was cut off**{at}: {reason}\n{RETRY_HOW}"));
+            }
+            ActivityKind::LimitReached { reason, limit, .. } => {
+                let whose = match limit.on {
+                    LimitOn::Task => "",
+                    LimitOn::Month => " The new limit stays for the next months.",
+                };
+                self.post(format!(
+                    "**A spending limit is reached**: {reason}.{whose}\n{LIMIT_HOW}"
+                ));
             }
             ActivityKind::Answered {
                 stage,
@@ -288,6 +298,7 @@ impl Runtime {
         }
         let name = |q: &ofr_types::QuestionView| match &q.gate {
             _ if q.kind == QuestionKind::Retry => "try-again".into(),
+            _ if q.kind == QuestionKind::Limit => "limit".into(),
             Some(gate) => gate.clone(),
             None => q.stage.clone(),
         };
@@ -319,6 +330,7 @@ impl Runtime {
             Answer {
                 answer: answer.to_string(),
                 choice: None,
+                limit_usd: None,
                 by: Some(by),
             },
         ) {
@@ -327,8 +339,10 @@ impl Runtime {
                 Some(format!("answered {} of task {}", name(&q), task.short()))
             }
             Err(e) => {
-                if q.kind == QuestionKind::Retry {
-                    out.post(format!("{e}\n{RETRY_HOW}"));
+                match q.kind {
+                    QuestionKind::Retry => out.post(format!("{e}\n{RETRY_HOW}")),
+                    QuestionKind::Limit => out.post(format!("{e}\n{LIMIT_HOW}")),
+                    _ => {}
                 }
                 Some(format!("could not answer {}: {e}", name(&q)))
             }

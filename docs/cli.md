@@ -7,7 +7,7 @@ command talks to the `ofrd` daemon.
 - [Global options](#global-options)
 - [Authoring](#authoring): `init`, `validate`, `config`
 - [Tasks](#tasks): `run`, `ps`, `attach`, `answer`, `say`, `end`, `cancel`
-- [Factories](#factories): `factory add`, `factory ls`, `factory new`, `factory rm`
+- [Factories](#factories): `factory add`, `factory ls`, `factory new`, `factory limits`, `factory rm`
 - [Secrets](#secrets): `secret ls`, `secret set`, `secret rm`
 - [Automations](#automations): `automation ls`, `automation fire`, `deliveries`
 - [Exit codes](#exit-codes)
@@ -81,6 +81,7 @@ Submits a task, as a manual trigger does (§5.4): a target and a prompt.
 | `--stage S` | Start the blueprint at stage `S`. |
 | `--repo REPO` | Also prepare this repository for every run of the task. `OWNER/NAME` or `FORGE:OWNER/NAME`. Repeatable. |
 | `--label NAME=VALUE` | Keep a name and value of your own with the task, to find it by. Repeatable. |
+| `--limit USD` | What the task may spend before it [asks you](running-tasks.md#spending-limits). Default: the factory's limit for a task. |
 | `-f, --file DIR` | The factory directory. Default: the current directory. |
 | `--factory NAME` | A factory ofrd already hosts, by name. |
 | `-d, --detach` | Print the task id and return at once, like `docker run -d`. |
@@ -159,6 +160,7 @@ See [Evaluation](evaluation.md#benchmarks).
 | `ofr factory add [DIR]` | Adds a factory from a directory, or reloads it if it is already added. Run it again after editing a factory. |
 | `ofr factory ls` | Lists the factories ofrd hosts. |
 | `ofr factory new DIR [--name NAME]` | Writes the starter factory into an empty or missing directory on ofrd's machine and adds it. |
+| `ofr factory limits NAME [--task USD] [--month USD]` | Shows what the factory may [spend](running-tasks.md#spending-limits) before it asks you, after changing what is given. `none` removes a limit. |
 | `ofr factory rm NAME` | Stops hosting a factory. Its files are left in place. Refused while any of its tasks is open. |
 
 ## Secrets

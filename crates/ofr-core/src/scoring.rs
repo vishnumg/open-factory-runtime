@@ -522,6 +522,12 @@ fn transcript(task: &TaskView, items: &[&Activity]) -> String {
                     reason.trim()
                 )
             }
+            ActivityKind::LimitReached { reason, .. } => {
+                format!(
+                    "*A spending limit was reached, and a person was asked:* {}\n",
+                    reason.trim()
+                )
+            }
             ActivityKind::DecisionAsked { prompt, .. } => format!("*A person was asked:* {}\n", prompt.trim()),
             ActivityKind::Answered { answer, .. } => format!("*A person answered:* {}\n", answer.trim()),
             ActivityKind::UserMessage { text, .. } => format!("**Person:** {}\n", text.trim()),

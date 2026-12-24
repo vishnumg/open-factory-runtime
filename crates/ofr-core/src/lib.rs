@@ -38,6 +38,7 @@ mod files;
 pub mod identity;
 pub mod ingress;
 mod journal;
+mod limits;
 mod runtime;
 mod scope;
 mod scoring;

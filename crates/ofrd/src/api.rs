@@ -13,9 +13,9 @@ use axum::{Json, Router};
 use futures::{Stream, StreamExt};
 use ofr_core::{ActivityFilter, Runtime, RuntimeError, ScoreFilter, TaskFilter};
 use ofr_types::{
-    API_VERSION, AddFactory, Answer, CheckStart, ErrorBody, FactoryChanges, FireAutomation, FolderEntry, FolderListing,
-    QuestionView, SecretScope, SecretStatus, SecretView, SetSecret, StartCheck, SubmitTask, SystemView,
-    ValidateFactory, Validation, VersionView,
+    API_VERSION, AddFactory, Answer, ChangeSettings, CheckStart, ErrorBody, FactoryChanges, FactorySettingsView,
+    FireAutomation, FolderEntry, FolderListing, QuestionView, SecretScope, SecretStatus, SecretView, SetSecret,
+    StartCheck, SubmitTask, SystemView, ValidateFactory, Validation, VersionView,
 };
 use serde::Deserialize;
 use subtle::ConstantTimeEq;
@@ -55,6 +55,10 @@ pub fn router(rt: Runtime, system: SystemView) -> Router {
         .route("/v1/benchmark-runs", get(benchmark_runs))
         .route("/v1/benchmark-runs/{id}", get(benchmark_run))
         .route("/v1/benchmark-runs/{id}/cancel", post(cancel_benchmark))
+        .route(
+            "/v1/factories/{f}/settings",
+            get(factory_settings).patch(change_settings),
+        )
         .route("/v1/secrets", get(secrets))
         .route("/v1/secrets/{name}", put(set_secret).delete(remove_secret))
         .route("/v1/validate", post(validate))
@@ -113,7 +117,7 @@ pub fn tcp_router(api: Router, token: String, cors_origins: &[String]) -> anyhow
         .collect::<Result<Vec<_>, _>>()?;
     let cors = CorsLayer::new()
         .allow_origin(AllowOrigin::list(origins))
-        .allow_methods([Method::GET, Method::POST, Method::PUT, Method::DELETE])
+        .allow_methods([Method::GET, Method::POST, Method::PUT, Method::PATCH, Method::DELETE])
         .allow_headers([
             header::AUTHORIZATION,
             header::CONTENT_TYPE,
@@ -270,6 +274,18 @@ async fn factory_secrets(
     Query(q): Query<SecretsQuery>,
 ) -> ApiResult<Vec<SecretStatus>> {
     Ok(Json(rt.factory_secrets(&f, q.project.as_deref()).await?))
+}
+
+async fn factory_settings(State(rt): State<Runtime>, Path(f): Path<String>) -> ApiResult<FactorySettingsView> {
+    Ok(Json(rt.factory_settings(&f)?))
+}
+
+async fn change_settings(
+    State(rt): State<Runtime>,
+    Path(f): Path<String>,
+    Json(body): Json<ChangeSettings>,
+) -> ApiResult<FactorySettingsView> {
+    Ok(Json(rt.change_settings(&f, body)?))
 }
 
 async fn secrets(State(rt): State<Runtime>) -> ApiResult<Vec<SecretView>> {

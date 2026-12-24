@@ -538,6 +538,9 @@ pub struct SubmitTask {
     /// given. ofr reads nothing into them; `GET /v1/tasks?label=` finds tasks by them.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub labels: BTreeMap<String, String>,
+    /// What the task may spend before it asks. Default: the factory's `taskLimitUsd`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit_usd: Option<f64>,
 }
 
 /// `POST /v1/factories/{f}/check`: what a task with this target and these
@@ -688,6 +691,9 @@ pub struct TaskView {
     /// has reported a cost.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost_usd: Option<f64>,
+    /// What it may spend before it asks a person; absent without a limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit_usd: Option<f64>,
 }
 
 /// Which benchmark trial a task is.
@@ -1148,6 +1154,86 @@ pub const RETRY: &str = "retry";
 /// The answer that ends a run that was cut off.
 pub const STOP: &str = "stop";
 
+/// The answer to a [`QuestionKind::Limit`] question that sets a higher limit,
+/// `limitUsd`, and goes on. The other one is [`STOP`].
+pub const RAISE: &str = "raise";
+
+/// What a spending limit is on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LimitOn {
+    /// One task, all its runs and judging included.
+    Task,
+    /// All tasks of the factory in this calendar month.
+    Month,
+}
+
+/// A spending limit and what it had come to. Costs are the harness's
+/// estimates, not a bill.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpendingLimit {
+    pub on: LimitOn,
+    pub limit_usd: f64,
+    pub spent_usd: f64,
+}
+
+/// `GET /v1/factories/{f}/settings`: what ofr keeps about a factory outside
+/// its files. `null` is no limit.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FactorySettings {
+    /// What a new task may spend, unless it was started with its own limit.
+    #[serde(default = "task_limit")]
+    pub task_limit_usd: Option<f64>,
+    /// What all the factory's tasks may spend in a calendar month.
+    #[serde(default = "month_limit")]
+    pub month_limit_usd: Option<f64>,
+}
+
+fn task_limit() -> Option<f64> {
+    Some(10.0)
+}
+
+fn month_limit() -> Option<f64> {
+    Some(150.0)
+}
+
+impl Default for FactorySettings {
+    fn default() -> Self {
+        Self {
+            task_limit_usd: task_limit(),
+            month_limit_usd: month_limit(),
+        }
+    }
+}
+
+/// A factory's settings, and what they apply to now.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FactorySettingsView {
+    #[serde(flatten)]
+    pub settings: FactorySettings,
+    /// What the factory's tasks have spent in this calendar month.
+    pub month_spent_usd: f64,
+}
+
+/// `PATCH /v1/factories/{f}/settings`: a field left out stays as it is, and
+/// `null` removes the limit.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ChangeSettings {
+    #[serde(default, deserialize_with = "given", skip_serializing_if = "Option::is_none")]
+    pub task_limit_usd: Option<Option<f64>>,
+    #[serde(default, deserialize_with = "given", skip_serializing_if = "Option::is_none")]
+    pub month_limit_usd: Option<Option<f64>>,
+}
+
+/// A field that is there, `null` included.
+fn given<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Option<f64>>, D::Error> {
+    Option::deserialize(d).map(Some)
+}
+
 /// What a question asks for.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1163,6 +1249,17 @@ pub enum QuestionKind {
     /// The run was cut off or could not start (ofr's choice): [`RETRY`] goes on
     /// where it stopped, [`STOP`] ends it. The prompt says what happened.
     Retry,
+    /// A spending limit is reached (ofr's choice): [`RAISE`] with a higher
+    /// `limitUsd` goes on, [`STOP`] ends the run. `limit` has the numbers.
+    Limit,
+}
+
+impl QuestionKind {
+    /// Whether the run asks if it may go on, so that no other answers count
+    /// and nobody answering ends it.
+    pub fn asks_to_go_on(self) -> bool {
+        matches!(self, Self::Retry | Self::Limit)
+    }
 }
 
 /// A question a run put to a person: a blueprint gate (§5.3), the missing
@@ -1195,6 +1292,9 @@ pub struct QuestionView {
     /// question takes free text only.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub answers: Vec<String>,
+    /// The spending limit that was reached, as it was then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<SpendingLimit>,
     pub opened_at: Timestamp,
     /// The answer as the agent reads it: free text, or the choice with any comment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1227,6 +1327,9 @@ pub struct Answer {
     /// One of the question's `answers`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub choice: Option<String>,
+    /// The new limit, with the choice [`RAISE`]. The answer `raise 20` says the same.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit_usd: Option<f64>,
     /// Who is answering. The control socket is owner-only, so this is a label.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub by: Option<String>,
@@ -1408,7 +1511,16 @@ pub enum ActivityKind {
         stage: String,
         reason: String,
     },
-    /// A person answered a gate, a decision, or whether to try again.
+    /// A spending limit is reached, and the run asks a person whether to raise
+    /// it or stop; it is BLOCKED until answered. `stage` is empty outside a
+    /// blueprint.
+    LimitReached {
+        question: QuestionId,
+        stage: String,
+        reason: String,
+        limit: SpendingLimit,
+    },
+    /// A person answered a gate, a decision, or whether to go on.
     Answered {
         question: QuestionId,
         stage: String,

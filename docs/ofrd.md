@@ -313,6 +313,9 @@ the file system:
 - `GET /v1/factories/{f}/files` and `/files/{path}` read the factory's files.
 - `GET /v1/factories/{f}/secrets` lists the secrets as set or missing, never
   their values; see [Secrets](#secrets).
+- `GET` and `PATCH /v1/factories/{f}/settings` read and change its
+  [spending limits](running-tasks.md#spending-limits), which are kept by `ofrd`, not
+  in the factory's files.
 - `GET /v1/factories/{f}/config` returns `factory.yaml` and the resolved factory.
 - `GET /v1/folders?path=` lists the folders of one directory on ofrd's machine
   (ofrd's home directory without `path`) and marks those holding a

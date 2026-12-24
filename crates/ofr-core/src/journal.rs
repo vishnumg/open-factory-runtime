@@ -61,6 +61,8 @@ pub(crate) enum Step {
         result: Option<String>,
         is_error: bool,
         cost_usd: Option<f64>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        over_budget: bool,
         finished: Option<Finish>,
         opened: Vec<(String, Option<String>)>,
         /// The summary the foreman gave `end_task` in this turn.

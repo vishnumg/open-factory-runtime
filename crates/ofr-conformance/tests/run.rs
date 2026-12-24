@@ -591,6 +591,7 @@ fn choose(choice: &str, comment: &str) -> Answer {
     Answer {
         answer: comment.into(),
         choice: Some(choice.into()),
+        limit_usd: None,
         by: None,
     }
 }
@@ -1708,6 +1709,7 @@ async fn a_task_shows_what_it_works_on() {
         prompt: "say: hi".into(),
         repos: vec!["acme/docs".parse().unwrap()],
         labels: [("project".to_string(), "web = 1, two".to_string())].into(),
+        limit_usd: None,
     };
     let task = c.submit_once("case", &request, "key-1").await.unwrap();
     let again = c.submit_once("case", &request, "key-1").await.unwrap();
@@ -2267,6 +2269,195 @@ async fn logins_come_from_one_level_and_a_woken_session_takes_new_values() {
     ofrd.stop().await;
 }
 
+async fn limit_question(c: &Client, task: &TaskView, after: u64) -> (ofr_types::QuestionView, Vec<Activity>) {
+    let seen = until(c, task, after, |a| matches!(a.kind, ActivityKind::LimitReached { .. })).await;
+    let questions = c.task(&task.id.to_string()).await.unwrap().questions;
+    let q = questions.into_iter().find(|q| q.is_open()).expect("an open question");
+    assert_eq!(q.kind, QuestionKind::Limit);
+    assert_eq!(q.answers, ["raise", "stop"]);
+    (q, seen)
+}
+
+fn raise_to(usd: f64) -> Answer {
+    Answer {
+        limit_usd: Some(usd),
+        ..choose("raise", "")
+    }
+}
+
+async fn limits(c: &Client, dir: &Path, task: Option<f64>, month: Option<f64>) -> String {
+    let name = c.add_factory(&dir.to_string_lossy()).await.unwrap().name;
+    let change = ofr_types::ChangeSettings {
+        task_limit_usd: Some(task),
+        month_limit_usd: Some(month),
+    };
+    c.change_settings(&name, &change).await.unwrap();
+    name
+}
+
+/// Spending limits (ofr's choice): a task that has spent its limit asks
+/// whether to raise it or stop, also across a restart. The harness is told
+/// what is left, and goes on in the same session with the new rest.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_task_asks_at_its_spending_limit() {
+    if !docker_available().await {
+        return;
+    }
+    let ofrd = Ofrd::start(&[]).await;
+    let c = &ofrd.client;
+    let f = basic("", "description: helps");
+    let name = c.add_factory(&f.path().to_string_lossy()).await.unwrap().name;
+    let settings = c.factory_settings(&name).await.unwrap().settings;
+    assert_eq!(
+        (settings.task_limit_usd, settings.month_limit_usd),
+        (Some(10.0), Some(150.0))
+    );
+    limits(c, f.path(), Some(1.0), None).await;
+
+    let script = "budget\nonce: cost: 0.6\nonce: cost: 0.65\nhistory\nsay: finished";
+    let task = submit(c, f.path(), Some("helper"), script).await;
+    assert_eq!(task.limit_usd, Some(1.0));
+    let id = task.id.to_string();
+    let (q, seen) = limit_question(c, &task, 0).await;
+    assert_eq!(messages(&seen), ["budget 1.00"]);
+    let limit = q.limit.unwrap();
+    assert_eq!((limit.on, limit.limit_usd), (ofr_types::LimitOn::Task, 1.0));
+    assert!((limit.spent_usd - 1.25).abs() < 1e-9);
+    assert_eq!(q.prompt, "this task has spent $1.25, and its limit is $1.00");
+    for bad in [choose("raise", ""), raise_to(1.2), choose("yes", "")] {
+        let err = c.answer_question(&id, q.id, &bad).await.unwrap_err();
+        assert!(
+            matches!(err, ofr_client::Error::Api { status, .. } if status.as_u16() == 400),
+            "{err}"
+        );
+    }
+
+    let ofrd = Ofrd::start_in(ofrd.crash().await, &[], STUB_LOGIN).await;
+    let c = &ofrd.client;
+    c.answer_question(&id, q.id, &raise_to(3.0)).await.unwrap();
+    let (task, activity) = finish(c, &task).await;
+    assert_eq!(task.state, RunState::Succeeded, "{activity:#?}");
+    assert_eq!(
+        messages(&activity),
+        ["budget 1.00", "budget 1.75", "history 2", "finished"]
+    );
+    assert_eq!(task.limit_usd, Some(3.0));
+    assert!((task.cost_usd.unwrap() - 1.25).abs() < 1e-9);
+    assert_eq!(task.questions[0].answer.as_deref(), Some("raise to $3.00"));
+
+    // Its own limit, and "stop".
+    let own = SubmitTask {
+        target: Target {
+            worker: Some("helper".into()),
+            stage: None,
+        },
+        prompt: "cost: 1".into(),
+        limit_usd: Some(0.5),
+        ..Default::default()
+    };
+    let task = c.submit(&name, &own).await.unwrap();
+    let (q, _) = limit_question(c, &task, 0).await;
+    c.answer_question(&task.id.to_string(), q.id, &choose("stop", ""))
+        .await
+        .unwrap();
+    let (task, _) = finish(c, &task).await;
+    assert_eq!(task.state, RunState::Failed);
+    assert_eq!(
+        task.runs[0].reason.as_deref(),
+        Some("stopped at a spending limit: this task has spent $1.00, and its limit is $0.50")
+    );
+    for bad in [0.0, -1.0] {
+        let bad = SubmitTask {
+            limit_usd: Some(bad),
+            ..own.clone()
+        };
+        assert!(c.submit(&name, &bad).await.is_err());
+    }
+    ofrd.stop().await;
+}
+
+/// The month's limit holds every task of the factory, before it opens a
+/// sandbox too. Raising it in one of them lets the others go on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_factory_asks_at_its_limit_for_the_month() {
+    if !docker_available().await {
+        return;
+    }
+    let ofrd = Ofrd::start(&[]).await;
+    let c = &ofrd.client;
+    let f = basic("", "description: helps");
+    let name = limits(c, f.path(), None, Some(1.0)).await;
+    let first = submit(c, f.path(), Some("helper"), "once: cost: 1.5\nsay: first").await;
+    assert_eq!(first.limit_usd, None);
+    let (q, _) = limit_question(c, &first, 0).await;
+    assert_eq!(q.limit.unwrap().on, ofr_types::LimitOn::Month);
+    let second = submit(c, f.path(), Some("helper"), "say: second").await;
+    let (_, seen) = limit_question(c, &second, 0).await;
+    assert!(!kinds(&seen).contains(&"sandbox_ready".to_string()), "{seen:#?}");
+
+    let text = Answer {
+        answer: "raise 20".into(),
+        ..Default::default()
+    };
+    c.answer_question(&first.id.to_string(), q.id, &text).await.unwrap();
+    for (task, said) in [(first, "first"), (second, "second")] {
+        let (task, activity) = finish(c, &task).await;
+        assert_eq!(task.state, RunState::Succeeded, "{activity:#?}");
+        assert_eq!(messages(&activity), [said]);
+    }
+    let settings = c.factory_settings(&name).await.unwrap();
+    assert_eq!(settings.settings.month_limit_usd, Some(20.0));
+    assert_eq!(settings.month_spent_usd, 1.5);
+
+    // So does a change of the settings.
+    limits(c, f.path(), None, Some(1.0)).await;
+    let third = submit(c, f.path(), Some("helper"), "say: third").await;
+    limit_question(c, &third, 0).await;
+    limits(c, f.path(), None, None).await;
+    let (third, _) = finish(c, &third).await;
+    assert_eq!(third.state, RunState::Succeeded);
+    ofrd.stop().await;
+}
+
+/// What spawned runs spend counts for the task. One at the limit ends, since
+/// its parent is an agent, and the parent's session is told the new rest.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_spawned_run_spends_from_the_tasks_limit() {
+    if !docker_available().await {
+        return;
+    }
+    let ofrd = Ofrd::start(&[]).await;
+    let c = &ofrd.client;
+    let f = basic("", "description: helps");
+    limits(c, f.path(), Some(1.0), None).await;
+    let task = submit(c, f.path(), None, "budget\ncost: 0.1\nspawn: helper: cost: 0.7").await;
+    let id = task.id.to_string();
+    let seen = next_turn(c, &task, 0).await;
+    assert_eq!(messages(&seen)[0], "budget 1.00");
+    // Its session was told $1 and has spent $0.10 of that; $0.20 is left.
+    c.send_message(&id, &say("budget\nhistory\nspawn: helper: cost: 0.7"))
+        .await
+        .unwrap();
+    let after = seen.last().unwrap().seq;
+    let seen = next_turn(c, &task, after).await;
+    assert_eq!(messages(&seen)[..2], ["budget 0.20", "history 2"]);
+    let runs = c.task(&id).await.unwrap().runs;
+    let child = runs.last().unwrap();
+    assert_eq!(child.state, RunState::Failed);
+    assert_eq!(
+        child.reason.as_deref(),
+        Some("this task has spent $1.50, and its limit is $1.00")
+    );
+    // The foreman's next turn asks.
+    c.send_message(&id, &say("say: on")).await.unwrap();
+    let (q, _) = limit_question(c, &task, seen.last().unwrap().seq).await;
+    c.answer_question(&id, q.id, &raise_to(5.0)).await.unwrap();
+    let seen = next_turn(c, &task, seen.last().unwrap().seq).await;
+    assert_eq!(messages(&seen), ["on"]);
+    c.end_task(&id, &EndTask::default()).await.unwrap();
+    ofrd.stop().await;
+}
+
 /// A factory with a blueprint, from the YAML under `blueprint:`, and workers.
 fn with_blueprint(blueprint: &str, workers: &[&str]) -> tempfile::TempDir {
     let mut files = vec![
@@ -2344,6 +2535,7 @@ fn answer(text: &str) -> Answer {
     Answer {
         answer: text.into(),
         choice: None,
+        limit_usd: None,
         by: Some("tester".into()),
     }
 }
@@ -3732,6 +3924,7 @@ async fn a_queued_task_survives_a_restart() {
         labels: Default::default(),
         repos: vec![],
         factory_commit: None,
+        limit_usd: None,
         cost_usd: None,
     };
     store.put_task(&task).unwrap();
@@ -3795,6 +3988,7 @@ async fn a_task_without_a_journal_ends_in_error() {
         labels: Default::default(),
         repos: vec![],
         factory_commit: None,
+        limit_usd: None,
         cost_usd: None,
     };
     store.put_task(&task).unwrap();

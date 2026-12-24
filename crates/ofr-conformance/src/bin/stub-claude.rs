@@ -23,6 +23,11 @@
 //! - `exit: CODE`: the process exits at once, with no result.
 //! - `once: INSTRUCTION`: the agent follows INSTRUCTION the first time this
 //!   sandbox sees it, and skips it after, as when a turn is tried again.
+//! - `cost: USD`: the agent spends that much. The total goes with every result,
+//!   and with the session when it is resumed, as claude's does. Once this
+//!   process has spent its `--max-budget-usd`, the turn ends with claude's
+//!   error for that, and so does every later turn.
+//! - `budget`: the agent writes `budget USD`, from `--max-budget-usd`.
 //! - `finish: TO | OUTPUTS | INPUTS`: the agent calls `finish_stage`; empty parts are left out.
 //! - `gate: NAME | NOTE`: the agent calls `open_gate`.
 //! - `end: SUMMARY`: the agent calls `end_task`.
@@ -70,6 +75,18 @@ fn arg(args: &[String], name: &str) -> Option<String> {
         .cloned()
 }
 
+/// What this process and its session have spent.
+static SPENT: std::sync::Mutex<(f64, f64)> = std::sync::Mutex::new((0.0, 0.0));
+
+fn budget() -> Option<f64> {
+    let args: Vec<String> = std::env::args().collect();
+    arg(&args, "--max-budget-usd").and_then(|b| b.parse().ok())
+}
+
+fn over_budget() -> bool {
+    budget().is_some_and(|b| SPENT.lock().unwrap().0 >= b)
+}
+
 fn say(session: &str, text: &str) {
     out(json!({"type": "assistant", "session_id": session,
                "message": {"role": "assistant", "content": [{"type": "text", "text": text}]}}));
@@ -91,6 +108,9 @@ async fn main() {
         std::process::exit(1);
     }
     let _ = std::fs::create_dir_all(history.parent().unwrap());
+    let costs = history.with_extension("cost");
+    let before = std::fs::read_to_string(&costs).ok().and_then(|c| c.parse().ok());
+    SPENT.lock().unwrap().1 = before.unwrap_or(0.0);
     let model = arg(&args, "--model").unwrap_or_else(|| "default".into());
     let mcp: Value = arg(&args, "--mcp-config")
         .and_then(|p| std::fs::read_to_string(p).ok())
@@ -136,10 +156,23 @@ async fn main() {
             .unwrap();
         writeln!(file, "{}", prompt.lines().next().unwrap_or_default()).unwrap();
         drop(file);
-        let (last, is_error) = turn(&session, &mcp, &prompt, &mut n).await;
+        let (last, is_error) = match over_budget() {
+            true => (String::new(), true),
+            false => turn(&session, &mcp, &prompt, &mut n).await,
+        };
+        let total = SPENT.lock().unwrap().1;
+        std::fs::write(&costs, total.to_string()).unwrap();
+        if over_budget() {
+            out(
+                json!({"type": "result", "subtype": "error_max_budget_usd", "is_error": true,
+                       "errors": ["Reached maximum budget"], "session_id": session, "num_turns": turns,
+                       "duration_ms": 1, "total_cost_usd": total}),
+            );
+            continue;
+        }
         out(
             json!({"type": "result", "subtype": "success", "is_error": is_error, "result": last,
-                   "session_id": session, "num_turns": turns, "duration_ms": 1, "total_cost_usd": 0.0,
+                   "session_id": session, "num_turns": turns, "duration_ms": 1, "total_cost_usd": total,
                    "usage": {"input_tokens": 1, "output_tokens": 1}}),
         );
     }
@@ -214,6 +247,21 @@ async fn turn(session: &str, mcp: &Value, prompt: &str, n: &mut u32) -> (String,
                 say(session, &last);
             }
             "sleep" => tokio::time::sleep(std::time::Duration::from_secs(rest.parse().unwrap_or(1))).await,
+            "cost" => {
+                let usd: f64 = rest.parse().unwrap();
+                {
+                    let mut spent = SPENT.lock().unwrap();
+                    spent.0 += usd;
+                    spent.1 += usd;
+                }
+                if over_budget() {
+                    return (last, true);
+                }
+            }
+            "budget" => {
+                last = budget().map_or("no budget".into(), |b| format!("budget {b:.2}"));
+                say(session, &last);
+            }
             "fail" => is_error = true,
             "once" => {
                 let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
@@ -227,6 +275,9 @@ async fn turn(session: &str, mcp: &Value, prompt: &str, n: &mut u32) -> (String,
                     let failed;
                     (last, failed) = Box::pin(turn(session, mcp, rest, n)).await;
                     is_error |= failed;
+                    if over_budget() {
+                        return (last, true);
+                    }
                 }
             }
             "background" => {
@@ -275,7 +326,8 @@ async fn turn(session: &str, mcp: &Value, prompt: &str, n: &mut u32) -> (String,
                     }
                     out(
                         json!({"type": "result", "subtype": "success", "is_error": false, "result": report,
-                               "session_id": session, "num_turns": 1, "duration_ms": 1, "total_cost_usd": 0.0,
+                               "session_id": session, "num_turns": 1, "duration_ms": 1,
+                               "total_cost_usd": SPENT.lock().unwrap().1,
                                "origin": {"kind": "task-notification"}}),
                     );
                 });

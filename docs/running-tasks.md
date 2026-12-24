@@ -43,7 +43,7 @@ A program such as a web UI starts and finds tasks through the `/v1` API:
   any value, `label` may be repeated, and repositories match in any letter case.
 
 A task shows its `labels`, its `repos` (also when a schedule, a GitHub event or
-Slack started it), what it has cost so far (`costUsd`, judging included) and the Git
+Slack started it), what it has cost so far (`costUsd`, judging included), what it may cost (`limitUsd`) and the Git
 commit of the factory it runs (`factoryCommit`). The commit is absent when the
 factory's directory is in no Git checkout, or its files differ from the commit.
 
@@ -213,6 +213,48 @@ you had said `stop`.
 
 A run started with `spawn_worker` does not ask: its failure goes back to the agent
 that started it. Benchmark trials and judges do not ask either.
+
+## Spending limits
+
+A factory has two limits, both on until you change them:
+
+- **a task**: $10, everything its runs and their judges cost;
+- **a month**: $150, all the factory's tasks in a calendar month, in the time
+  zone `ofrd` runs in.
+
+```sh
+ofr factory limits NAME                       # show them, and what this month cost
+ofr factory limits NAME --task 25 --month none
+ofr run "..." --limit 5                       # this task's own limit
+```
+
+At a limit the task waits, `BLOCKED`, and asks:
+
+```sh
+ofr answer TASK "raise 20"   # set the limit that was reached to $20, and go on
+ofr answer TASK stop         # end it, as FAILED
+```
+
+In a Slack thread, reply `raise 20` or `stop`. A program answers with
+`POST /v1/tasks/{id}/questions/{question}` and `{"choice": "raise", "limitUsd": 20}`;
+the question's `limit` has the numbers (`on`, which is `task` or `month`, `limitUsd`
+and `spentUsd`). Raising the month's limit changes the factory's setting, and every
+task that waited for it goes on. With no answer for `conversation_end_days`, the
+task ends as if you had said `stop`.
+
+Costs are Claude Code's estimates, not a bill, and `ofrd` learns them when a turn
+ends. So Claude Code is also told what is left (`--max-budget-usd`) and stops by
+itself in the middle of a turn. A task can still go past its limit: by one reply of
+the model, and more when several of its runs, or several tasks, work at the same
+time, since each is told the same rest.
+
+A run started with `spawn_worker` ends at the limit without asking, and so do
+benchmark trials and judges. A new limit for tasks applies to those started after
+the change.
+
+`GET /v1/factories/{f}/settings` returns `taskLimitUsd` and `monthLimitUsd`, `null`
+without a limit, and `monthSpentUsd`. `PATCH` changes the fields it is given.
+`POST /v1/factories/{f}/tasks` takes `limitUsd`.
 
 ## Restarts
 

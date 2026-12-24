@@ -16,10 +16,10 @@ use hyper::body::Incoming;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use ofr_types::{
-    Activity, AddFactory, Answer, AutomationView, CheckStart, DeliveryView, ErrorBody, FactoryChanges, FactoryConfig,
-    FactoryFileContent, FactoryFileView, FactoryView, FireAutomation, InitFactory, QuestionView, RepoRequest, RunState,
-    SecretScope, SecretStatus, SecretView, SetSecret, StartCheck, SubmitTask, SystemView, TaskView, ValidateFactory,
-    Validation, VersionView,
+    Activity, AddFactory, Answer, AutomationView, ChangeSettings, CheckStart, DeliveryView, ErrorBody, FactoryChanges,
+    FactoryConfig, FactoryFileContent, FactoryFileView, FactorySettingsView, FactoryView, FireAutomation, InitFactory,
+    QuestionView, RepoRequest, RunState, SecretScope, SecretStatus, SecretView, SetSecret, StartCheck, SubmitTask,
+    SystemView, TaskView, ValidateFactory, Validation, VersionView,
 };
 use serde::de::DeserializeOwned;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -419,6 +419,18 @@ impl Client {
             None,
         )
         .await
+    }
+
+    /// `GET /v1/factories/{f}/settings`
+    pub async fn factory_settings(&self, name: &str) -> Result<FactorySettingsView> {
+        self.call(Method::GET, &format!("/v1/factories/{}/settings", encode(name)), None)
+            .await
+    }
+
+    /// `PATCH /v1/factories/{f}/settings`
+    pub async fn change_settings(&self, name: &str, change: &ChangeSettings) -> Result<FactorySettingsView> {
+        let path = format!("/v1/factories/{}/settings", encode(name));
+        self.call(Method::PATCH, &path, Self::json(change)).await
     }
 
     /// `GET /v1/secrets`: the values set through ofr, by name and scope.

@@ -226,6 +226,7 @@ impl Runtime {
                 payload,
                 trial: None,
                 labels: Default::default(),
+                limit_usd: None,
                 submission: None,
             },
         )

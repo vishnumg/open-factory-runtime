@@ -15,8 +15,8 @@ use futures::Stream;
 use ofr_ofs::RunSpec;
 use ofr_ofs::model::{InstanceShape, RunnerFile};
 use ofr_types::{
-    Activity, ActivityKind, BenchmarkRunId, DeliveryView, FactoryView, QuestionView, RepoRequest, RunId, RunState,
-    RunView, ScoreView, SecretSource, SendMessage, TaskId, TaskView,
+    Activity, ActivityKind, BenchmarkRunId, DeliveryView, FactorySettings, FactoryView, QuestionView, RepoRequest,
+    RunId, RunState, RunView, ScoreView, SecretSource, SendMessage, TaskId, TaskView,
 };
 use serde_json::{Map, Value};
 use tokio::io::AsyncWrite;
@@ -32,6 +32,13 @@ pub trait Store: Send + Sync {
     fn delete_factory(&self, name: &str) -> anyhow::Result<()>;
     /// Insert or update a task row. `runs` is ignored: runs are rows of their own.
     fn put_task(&self, task: &TaskView) -> anyhow::Result<()>;
+    /// Change what a task may spend, which [`Store::put_task`] only sets for a new one.
+    fn set_task_limit(&self, id: TaskId, limit_usd: Option<f64>) -> anyhow::Result<()>;
+    /// What the factory's runs have cost that ended since then or still run.
+    fn spent(&self, factory: &str, since: jiff::Timestamp) -> anyhow::Result<f64>;
+    fn put_factory_settings(&self, factory: &str, settings: &FactorySettings) -> anyhow::Result<()>;
+    /// A factory's settings, or the defaults. They stay when it is removed.
+    fn factory_settings(&self, factory: &str) -> anyhow::Result<FactorySettings>;
     /// Insert or update a run row.
     fn put_run(&self, run: &RunView) -> anyhow::Result<()>;
     /// A task with its runs.
@@ -387,6 +394,9 @@ pub struct HarnessSession {
     /// Continue the run's earlier session, whose state is in the sandbox,
     /// instead of starting a new one: ofrd restarted while the run waited.
     pub resume: bool,
+    /// What the harness may spend from now on, before it ends the turn as
+    /// [`HarnessOutcome::over_budget`].
+    pub budget_usd: Option<f64>,
     pub emit: Arc<dyn Fn(ActivityKind) + Send + Sync>,
     /// A turn the agent took by itself, answering no message, ended: one a
     /// background subagent finishing started, between or during the turns
@@ -403,6 +413,8 @@ pub struct HarnessOutcome {
     pub is_error: bool,
     /// The session's cost so far.
     pub cost_usd: Option<f64>,
+    /// The turn was ended because [`HarnessSession::budget_usd`] was spent.
+    pub over_budget: bool,
 }
 
 /// An agent harness (`harness.type`).

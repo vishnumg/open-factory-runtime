@@ -129,6 +129,7 @@ async fn your_turn(inner: &Arc<Inner>, ctx: &Arc<TaskCtx>, live: &mut Live) -> R
         prompt: live.run.result.clone().unwrap_or_default(),
         outputs: None,
         note: None,
+        limit: None,
         opened_at: Timestamp::now(),
         answers: vec![],
         answer: None,
@@ -344,7 +345,7 @@ fn unprompted_reply(ctx: &Arc<TaskCtx>, live: &mut Live) -> Option<String> {
     };
     let mut text = None;
     for (_, o) in mine {
-        live.run.cost_usd = o.cost_usd.or(live.run.cost_usd);
+        live.costs(o.cost_usd);
         if let Some(t) = o.result.filter(|t| !o.is_error && !t.trim().is_empty()) {
             text = Some(t);
         }

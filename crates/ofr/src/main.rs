@@ -119,6 +119,10 @@ enum Command {
         /// A name and value of your own to keep with the task and find it by.
         #[arg(long = "label", value_name = "NAME=VALUE", value_parser = label)]
         labels: Vec<(String, String)>,
+        /// What the task may spend before it asks you. Default: the
+        /// factory's limit for a task.
+        #[arg(long, value_name = "USD")]
+        limit: Option<f64>,
     },
     /// List tasks, newest first: unfinished ones (queued, in progress or
     /// blocked) unless --all.
@@ -403,6 +407,30 @@ enum FactoryCommand {
     /// Stop hosting a factory. Its files stay where they are. Refused while
     /// any of its tasks is open.
     Rm { name: String },
+    /// Show or change what a factory may spend before it asks you.
+    Limits {
+        name: String,
+        /// The limit in dollars of each new task, or `none`.
+        #[arg(long, value_name = "USD", value_parser = limit)]
+        task: Option<Limit>,
+        /// The limit in dollars of all its tasks in a calendar month, or `none`.
+        #[arg(long, value_name = "USD", value_parser = limit)]
+        month: Option<Limit>,
+    },
+}
+
+/// A spending limit in dollars, or none.
+#[derive(Clone, Copy)]
+struct Limit(Option<f64>);
+
+fn limit(s: &str) -> Result<Limit, String> {
+    match s {
+        "none" => Ok(Limit(None)),
+        s => match s.trim_start_matches('$').parse() {
+            Ok(usd) => Ok(Limit(Some(usd))),
+            Err(_) => Err(format!("`{s}` is not an amount in dollars, nor `none`")),
+        },
+    }
 }
 
 /// `NAME=VALUE`, for `--label`.
@@ -452,6 +480,7 @@ fn main() -> ExitCode {
                         detach,
                         repos,
                         labels,
+                        limit,
                     } => {
                         let args = daemon::RunArgs {
                             prompt: prompt.clone(),
@@ -462,6 +491,7 @@ fn main() -> ExitCode {
                             detach: *detach,
                             repos: repos.clone(),
                             labels: labels.clone(),
+                            limit: *limit,
                         };
                         daemon::run(&ctx, args).await
                     }
@@ -518,6 +548,13 @@ fn main() -> ExitCode {
                     Command::Factory(FactoryCommand::Ls) => daemon::factory_ls(&ctx).await,
                     Command::Factory(FactoryCommand::New { dir, name }) => {
                         daemon::factory_new(&ctx, dir, name.as_deref()).await
+                    }
+                    Command::Factory(FactoryCommand::Limits { name, task, month }) => {
+                        let change = ofr_types::ChangeSettings {
+                            task_limit_usd: task.map(|l| l.0),
+                            month_limit_usd: month.map(|l| l.0),
+                        };
+                        daemon::factory_limits(&ctx, name, &change).await
                     }
                     Command::Factory(FactoryCommand::Rm { name }) => daemon::factory_rm(&ctx, name).await,
                     Command::Secret(SecretCommand::Ls { which, project }) => {

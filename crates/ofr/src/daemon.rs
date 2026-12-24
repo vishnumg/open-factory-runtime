@@ -13,7 +13,7 @@ use futures::StreamExt;
 use ofr_client::{ActivityQuery, Client, Error, Host, TaskQuery};
 use ofr_types::{
     Activity, ActivityKind, Answer, AutomationView, DeliveryOutcome, DeliveryView, FactoryView, FireAutomation,
-    QuestionKind, QuestionView, RETRY, RunId, RunState, STOP, SubmitTask, Target, TaskView,
+    QuestionKind, QuestionView, RAISE, RETRY, RunId, RunState, STOP, SubmitTask, Target, TaskView,
 };
 use serde_json::json;
 use tokio::io::AsyncBufReadExt;
@@ -161,6 +161,7 @@ pub struct RunArgs {
     pub detach: bool,
     pub repos: Vec<ofr_types::RepoRequest>,
     pub labels: Vec<(String, String)>,
+    pub limit: Option<f64>,
 }
 
 pub async fn run(ctx: &Ctx, args: RunArgs) -> u8 {
@@ -180,6 +181,7 @@ pub async fn run(ctx: &Ctx, args: RunArgs) -> u8 {
         prompt: args.prompt,
         repos: args.repos,
         labels: args.labels.into_iter().collect(),
+        limit_usd: args.limit,
     };
     let task = match client.submit(&name, &request).await {
         Ok(t) => t,
@@ -681,6 +683,7 @@ async fn post_answer(
     let body = Answer {
         answer: answer.to_string(),
         choice: None,
+        limit_usd: None,
         by: answerer(by),
     };
     client.answer_question(task, q.id, &body).await
@@ -689,6 +692,7 @@ async fn post_answer(
 fn describe(q: &QuestionView) -> String {
     match &q.gate {
         _ if q.kind == QuestionKind::Retry => "whether to try again".into(),
+        _ if q.kind == QuestionKind::Limit => "the spending limit".into(),
         Some(g) => format!("gate `{g}` of stage `{}`", q.stage),
         None => format!("the question at stage `{}`", q.stage),
     }
@@ -724,6 +728,7 @@ pub async fn answer(
             let body = Answer {
                 answer: answer.to_string(),
                 choice: None,
+                limit_usd: None,
                 by: answerer(by),
             };
             return match client
@@ -877,6 +882,32 @@ pub async fn factory_rm(ctx: &Ctx, name: &str) -> u8 {
     OK
 }
 
+/// Show a factory's spending limits, after changing those given.
+pub async fn factory_limits(ctx: &Ctx, name: &str, change: &ofr_types::ChangeSettings) -> u8 {
+    let client = match connect(ctx).await {
+        Ok(c) => c,
+        Err(e) => return ctx.fail(&e),
+    };
+    let settings = match *change == ofr_types::ChangeSettings::default() {
+        true => client.factory_settings(name).await,
+        false => client.change_settings(name, change).await,
+    };
+    let limit = |l: Option<f64>| l.map_or("no limit".into(), |usd| format!("${usd:.2}"));
+    match settings {
+        Ok(s) if ctx.json => outln!("{}", serde_json::to_string(&s).unwrap()),
+        Ok(s) => {
+            outln!("a task    {}", limit(s.settings.task_limit_usd));
+            outln!(
+                "a month   {}, ${:.2} spent in this one",
+                limit(s.settings.month_limit_usd),
+                s.month_spent_usd
+            );
+        }
+        Err(e) => return ctx.api_fail(&e),
+    }
+    OK
+}
+
 pub async fn factory_ls(ctx: &Ctx) -> u8 {
     let client = match connect(ctx).await {
         Ok(c) => c,
@@ -943,6 +974,11 @@ async fn follow(ctx: &Ctx, client: &Client, task: &TaskView) -> u8 {
                             q.kind = QuestionKind::Retry;
                             open.push(q);
                         }
+                        ActivityKind::LimitReached { question, stage, reason, .. } => {
+                            let mut q = question_of(&a, *question, stage, None, reason);
+                            q.kind = QuestionKind::Limit;
+                            open.push(q);
+                        }
                         ActivityKind::YourTurn { question, message } => {
                             let mut q = question_of(&a, *question, "", None, message);
                             q.kind = QuestionKind::Reply;
@@ -957,7 +993,7 @@ async fn follow(ctx: &Ctx, client: &Client, task: &TaskView) -> u8 {
                         }
                         _ => {}
                     }
-                    if interactive && !open.is_empty() && matches!(a.kind, ActivityKind::GateOpened { .. } | ActivityKind::DecisionAsked { .. } | ActivityKind::RetryAsked { .. }) {
+                    if interactive && !open.is_empty() && matches!(a.kind, ActivityKind::GateOpened { .. } | ActivityKind::DecisionAsked { .. } | ActivityKind::RetryAsked { .. } | ActivityKind::LimitReached { .. }) {
                         eprintln!("type the answer to {} and press Enter:", describe(&open[0]));
                     }
                     if interactive && matches!(a.kind, ActivityKind::YourTurn { .. }) {
@@ -1017,6 +1053,7 @@ fn question_of(
         prompt: prompt.to_string(),
         outputs: None,
         note: None,
+        limit: None,
         opened_at: a.time,
         answers: vec![],
         answer: None,
@@ -1197,6 +1234,12 @@ impl Printer {
             ActivityKind::RetryAsked { reason, .. } => format!(
                 "{} {}\ngo on or end it with: ofr answer {} {RETRY} (or {STOP})",
                 self.bold("the work was cut off:"),
+                reason.trim(),
+                self.task
+            ),
+            ActivityKind::LimitReached { reason, .. } => format!(
+                "{} {}\nset a new limit in dollars and go on, or end it: ofr answer {} \"{RAISE} 20\" (or {STOP})",
+                self.bold("a spending limit is reached:"),
                 reason.trim(),
                 self.task
             ),
@@ -1507,6 +1550,7 @@ mod tests {
             repos: vec![],
             factory_commit: None,
             cost_usd: None,
+            limit_usd: None,
         };
         let short = t.id.short();
         assert_eq!(

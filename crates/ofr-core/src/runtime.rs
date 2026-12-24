@@ -13,7 +13,7 @@ use ofr_ofs::RunSpec;
 use ofr_ofs::model::{AuthSource, InstanceShape, LinuxPlatform, Os, Platform, RunnerFile};
 use ofr_types::{
     ACTIVITY_SCHEMA, Activity, ActivityKind, Answer, EndTask, FactoryView, QuestionId, QuestionKind, QuestionView,
-    RETRY, RepoRequest, RunId, RunState, RunView, STOP, SendMessage, SubmitTask, TaskId, TaskView,
+    RAISE, RETRY, RepoRequest, RunId, RunState, RunView, STOP, SendMessage, SubmitTask, TaskId, TaskView,
 };
 use serde_json::{Map, Value};
 use tokio::sync::broadcast;
@@ -345,6 +345,8 @@ pub(crate) struct Start {
     pub payload: Option<Value>,
     pub trial: Option<crate::benchmarks::Trial>,
     pub labels: BTreeMap<String, String>,
+    /// What the task may spend; its factory's `taskLimitUsd` without one.
+    pub limit_usd: Option<f64>,
     /// The submission this task answers: its `Idempotency-Key` and what was asked for.
     pub submission: Option<(String, String)>,
 }
@@ -407,7 +409,7 @@ impl Inner {
     }
 
     /// Record the answer to the open question `q` and let its run go on.
-    fn settle(
+    pub(crate) fn settle(
         &self,
         ctx: &TaskCtx,
         q: &QuestionView,
@@ -786,6 +788,7 @@ impl Runtime {
             return Err(RuntimeError::Invalid("the prompt is empty".into()));
         }
         check_labels(&request.labels).map_err(RuntimeError::Invalid)?;
+        crate::limits::check(request.limit_usd)?;
         let _submitting;
         let submission = match key {
             None => None,
@@ -821,6 +824,7 @@ impl Runtime {
                 payload: None,
                 trial: None,
                 labels: request.labels,
+                limit_usd: request.limit_usd,
                 submission,
             },
         )
@@ -832,6 +836,7 @@ impl Runtime {
         let now = Timestamp::now();
         let task_id = TaskId::new();
         let root = new_run(task_id, None, &worker, None);
+        let store = &self.inner.adapters.store;
         let task = TaskView {
             id: task_id,
             factory: loaded.view.name.clone(),
@@ -850,8 +855,11 @@ impl Runtime {
             repos: repos_of(loaded, &worker, &request),
             factory_commit: loaded.view.commit.clone(),
             cost_usd: None,
+            limit_usd: match request.limit_usd {
+                Some(usd) => Some(usd),
+                None => store.factory_settings(&loaded.view.name)?.task_limit_usd,
+            },
         };
-        let store = &self.inner.adapters.store;
         if let Some((key, asked)) = &request.submission {
             store.put_submission(&task.factory, key, task_id, asked)?;
         }
@@ -1062,7 +1070,13 @@ impl Runtime {
         // An answer that is not one is refused as such, whatever the task does.
         chosen(&q, &answer).map_err(RuntimeError::Invalid)?;
         let ctx = self.inner.task_ctx(id).ok_or_else(|| ended(id, what))?;
-        self.inner.settle(&ctx, &q, answer, what)
+        let answer = match q.kind {
+            QuestionKind::Limit => self.raise(&ctx, &q, answer)?,
+            _ => answer,
+        };
+        let answered = self.inner.settle(&ctx, &q, answer, what)?;
+        self.after_raise(&answered);
+        Ok(answered)
     }
 
     /// A person's message to the foreman of a conversation: the answer to
@@ -1135,15 +1149,16 @@ impl Runtime {
             .filter(|b| !b.trim().is_empty())
             .unwrap_or_else(|| "a person".into());
         let ctx = self.conversation(id)?;
-        // Ending a task that asks whether to try again is the answer to that.
-        let retry = self.task(&id.to_string())?.questions.into_iter();
-        if let Some(q) = retry.rev().find(|q| q.is_open() && q.kind == QuestionKind::Retry) {
+        // Ending a task that asks whether to go on is the answer to that.
+        let asked = self.task(&id.to_string())?.questions.into_iter();
+        if let Some(q) = asked.rev().find(|q| q.is_open() && q.kind.asks_to_go_on()) {
             let stop = Answer {
                 answer: String::new(),
                 choice: Some(STOP.into()),
+                limit_usd: None,
                 by: Some(by),
             };
-            self.settle(id, q, stop, "whether to try again")?;
+            self.settle(id, q, stop, "whether to go on")?;
             return self.task(&id.to_string());
         }
         let open = self.open_reply(id)?;
@@ -1604,6 +1619,8 @@ fn end_unrecoverable(inner: &Arc<Inner>, id: TaskId, why: &str) {
 /// reads it. Text that is one of the answers, such as a reply in Slack, chooses it.
 fn chosen(q: &QuestionView, answer: &Answer) -> Result<(Option<String>, String), String> {
     let text = answer.answer.trim();
+    let raises = q.kind == QuestionKind::Limit
+        && (text.split_whitespace().next()).is_some_and(|w| w.eq_ignore_ascii_case(RAISE));
     let named = |c: &str| q.answers.iter().find(|a| a.to_lowercase() == c.trim().to_lowercase());
     match &answer.choice {
         Some(c) => {
@@ -1613,13 +1630,14 @@ fn chosen(q: &QuestionView, answer: &Answer) -> Result<(Option<String>, String),
             })?;
             let full = match text {
                 "" => choice.clone(),
+                to if q.kind == QuestionKind::Limit => format!("{choice} {to}"),
                 comment => format!("{choice}\n\n{comment}"),
             };
             Ok((Some(choice.clone()), full))
         }
         None if text.is_empty() => Err("the answer is empty".into()),
-        // Whether to try again has no other answers.
-        None if q.kind == QuestionKind::Retry && named(text).is_none() => {
+        // Whether to go on has no other answers.
+        None if q.kind.asks_to_go_on() && !raises && named(text).is_none() => {
             Err(format!("`{text}` is not one of the answers: {}", q.answers.join(", ")))
         }
         None => Ok((named(text).cloned(), text.to_string())),
@@ -2116,6 +2134,13 @@ pub(crate) struct Live {
     cost: Option<f64>,
     /// The session could not be resumed, so trying again starts over.
     lost: bool,
+    /// What the harness was told it may spend, and `cost` when it was. The
+    /// outer `None` before there was a session.
+    budget: Option<(Option<f64>, f64)>,
+    /// Its last turn ended because that was spent.
+    over_budget: bool,
+    /// The session has taken a message, so there is one to resume.
+    used: bool,
 }
 
 impl Live {
@@ -2130,7 +2155,26 @@ impl Live {
             spent: None,
             cost: None,
             lost: false,
+            budget: None,
+            over_budget: false,
+            used: false,
         }
+    }
+
+    /// Note what a session that starts now may spend, and return it.
+    fn start_budget(&mut self, inner: &Inner, ctx: &TaskCtx) -> Result<Option<f64>, Stop> {
+        let budget = inner.budget(ctx)?;
+        self.budget = Some((budget, self.cost.unwrap_or(0.0)));
+        Ok(budget)
+    }
+
+    /// Whether the session may spend far more than the task has left, since
+    /// other runs have spent or the limit was lowered: more than twice that.
+    fn outdated_budget(&self, inner: &Inner, ctx: &TaskCtx) -> Result<bool, Stop> {
+        let (Some(left), Some((given, at))) = (inner.budget(ctx)?, self.budget) else {
+            return Ok(false);
+        };
+        Ok(given.is_none_or(|b| b - (self.cost.unwrap_or(0.0) - at) > 2.0 * left))
     }
 
     /// The run was cut off: end its session without waiting for it, and stop
@@ -2156,6 +2200,14 @@ impl Live {
             tracing::warn!(task = %ctx.id, error = %format!("{e:#}"), "could not stop a sandbox");
         }
         self.resume = Some(home);
+    }
+
+    /// Take what the session says it has cost so far, on top of the ones before it.
+    pub fn costs(&mut self, session: Option<f64>) {
+        if let Some(cost) = session {
+            self.cost = Some(self.spent.unwrap_or(0.0) + cost);
+            self.run.cost_usd = self.cost;
+        }
     }
 
     /// Whether the run's harness session is running.
@@ -2332,6 +2384,9 @@ pub(crate) async fn open_run(
 ) -> Result<Live, Box<RunView>> {
     let mut live = Live::new(run);
     loop {
+        if let Err(stop) = crate::limits::may_spend(inner, ctx, &mut live).await {
+            return Err(Box::new(close_run(inner, ctx, live, Err(stop)).await));
+        }
         let Err(stop) = open(inner, ctx, &mut live, spec).await else {
             return Ok(live);
         };
@@ -2393,12 +2448,13 @@ async fn open(inner: &Arc<Inner>, ctx: &Arc<TaskCtx>, live: &mut Live, spec: &Ru
     live.run.state = RunState::Inprogress;
     put_state(inner, ctx, &live.run);
     let id = live.run.id;
+    let budget = live.start_budget(inner, ctx)?;
     record(inner, ctx, id, &Step::Opening);
     let cut_off = ctx.cut_off(id);
     let opened = {
         let _busy = Busy::new(ctx);
         tokio::select! {
-            r = prepare(inner, ctx, &live.run, spec, live.point.clone()) => r,
+            r = prepare(inner, ctx, &live.run, spec, live.point.clone(), budget) => r,
             _ = ctx.cancel.cancelled() => Err(Stop::cancelled()),
             _ = cut_off.cancelled() => Err(Stop::error(CUT_OFF)),
             _ = inner.interrupt.cancelled() => Err(Stop::error(INTERRUPTED)),
@@ -2415,6 +2471,7 @@ async fn open(inner: &Arc<Inner>, ctx: &Arc<TaskCtx>, live: &mut Live, spec: &Ru
             }
             live.resume = None;
             live.session = Some(session);
+            live.used = false;
             Ok(())
         }
         Err(stop) => {
@@ -2438,7 +2495,7 @@ fn record_open_failed(inner: &Inner, ctx: &TaskCtx, run: RunId, stop: &Stop) {
 /// Whether a run that was cut off or could not start asks a person whether to
 /// try again. A run an agent spawned returns to that agent instead, and
 /// judges and benchmark trials run without a person.
-fn asks_again(ctx: &TaskCtx, run: &RunView) -> bool {
+pub(crate) fn asks_again(ctx: &TaskCtx, run: &RunView) -> bool {
     ctx.judge.is_none() && ctx.trial.is_none() && (run.parent.is_none() || run.stage.is_some())
 }
 
@@ -2479,6 +2536,7 @@ async fn try_again(
         note: None,
         opened_at: Timestamp::now(),
         answers: vec![RETRY.into(), STOP.into()],
+        limit: None,
         answer: None,
         choice: None,
         answered_by: None,
@@ -2547,6 +2605,7 @@ pub(crate) async fn send(
     let before = live.point.lock().unwrap().clone();
     let mut again: Option<Again> = None;
     loop {
+        crate::limits::may_spend(inner, ctx, live).await?;
         let stop = match attempt(inner, ctx, live, message, again.as_ref()).await {
             Ok(outcome) => {
                 live.said.push((message.to_string(), outcome.result.clone()));
@@ -2554,6 +2613,19 @@ pub(crate) async fn send(
             }
             Err(stop) => stop,
         };
+        // Nothing went wrong: it goes on once it may spend more.
+        if std::mem::take(&mut live.over_budget) {
+            if !ctx.replaying() {
+                end_spawned(inner, ctx, live.run.id).await;
+                live.park(inner, ctx).await;
+            }
+            *live.point.lock().unwrap() = before.clone();
+            again = Some(Again {
+                reason: "the spending limit was reached".into(),
+                comment: String::new(),
+            });
+            continue;
+        }
         // A person already said to try again, and there was nothing to resume.
         if let Some(a) = &mut again
             && (live.lost || ctx.next_step_is(live.run.id, |s| matches!(s, Step::Opening)))
@@ -2673,6 +2745,7 @@ async fn attempt(
                     result,
                     is_error,
                     cost_usd,
+                    over_budget,
                     finished,
                     opened,
                     ended,
@@ -2690,6 +2763,7 @@ async fn attempt(
                         result,
                         is_error,
                         cost_usd,
+                        over_budget,
                     }))
                 }
                 Some(Step::TurnFailed { state, reason }) => Some(Err(Stop {
@@ -2744,6 +2818,7 @@ async fn attempt(
                         result: o.result.clone(),
                         is_error: o.is_error,
                         cost_usd: o.cost_usd,
+                        over_budget: o.over_budget,
                         finished: p.finished.clone(),
                         opened: p.opened.clone(),
                         ended: p.ended.clone(),
@@ -2759,11 +2834,9 @@ async fn attempt(
         }
     }?;
     live.run.result = outcome.result.clone();
-    if let Some(cost) = outcome.cost_usd {
-        live.cost = Some(live.spent.unwrap_or(0.0) + cost);
-        live.run.cost_usd = live.cost;
-    }
+    live.costs(outcome.cost_usd);
     save_run(inner, ctx, &live.run);
+    live.over_budget = outcome.over_budget;
     if outcome.is_error {
         let said = outcome.result.as_deref().map(str::trim).filter(|r| !r.is_empty());
         return Err(Stop::failed(match said {
@@ -2787,12 +2860,13 @@ async fn start_over(inner: &Arc<Inner>, ctx: &Arc<TaskCtx>, live: &mut Live, kep
     }
     live.spent = live.cost;
     live.resume = None;
+    let budget = live.start_budget(inner, ctx)?;
     let id = live.run.id;
     record(inner, ctx, id, &Step::Opening);
     let session = {
         let _busy = Busy::new(ctx);
         tokio::select! {
-            r = attach(inner, ctx, &live.run, home.clone(), live.point.clone(), false) => r,
+            r = attach(inner, ctx, &live.run, home.clone(), live.point.clone(), budget, false) => r,
             _ = ctx.cancel.cancelled() => Err(Stop::cancelled()),
             _ = inner.interrupt.cancelled() => Err(Stop::error(INTERRUPTED)),
         }
@@ -2800,6 +2874,7 @@ async fn start_over(inner: &Arc<Inner>, ctx: &Arc<TaskCtx>, live: &mut Live, kep
     match session {
         Ok(session) => {
             live.session = Some(session);
+            live.used = false;
             let opened = Step::Opened {
                 sandbox: home.sandbox,
                 user: home.user,
@@ -2847,10 +2922,15 @@ fn period(d: std::time::Duration) -> String {
 /// One turn in the run's session, resuming the session first after a restart.
 async fn turn(inner: &Arc<Inner>, ctx: &Arc<TaskCtx>, live: &mut Live, message: &str) -> Result<HarnessOutcome, Stop> {
     live.wake(inner, ctx).await;
+    if live.session.is_some() && live.used && live.outdated_budget(inner, ctx)? {
+        // The harness takes a new budget only when it starts.
+        live.park(inner, ctx).await;
+    }
     if live.session.is_none()
         && let Some(r) = live.resume.take()
     {
-        live.session = Some(attach(inner, ctx, &live.run, r, live.point.clone(), true).await?);
+        let budget = live.start_budget(inner, ctx)?;
+        live.session = Some(attach(inner, ctx, &live.run, r, live.point.clone(), budget, true).await?);
     }
     let Some(session) = live.session.as_mut() else {
         return Err(Stop::failed("the harness session is closed"));
@@ -2858,10 +2938,12 @@ async fn turn(inner: &Arc<Inner>, ctx: &Arc<TaskCtx>, live: &mut Live, message: 
     // Turns the agent took by itself before this one are older than its
     // reply; their activity is already recorded.
     ctx.unprompted.lock().unwrap().retain(|(run, _)| *run != live.run.id);
-    session.send(message).await.map_err(|e| {
+    let outcome = session.send(message).await.map_err(|e| {
         live.lost = e.is::<SessionLost>();
         Stop::failed(format!("{e:#}"))
-    })
+    })?;
+    live.used = true;
+    Ok(outcome)
 }
 
 /// End a run's session and set its final state.
@@ -3082,6 +3164,12 @@ pub(crate) async fn ask(
                 stage: q.stage.clone(),
                 reason: q.prompt.clone(),
             },
+            None if q.kind == QuestionKind::Limit && q.limit.is_some() => ActivityKind::LimitReached {
+                question: q.id,
+                stage: q.stage.clone(),
+                reason: q.prompt.clone(),
+                limit: q.limit.unwrap(),
+            },
             None => ActivityKind::DecisionAsked {
                 question: q.id,
                 stage: q.stage.clone(),
@@ -3100,8 +3188,8 @@ pub(crate) async fn ask(
     let since = tokio::time::Instant::now();
     let mut sleep_at = since + inner.config.conversation_sleep;
     let mut slept = false;
-    // Nobody saying whether to try again ends the run after a while.
-    let end = questions.iter().find(|q| q.kind == QuestionKind::Retry).cloned();
+    // Nobody saying whether to go on ends the run after a while.
+    let end = questions.iter().find(|q| q.kind.asks_to_go_on()).cloned();
     let end_at = tokio::time::Instant::now()
         + end.as_ref().map_or(inner.config.conversation_end, |q| {
             let waited = Timestamp::now().duration_since(q.opened_at).unsigned_abs();
@@ -3117,10 +3205,11 @@ pub(crate) async fn ask(
                     let stop = Answer {
                         answer: String::new(),
                         choice: Some(STOP.into()),
+                        limit_usd: None,
                         by: Some(crate::chat::IDLE.into()),
                     };
                     // Unless an answer is already on its way.
-                    if let Err(e) = inner.settle(ctx, q, stop, "whether to try again") {
+                    if let Err(e) = inner.settle(ctx, q, stop, "whether to go on") {
                         tracing::debug!(task = %ctx.id, error = %e, "the question was answered just before");
                     }
                 }
@@ -3397,6 +3486,7 @@ async fn attach(
     run: &RunView,
     r: Resume,
     point: Arc<Mutex<Point>>,
+    budget: Option<f64>,
     resume: bool,
 ) -> Result<Box<dyn Session>, Stop> {
     let c = creds(inner, ctx, run, &r.spec).await?;
@@ -3412,7 +3502,10 @@ async fn attach(
     // The sandbox was created with the secrets as they were then.
     let env = c.env.clone();
     let sandbox = Arc::new(WithEnv { sandbox, env });
-    start_session(inner, ctx, run, &r.spec, c, sandbox, r.user, r.workdir, point, resume).await
+    start_session(
+        inner, ctx, run, &r.spec, c, sandbox, r.user, r.workdir, point, budget, resume,
+    )
+    .await
 }
 
 /// The sandbox, setup commands and harness session of a run, and the journal
@@ -3423,6 +3516,7 @@ async fn prepare(
     run: &RunView,
     spec: &RunSpec,
     point: Arc<Mutex<Point>>,
+    budget: Option<f64>,
 ) -> Result<(Box<dyn Session>, Step), Stop> {
     let a = &inner.adapters;
     let run_id = run.id;
@@ -3606,7 +3700,7 @@ async fn prepare(
         user: user.clone(),
         workdir: workdir.clone(),
     };
-    let session = start_session(inner, ctx, run, spec, c, sandbox, user, workdir, point, false).await?;
+    let session = start_session(inner, ctx, run, spec, c, sandbox, user, workdir, point, budget, false).await?;
     Ok((session, opened))
 }
 
@@ -3622,6 +3716,7 @@ async fn start_session(
     user: AgentUser,
     workdir: String,
     point: Arc<Mutex<Point>>,
+    budget: Option<f64>,
     resume: bool,
 ) -> Result<Box<dyn Session>, Stop> {
     let run_id = run.id;
@@ -3674,6 +3769,7 @@ async fn start_session(
         mcp_servers,
         auth: c.auth,
         resume,
+        budget_usd: budget,
         emit: Arc::new(emit_kind),
         unprompted: Arc::new(unprompted),
         raw: Arc::new(raw),

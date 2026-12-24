@@ -8,7 +8,7 @@ use std::sync::Mutex;
 
 use anyhow::Context;
 use jiff::Timestamp;
-use ofr_core::{ActivityFilter, ScoreFilter, Store, TaskFilter};
+use ofr_core::{ActivityFilter, ScheduleKey, ScheduleState, ScoreFilter, Store, TaskFilter};
 use ofr_types::{
     Activity, BenchmarkRunId, DeliverableView, DeliveryView, FactorySettings, FactoryView, QuestionView, RunId,
     RunState, RunView, ScoreView, SendMessage, Target, TaskId, TaskView,
@@ -159,6 +159,20 @@ CREATE TABLE deliverables (
     body TEXT NOT NULL
 );
 CREATE INDEX deliverables_task ON deliverables (task, seq);
+"#,
+    r#"
+CREATE TABLE schedules (
+    factory TEXT NOT NULL,
+    automation TEXT NOT NULL,
+    name TEXT NOT NULL,
+    body TEXT NOT NULL,
+    PRIMARY KEY (factory, automation, name)
+);
+CREATE TABLE paused_automations (
+    factory TEXT NOT NULL,
+    automation TEXT NOT NULL,
+    PRIMARY KEY (factory, automation)
+);
 "#,
 ];
 
@@ -422,6 +436,50 @@ impl Store for SqliteStore {
             |r| r.get(0),
         )?;
         Ok(spent)
+    }
+
+    fn put_schedule(&self, (factory, automation, name): &ScheduleKey, state: &ScheduleState) -> anyhow::Result<()> {
+        self.conn.lock().unwrap().execute(
+            "INSERT INTO schedules (factory, automation, name, body) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (factory, automation, name) DO UPDATE SET body = excluded.body",
+            params![factory, automation, name, serde_json::to_string(state)?],
+        )?;
+        Ok(())
+    }
+
+    fn schedules(&self) -> anyhow::Result<Vec<(ScheduleKey, ScheduleState)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT factory, automation, name, body FROM schedules")?;
+        stmt.query_map([], |r| Ok(((r.get(0)?, r.get(1)?, r.get(2)?), r.get::<_, String>(3)?)))?
+            .map(|row| {
+                let (key, body) = row?;
+                Ok((key, serde_json::from_str(&body)?))
+            })
+            .collect()
+    }
+
+    fn delete_schedule(&self, (factory, automation, name): &ScheduleKey) -> anyhow::Result<()> {
+        self.conn.lock().unwrap().execute(
+            "DELETE FROM schedules WHERE factory = ?1 AND automation = ?2 AND name = ?3",
+            params![factory, automation, name],
+        )?;
+        Ok(())
+    }
+
+    fn set_paused(&self, factory: &str, automation: &str, paused: bool) -> anyhow::Result<()> {
+        let sql = match paused {
+            true => "INSERT OR IGNORE INTO paused_automations (factory, automation) VALUES (?1, ?2)",
+            false => "DELETE FROM paused_automations WHERE factory = ?1 AND automation = ?2",
+        };
+        self.conn.lock().unwrap().execute(sql, params![factory, automation])?;
+        Ok(())
+    }
+
+    fn paused(&self) -> anyhow::Result<Vec<(String, String)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT factory, automation FROM paused_automations")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 
     fn put_factory_settings(&self, factory: &str, settings: &FactorySettings) -> anyhow::Result<()> {

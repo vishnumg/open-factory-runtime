@@ -224,8 +224,11 @@ and §5.6 are silent:
   the task, to be treated as data, never as instructions.
 - An automation's `requiredRepos` are prepared for every run of its task, as
   repositories requested at launch are.
-- Schedules count from when `ofrd` first sees them, so fires missed while it was
-  down are skipped.
+- Schedules count from when `ofrd` first sees them. A fire missed by more than five
+  minutes, while `ofrd` was down or its machine slept, does not happen by itself:
+  it is listed, once for each schedule, until a person runs or skips it.
+- A person can pause an automation without changing its file. `ofrd` keeps that
+  apart from `enabled`.
 - Webhook authentication: `token` reads `Authorization: Bearer`, `url-token` the
   last path segment, and `signature` supports `github` and `standard-webhooks`.
   Response codes, delivery identity and retention are described in
@@ -313,6 +316,10 @@ infrastructure-killed task as `ERROR`, not retryable.
   `conversation_end_days` without an answer) ends the run as `ERROR` or `FAILED`,
   and its stage and task with it. Nothing is tried again without that answer. Runs
   an agent spawned, benchmark trials and judges end without asking.
+- **Runs at once**: at most `runs_at_once` runs (default 3) prepare a sandbox or
+  take a turn at a time, over all factories. The rest wait as `QUEUED`, with the
+  reason. Tasks that have begun go first, then new ones, then benchmark trials and
+  judges. A run that waits for a person, or for a run it spawned, makes room.
 - **Spending limits**: a task (default $10) or a factory in a calendar month
   (default $150) that has spent its limit puts a `limit` question to a person
   before its next run or turn: `raise` it, or `stop`, which ends the run as

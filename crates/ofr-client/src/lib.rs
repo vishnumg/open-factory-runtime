@@ -16,10 +16,11 @@ use hyper::body::Incoming;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use ofr_types::{
-    Activity, AddFactory, Answer, AutomationView, ChangeSettings, CheckStart, DeliverableId, DeliveryView, ErrorBody,
-    FactoryChanges, FactoryConfig, FactoryFileContent, FactoryFileView, FactorySettingsView, FactoryView,
-    FireAutomation, GitHubFolder, InitFactory, QuestionView, RepoRequest, RunState, SecretScope, SecretStatus,
-    SecretView, SetSecret, StartCheck, SubmitTask, SystemView, TaskView, ValidateFactory, Validation, VersionView,
+    Activity, AddFactory, Answer, AnswerMissed, AutomationView, ChangeSettings, CheckStart, DeliverableId,
+    DeliveryView, ErrorBody, FactoryChanges, FactoryConfig, FactoryFileContent, FactoryFileView, FactorySettingsView,
+    FactoryView, FireAutomation, GitHubFolder, InitFactory, MissedAnswered, MissedStart, PauseAutomation, QuestionView,
+    RepoRequest, RunState, SecretScope, SecretStatus, SecretView, SetSecret, StartCheck, SubmitTask, SystemView,
+    TaskView, ValidateFactory, Validation, VersionView,
 };
 use serde::de::DeserializeOwned;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -565,6 +566,28 @@ impl Client {
             None,
         )
         .await
+    }
+
+    /// `PUT /v1/factories/{f}/automations/{a}/paused`
+    pub async fn pause_automation(&self, factory: &str, automation: &str, paused: bool) -> Result<AutomationView> {
+        let path = format!(
+            "/v1/factories/{}/automations/{}/paused",
+            encode(factory),
+            encode(automation)
+        );
+        self.call(Method::PUT, &path, Self::json(&PauseAutomation { paused }))
+            .await
+    }
+
+    /// `GET /v1/missed`
+    pub async fn missed(&self) -> Result<Vec<MissedStart>> {
+        self.call(Method::GET, "/v1/missed", None).await
+    }
+
+    /// `POST /v1/missed/{id}`: run or skip a missed start.
+    pub async fn answer_missed(&self, id: &str, answer: &AnswerMissed) -> Result<MissedAnswered> {
+        self.call(Method::POST, &format!("/v1/missed/{}", encode(id)), Self::json(answer))
+            .await
     }
 
     /// `POST /v1/factories/{f}/automations/{a}/fire`: start an automation's task now.

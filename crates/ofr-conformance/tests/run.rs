@@ -4559,6 +4559,300 @@ async fn schedules_fire_and_automations_can_be_fired_by_hand() {
     ofrd.stop().await;
 }
 
+/// ofrd that lets one run work at a time.
+async fn one_at_a_time(dir: DataDir) -> Ofrd {
+    Ofrd::start_tuned(dir, &[], STUB_LOGIN, |c| c.runs_at_once = Some(1)).await
+}
+
+/// Until the task's run waits for its turn to work.
+async fn waits_for_a_place(c: &Client, task: &TaskView) -> String {
+    for _ in 0..100 {
+        let run = c.task(&task.id.to_string()).await.unwrap().runs.remove(0);
+        if let (RunState::Queued, Some(reason)) = (run.state, run.reason) {
+            return reason;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("the run does not wait");
+}
+
+/// Only so many runs work at once (`runs_at_once`, ofr's choice): the rest wait
+/// as QUEUED and say why. A run that waits for a person makes room.
+#[tokio::test(flavor = "multi_thread")]
+async fn runs_wait_while_as_many_work_as_may() {
+    if !docker_available().await {
+        return;
+    }
+    let ofrd = one_at_a_time(DataDir::new()).await;
+    let c = &ofrd.client;
+    let f = basic("", "description: helps");
+    let first = submit(c, f.path(), Some("helper"), "once: sleep: 4\nonce: fail\nsay: first").await;
+    until(c, &first, 0, |a| {
+        matches!(
+            &a.kind,
+            ActivityKind::RunState {
+                state: RunState::Inprogress,
+                ..
+            }
+        )
+    })
+    .await;
+    let second = submit(c, f.path(), Some("helper"), "say: second").await;
+    let third = submit(c, f.path(), Some("helper"), "say: third").await;
+    assert!(waits_for_a_place(c, &second).await.contains("1 run is working"));
+    waits_for_a_place(c, &third).await;
+    let view = c.task(&second.id.to_string()).await.unwrap();
+    assert_eq!(view.state, RunState::Queued);
+
+    // Stopped while it waits: it never had a sandbox.
+    c.cancel(&third.id.to_string()).await.unwrap();
+    let (third, _) = finish(c, &third).await;
+    assert_eq!(third.state, RunState::Cancelled);
+
+    let (q, _) = asks_to_retry(c, &first, 0).await;
+    let (second, _) = finish(c, &second).await;
+    assert_eq!(
+        (second.state, second.runs[0].reason.clone()),
+        (RunState::Succeeded, None)
+    );
+    let first_id = first.id.to_string();
+    assert_eq!(c.task(&first_id).await.unwrap().state, RunState::Blocked);
+    c.answer_question(&first_id, q.id, &choose("retry", "")).await.unwrap();
+    assert_eq!(finish(c, &first).await.0.state, RunState::Succeeded);
+    ofrd.stop().await;
+}
+
+/// A run that waits for one it spawned leaves its place to it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_spawned_run_takes_the_place_of_its_caller() {
+    if !docker_available().await {
+        return;
+    }
+    let ofrd = one_at_a_time(DataDir::new()).await;
+    let c = &ofrd.client;
+    let f = basic("", "description: helps\nspawnableBy: [foreman, helper]");
+    let script = "spawn: helper: spawn: helper: say: grandchild~say: child\nspawn: helper: say: again\nsay: done";
+    let task = submit(c, f.path(), None, script).await;
+    let done = tokio::time::timeout(Duration::from_secs(60), finish(c, &task)).await;
+    let (task, activity) = done.expect("it waits for itself");
+    assert_eq!(task.state, RunState::Succeeded);
+    assert_eq!(messages(&activity).last().unwrap(), "done");
+    assert_eq!(task.runs.len(), 4);
+    let queued = activity
+        .iter()
+        .any(|a| matches!(&a.kind, ActivityKind::RunState { reason: Some(_), .. }));
+    assert!(!queued, "nobody else wanted the place: {activity:#?}");
+    ofrd.stop().await;
+}
+
+/// A run that waits for a place when ofrd stops waits on after the restart:
+/// nothing of it was cut off.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_waiting_for_a_place_outlives_a_restart() {
+    if !docker_available().await {
+        return;
+    }
+    let ofrd = one_at_a_time(DataDir::new()).await;
+    let f = basic("", "description: helps");
+    let first = submit(&ofrd.client, f.path(), Some("helper"), "sleep: 60").await;
+    until(&ofrd.client, &first, 0, |a| {
+        matches!(
+            &a.kind,
+            ActivityKind::RunState {
+                state: RunState::Inprogress,
+                ..
+            }
+        )
+    })
+    .await;
+    let second = submit(&ofrd.client, f.path(), Some("helper"), "say: second").await;
+    waits_for_a_place(&ofrd.client, &second).await;
+    let ofrd = one_at_a_time(ofrd.stop().await).await;
+    let (second, activity) = finish(&ofrd.client, &second).await;
+    assert_eq!(second.state, RunState::Succeeded, "{activity:#?}");
+    assert!(second.questions.is_empty());
+    ofrd.client.cancel(&first.id.to_string()).await.unwrap();
+    ofrd.stop().await;
+}
+
+/// Schedules that came due while ofrd was off (ofr's choice): listed once,
+/// however many there were, until a person runs or skips them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_missed_schedule_waits_for_a_person() {
+    use ofr_core::Store as _;
+    use ofr_types::{AnswerMissed, MissedAction};
+    if !docker_available().await {
+        return;
+    }
+    let f = basic("", "description: helps");
+    let add = |name: &str, cron: &str| {
+        let dir = f.path().join("automations").join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let front = format!(
+            "worker: helper\ntriggers:\n  - provider: schedule\n    event: cron_fired\n    schedule: {{name: x, cron: \"{cron}\"}}"
+        );
+        std::fs::write(dir.join("automation.md"), automation(&front, &format!("say: {name}"))).unwrap();
+    };
+    // Three days from now, so none comes due, or came due just now, on its own.
+    let day = jiff::Timestamp::now()
+        .checked_add(jiff::SignedDuration::from_hours(72))
+        .unwrap();
+    for name in ["weekly", "skipped", "paused"] {
+        add(name, &format!("0 9 * * {}", day.strftime("%w")));
+    }
+    let ofrd = Ofrd::start(&[]).await;
+    let c = &ofrd.client;
+    c.add_factory(&f.path().to_string_lossy()).await.unwrap();
+    assert!(c.pause_automation("case", "paused", true).await.unwrap().paused);
+    let key = |name: &str| ("case".to_string(), name.to_string(), "x".to_string());
+    let open = |data: &Path| ofr_store_sqlite::SqliteStore::open(&data.join("ofr.db"), &data.join("blobs")).unwrap();
+    let store = open(&ofrd.data);
+    for _ in 0..100 {
+        if store.schedules().unwrap().len() == 3 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    drop(store);
+
+    // Off for three Mondays, then for one more.
+    let week = jiff::SignedDuration::from_hours(7 * 24);
+    let mut ofrd = ofrd;
+    let mut last = jiff::Timestamp::now();
+    let mut first_id = None;
+    for (weeks, count) in [(3, 3), (1, 4)] {
+        let dir = ofrd.stop().await;
+        let store = open(&dir.path().join("data"));
+        for (key, mut state) in store.schedules().unwrap() {
+            last = state.next.checked_sub(week).unwrap();
+            state.next = state.next.checked_sub(week * weeks).unwrap();
+            store.put_schedule(&key, &state).unwrap();
+        }
+        drop(store);
+        ofrd = Ofrd::start_in(dir, &[], STUB_LOGIN).await;
+        let missed = missed_starts(&ofrd.client, 2, count).await;
+        assert_eq!(
+            missed.iter().map(|m| m.automation.as_str()).collect::<Vec<_>>(),
+            ["skipped", "weekly"]
+        );
+        let m = &missed[1];
+        assert_eq!((m.factory.as_str(), m.schedule.as_deref()), ("case", Some("x")));
+        assert_eq!(m.due_at, last);
+        assert_eq!(*first_id.get_or_insert(m.id.clone()), m.id, "still the same one");
+    }
+    let c = &ofrd.client;
+    assert!(
+        c.tasks(&Default::default()).await.unwrap().is_empty(),
+        "nothing starts by itself"
+    );
+    let missed = c.missed().await.unwrap();
+    let answer = |action| AnswerMissed {
+        action,
+        by: Some("dana".into()),
+    };
+    let skipped = c
+        .answer_missed(&missed[0].id, &answer(MissedAction::Skip))
+        .await
+        .unwrap();
+    assert!(skipped.task.is_none());
+    let run = c
+        .answer_missed(&missed[1].id, &answer(MissedAction::Run))
+        .await
+        .unwrap();
+    let task = run.task.unwrap();
+    let trigger = task.trigger.clone().unwrap();
+    assert_eq!(
+        (
+            trigger.automation.as_str(),
+            trigger.schedule.as_deref(),
+            trigger.fired_by.as_deref()
+        ),
+        ("weekly", Some("x"), Some("dana"))
+    );
+    assert_eq!(messages(&finish(c, &task).await.1), ["weekly"]);
+    let again = c.answer_missed(&missed[1].id, &answer(MissedAction::Run)).await;
+    assert!(matches!(again, Err(ofr_client::Error::Api { status, .. }) if status.as_u16() == 404));
+    assert!(c.missed().await.unwrap().is_empty());
+    let next = c.automations("case").await.unwrap()[2].triggers[0].next_fire.unwrap();
+    assert!(next > jiff::Timestamp::now());
+    let store = open(&ofrd.data);
+    let (_, state) = store
+        .schedules()
+        .unwrap()
+        .into_iter()
+        .find(|(k, _)| *k == key("weekly"))
+        .unwrap();
+    assert!(state.missed.is_none(), "answered for good");
+
+    // A schedule that goes takes what it missed with it.
+    for _ in 0..100 {
+        // The task closes just after its run ends.
+        if c.remove_factory("case").await.is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(store.schedules().unwrap().is_empty());
+    ofrd.stop().await;
+}
+
+async fn missed_starts(c: &Client, len: usize, count: u64) -> Vec<ofr_types::MissedStart> {
+    for _ in 0..100 {
+        let missed = c.missed().await.unwrap();
+        if missed.len() == len && missed.iter().all(|m| m.count == count) {
+            return missed;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("not {len} missed starts of {count}: {:#?}", c.missed().await);
+}
+
+/// An automation a person paused (ofr's choice) starts nothing by itself, also
+/// after a restart, whatever its trigger.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_paused_automation_starts_nothing() {
+    if !docker_available().await {
+        return;
+    }
+    let ofrd = Ofrd::start(&[("CI_TOKEN", "tok-ci-123456")]).await;
+    let front = "worker: helper\ntriggers:\n  - provider: webhook\n    event: received\n    filter:\n      webhook_ids: [ci]\n  - provider: schedule\n    event: cron_fired\n    schedule: {cron: \"0 9 * * 1\"}";
+    let f = basic("secrets: [CI_TOKEN]\n", "description: helps");
+    for (path, text) in [
+        ("webhooks/ci.yaml", "secretName: CI_TOKEN\n".to_string()),
+        ("automations/on-ci/automation.md", automation(front, "say: hi")),
+    ] {
+        let path = f.path().join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    let c = &ofrd.client;
+    c.add_factory(&f.path().to_string_lossy()).await.unwrap();
+    let paused = c.pause_automation("case", "on-ci", true).await.unwrap();
+    assert!(paused.paused && paused.enabled);
+    assert!(paused.triggers.iter().all(|t| t.next_fire.is_none()));
+    let missing = c.pause_automation("case", "nope", true).await.unwrap_err();
+    assert!(missing.to_string().contains("no automation `nope`"), "{missing}");
+
+    let ofrd = Ofrd::start_in(ofrd.stop().await, &[("CI_TOKEN", "tok-ci-123456")], STUB_LOGIN).await;
+    let c = &ofrd.client;
+    let hit = async |id: &str| {
+        let bearer = [("authorization", "Bearer tok-ci-123456"), ("webhook-id", id)];
+        let body = format!("{{\"id\": \"{id}\"}}");
+        let (status, answer) = hook(&ofrd, "/hooks/case/webhooks/ci", &bearer, body.as_bytes()).await;
+        assert!((200..300).contains(&status), "{answer}");
+        started_by(&ofrd, "case", &answer["deliveryId"]).await.len()
+    };
+    assert!(c.automations("case").await.unwrap()[0].paused);
+    assert_eq!(hit("1").await, 0);
+    let by_hand = c.fire("case", "on-ci", &Default::default()).await.unwrap();
+    finish(c, &by_hand).await;
+
+    let resumed = c.pause_automation("case", "on-ci", false).await.unwrap();
+    assert!(!resumed.paused && resumed.triggers[1].next_fire.is_some());
+    assert_eq!(hit("2").await, 1);
+    ofrd.stop().await;
+}
+
 /// ofr's event catalogs (§5.4 leaves names and filter keys to the runtime):
 /// a factory whose automations ofr cannot run is refused with diagnostics.
 #[tokio::test(flavor = "multi_thread")]

@@ -1006,8 +1006,62 @@ pub struct AutomationView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
     pub enabled: bool,
+    /// A person paused it here: its triggers start nothing until they resume it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub paused: bool,
     pub target: Target,
     pub triggers: Vec<TriggerSummary>,
+}
+
+/// `PUT /v1/factories/{f}/automations/{a}/paused`
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PauseAutomation {
+    pub paused: bool,
+}
+
+/// A schedule's start that did not happen because ofrd was not running, or
+/// its machine slept. It waits for a person to run or skip it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MissedStart {
+    pub id: String,
+    pub factory: String,
+    pub automation: String,
+    /// The schedule's `name`, when it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule: Option<String>,
+    /// When it was due: the last time, when it missed several.
+    pub due_at: Timestamp,
+    /// How many it missed. They are run or skipped as one.
+    pub count: u64,
+}
+
+/// `POST /v1/missed/{id}`
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AnswerMissed {
+    pub action: MissedAction,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MissedAction {
+    /// Start the automation's task now, once.
+    Run,
+    Skip,
+}
+
+/// What became of a missed start.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MissedAnswered {
+    pub missed: MissedStart,
+    /// The task it started, when it was run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<TaskView>,
 }
 
 /// One of an automation's triggers.

@@ -187,6 +187,8 @@ pub struct Config {
     /// Hours a turn may go without any output before it counts as cut off
     /// and asks whether to try again. Default: 2; 0 lets it wait forever.
     pub turn_silence_hours: Option<u64>,
+    /// How many runs work at once; the rest wait. Default: 3; 0 sets no limit.
+    pub runs_at_once: Option<usize>,
     /// The IPv4 range each run with a networkPolicy takes a /29 subnet
     /// from, skipping subnets already in use. Default: `10.213.0.0/16`.
     pub policy_subnets: Option<String>,
@@ -492,6 +494,7 @@ ingress_url = "https://ofr.example.com"
 conversation_sleep_minutes = 10
 conversation_end_days = 2
 turn_silence_hours = 0
+runs_at_once = 5
 policy_subnets = "10.99.0.0/20"
 min_free_disk_gb = 0
 
@@ -514,6 +517,7 @@ path = "/{factory}"
             (Some(10), Some(2))
         );
         assert_eq!(c.turn_silence_hours, Some(0));
+        assert_eq!(c.runs_at_once, Some(5));
         assert_eq!(c.socket(), PathBuf::from("/tmp/ofrd.sock"));
         assert_eq!(c.github_token_secret(), "OFR_CLONE_TOKEN");
         assert_eq!(Config::default().github_token_secret(), "GITHUB_TOKEN");

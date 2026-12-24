@@ -9,7 +9,7 @@ command talks to the `ofrd` daemon.
 - [Tasks](#tasks): `run`, `ps`, `attach`, `answer`, `say`, `end`, `deliverables`, `cancel`
 - [Factories](#factories): `factory add`, `factory ls`, `factory new`, `factory limits`, `factory update`, `factory rm`
 - [Secrets](#secrets): `secret ls`, `secret set`, `secret rm`
-- [Automations](#automations): `automation ls`, `automation fire`, `deliveries`
+- [Automations](#automations): `automation ls`, `automation fire`, `automation pause`, `automation resume`, `missed`, `deliveries`
 - [Exit codes](#exit-codes)
 
 ## Global options
@@ -198,9 +198,13 @@ It takes `-f DIR` or `--factory NAME` to choose the factory. See
 | --- | --- |
 | `ofr automation ls` | Lists automations with their target, trigger, each schedule's next fire and each webhook's URL. |
 | `ofr automation fire NAME [--payload FILE] [--by NAME] [-d]` | Starts an automation's task now, as if its trigger had fired, and follows it. `--payload` hands a JSON file to the task as the event's payload. Works for disabled automations too. |
+| `ofr automation pause NAME` | Pauses an automation: its triggers start nothing until `ofr automation resume NAME`. No file changes. |
+| `ofr missed` | Lists starts that schedules missed while `ofrd` was not running, over all factories. |
+| `ofr missed run ID [--by NAME] [-d]` | Starts a missed start's task now, and follows it. |
+| `ofr missed skip ID` | Forgets a missed start. |
 | `ofr deliveries [-n N]` | Lists recent webhook deliveries, newest first: what arrived, whether it was refused or a duplicate, and which tasks it started. Default 20. |
 
-Each takes `-f DIR` or `--factory NAME` to choose the factory. See
+Each but `ofr missed` takes `-f DIR` or `--factory NAME` to choose the factory. See
 [Automations and webhooks](automations.md).
 
 ## Exit codes

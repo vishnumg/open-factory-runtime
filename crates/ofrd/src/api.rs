@@ -13,9 +13,10 @@ use axum::{Json, Router};
 use futures::{Stream, StreamExt};
 use ofr_core::{ActivityFilter, Runtime, RuntimeError, ScoreFilter, TaskFilter};
 use ofr_types::{
-    API_VERSION, AddFactory, Answer, ChangeSettings, CheckStart, DeliveredFile, ErrorBody, FactoryChanges,
-    FactorySettingsView, FireAutomation, FolderEntry, FolderListing, QuestionView, SecretScope, SecretStatus,
-    SecretView, SetSecret, StartCheck, SubmitTask, SystemView, ValidateFactory, Validation, VersionView,
+    API_VERSION, AddFactory, Answer, AnswerMissed, ChangeSettings, CheckStart, DeliveredFile, ErrorBody,
+    FactoryChanges, FactorySettingsView, FireAutomation, FolderEntry, FolderListing, MissedAnswered, MissedStart,
+    PauseAutomation, QuestionView, SecretScope, SecretStatus, SecretView, SetSecret, StartCheck, SubmitTask,
+    SystemView, ValidateFactory, Validation, VersionView,
 };
 use serde::Deserialize;
 use subtle::ConstantTimeEq;
@@ -28,6 +29,7 @@ const IDEMPOTENCY_KEY: &str = "idempotency-key";
 /// from outside; its ingress URL completes automations' URLs.
 pub fn router(rt: Runtime, system: SystemView) -> Router {
     let automations_url = system.ingress_url.clone();
+    let paused_url = automations_url.clone();
     Router::new()
         .route("/v1/version", get(version))
         .route("/v1/system", get(move || std::future::ready(Json(system.clone()))))
@@ -49,6 +51,12 @@ pub fn router(rt: Runtime, system: SystemView) -> Router {
             get(move |state, path| automations(state, path, automations_url.clone())),
         )
         .route("/v1/factories/{f}/automations/{a}/fire", post(fire))
+        .route(
+            "/v1/factories/{f}/automations/{a}/paused",
+            put(move |state, path, body| pause(state, path, body, paused_url.clone())),
+        )
+        .route("/v1/missed", get(missed))
+        .route("/v1/missed/{id}", post(answer_missed))
         .route("/v1/factories/{f}/deliveries", get(deliveries))
         .route("/v1/factories/{f}/scores", get(factory_scores))
         .route("/v1/factories/{f}/benchmarks/{suite}/runs", post(start_benchmark))
@@ -392,12 +400,38 @@ async fn automations(
     base: Option<String>,
 ) -> ApiResult<Vec<ofr_types::AutomationView>> {
     let mut list = rt.automations(&f)?;
-    if let Some(base) = base {
-        for t in list.iter_mut().flat_map(|a| a.triggers.iter_mut()) {
-            t.url = t.path.as_ref().map(|p| format!("{}{p}", base.trim_end_matches('/')));
-        }
-    }
+    with_urls(&mut list, base.as_deref());
     Ok(Json(list))
+}
+
+fn with_urls(list: &mut [ofr_types::AutomationView], base: Option<&str>) {
+    let Some(base) = base else { return };
+    for t in list.iter_mut().flat_map(|a| a.triggers.iter_mut()) {
+        t.url = t.path.as_ref().map(|p| format!("{}{p}", base.trim_end_matches('/')));
+    }
+}
+
+async fn pause(
+    State(rt): State<Runtime>,
+    Path((f, a)): Path<(String, String)>,
+    Json(body): Json<PauseAutomation>,
+    base: Option<String>,
+) -> ApiResult<ofr_types::AutomationView> {
+    let mut view = rt.pause_automation(&f, &a, body.paused)?;
+    with_urls(std::slice::from_mut(&mut view), base.as_deref());
+    Ok(Json(view))
+}
+
+async fn missed(State(rt): State<Runtime>) -> Json<Vec<MissedStart>> {
+    Json(rt.missed())
+}
+
+async fn answer_missed(
+    State(rt): State<Runtime>,
+    Path(id): Path<String>,
+    Json(body): Json<AnswerMissed>,
+) -> ApiResult<MissedAnswered> {
+    Ok(Json(rt.answer_missed(&id, body).await?))
 }
 
 async fn fire(

@@ -73,6 +73,11 @@ pub async fn runtime(config: &Config) -> anyhow::Result<Runtime> {
             Some(0) => None,
             Some(h) => Some(std::time::Duration::from_secs(h * 3600)),
         },
+        runs_at_once: match config.runs_at_once {
+            None => defaults.runs_at_once,
+            Some(0) => None,
+            some => some,
+        },
         follow_interval: defaults.follow_interval,
         identity_key: Some(data.join("oidc-signing-key.der")),
         secrets_file: Some(data.join("secrets.json")),

@@ -235,6 +235,17 @@ you had said `stop`.
 A run started with `spawn_worker` does not ask: its failure goes back to the agent
 that started it. Benchmark trials and judges do not ask either.
 
+## How many work at once
+
+At most `runs_at_once` runs (default 3) prepare a sandbox or take a turn at the same
+time, over all factories. The others wait as `QUEUED`, and their `reason` says so. A
+run that waits for you, at a gate or with a question, makes room for another, and so
+does one that waits for a worker it spawned.
+
+A task that has begun goes before one that has not, and both go before benchmark
+trials and scorers' judges. Waiting does not count as silence, and a run that waits
+when `ofrd` stops waits on after the restart.
+
 ## Deliverables
 
 An agent hands over a finished file or a link with the `deliver` tool of the `ofr`

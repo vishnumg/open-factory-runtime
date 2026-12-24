@@ -148,9 +148,9 @@ A program such as a web UI then shows a button for each. It answers with
 Free text without a `choice` still answers any gate.
 
 A task waiting for an answer sleeps like an idle conversation: after
-`conversation_sleep_minutes` (default 30) its sandboxes stop, the blueprint's
-driver included, and keep their files. The answer starts them again, and each
-worker resumes its session.
+`conversation_sleep_minutes` (default 30) with no output from an agent, its
+sandboxes stop, the blueprint's driver included, and keep their files. The
+answer starts them again, and each worker resumes its session.
 
 When no edge's condition holds, the worker asks a question instead of guessing,
 and the run is `BLOCKED` until `ofr answer` replies.
@@ -176,10 +176,10 @@ message.
   worker run and conversation it had.
 - `ofr end TASK` ends the conversation. The foreman can also end it with its
   `end_task` tool. Either way, the task ends `SUCCEEDED`.
-- After `conversation_sleep_minutes` (default 30) with no message, the sandbox
-  stops; your next message starts it again and resumes the session. The
-  sandboxes of its blueprint's stages stop too, and start again when a follow-up
-  returns to them. Those of runs that have finished, such as workers the foreman
+- After `conversation_sleep_minutes` (default 30) with no message and no output from
+  an agent, background subagents included, the sandbox stops; your next message
+  starts it again and resumes the session. The sandboxes of its blueprint's
+  stages stop too, and start again when a follow-up returns to them. Those of runs that have finished, such as workers the foreman
   spawned, stay stopped. All are removed when the task ends. After
   `conversation_end_days` (default 7) the task ends `SUCCEEDED`.
 

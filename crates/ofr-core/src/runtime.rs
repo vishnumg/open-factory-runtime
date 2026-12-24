@@ -39,8 +39,9 @@ pub struct RuntimeConfig {
     pub control_listen: Option<SocketAddr>,
     /// The name sandboxes use for the control server's host. `None` asks the runner.
     pub control_host: Option<String>,
-    /// How long a conversation waits for your message before its sandbox
-    /// sleeps (stopped, kept; the next message wakes it).
+    /// How long a task waiting for a person stays idle, with no message and
+    /// no output from its agents, before its sandboxes sleep (stopped, kept;
+    /// the next message wakes them).
     pub conversation_sleep: std::time::Duration,
     /// How long a conversation waits for your message before it ends.
     pub conversation_end: std::time::Duration,
@@ -193,6 +194,9 @@ pub(crate) struct TaskCtx {
     pub unprompted: Mutex<Vec<(RunId, HarnessOutcome)>>,
     /// Signalled when `unprompted` grows.
     pub unprompted_ready: tokio::sync::Notify,
+    /// When an agent of the task last wrote anything, background subagents
+    /// included, or a person last sent it a message.
+    last_active: Mutex<tokio::time::Instant>,
     /// Set when a person ends the conversation, with who did.
     pub end_requested: Mutex<Option<Option<String>>>,
     /// Set for a scorer's judge run: the labels `submit_score` takes. A judge
@@ -206,6 +210,16 @@ pub(crate) struct TaskCtx {
 }
 
 impl TaskCtx {
+    /// Someone wrote: the time until the task's sandboxes sleep starts again.
+    pub fn touch(&self) {
+        *self.last_active.lock().unwrap() = tokio::time::Instant::now();
+    }
+
+    /// When the task, which began to wait at `since`, has been idle for `period`.
+    pub fn idle_at(&self, since: tokio::time::Instant, period: std::time::Duration) -> tokio::time::Instant {
+        since.max(*self.last_active.lock().unwrap()) + period
+    }
+
     /// The run spec for a run of `worker`: the automation's for the root
     /// worker, when an automation started the task, else the worker's own.
     pub fn run_spec(&self, worker: &str) -> RunSpec {
@@ -352,6 +366,7 @@ impl Inner {
         let mut inbox = ctx.inbox.lock().unwrap();
         self.adapters.store.queue_message(ctx.id, &message)?;
         inbox.push(message);
+        ctx.touch();
         ctx.inbox_ready.notify_one();
         Ok(())
     }
@@ -1350,6 +1365,7 @@ fn new_ctx(
         conversation,
         inbox: Mutex::new(vec![]),
         inbox_ready: tokio::sync::Notify::new(),
+        last_active: Mutex::new(tokio::time::Instant::now()),
         unprompted: Mutex::new(vec![]),
         unprompted_ready: tokio::sync::Notify::new(),
         end_requested: Mutex::new(None),
@@ -2570,7 +2586,8 @@ pub(crate) async fn ask(
     // Like a conversation, a run waiting for answers sleeps when idle; the
     // turn that takes the answers wakes it.
     let mut waiting = futures::future::join_all(waiting);
-    let sleep_at = tokio::time::Instant::now() + inner.config.conversation_sleep;
+    let since = tokio::time::Instant::now();
+    let mut sleep_at = since + inner.config.conversation_sleep;
     let mut slept = false;
     let answers = loop {
         tokio::select! {
@@ -2583,12 +2600,17 @@ pub(crate) async fn ask(
                 return Err(Stop::cancelled());
             }
             _ = tokio::time::sleep_until(sleep_at), if !slept => {
+                // An agent that still works in the background keeps it awake.
+                sleep_at = ctx.idle_at(since, inner.config.conversation_sleep);
+                if sleep_at > tokio::time::Instant::now() {
+                    continue;
+                }
                 slept = true;
                 sleep_idle(
                     inner,
                     ctx,
                     live,
-                    "nobody has answered for a while, so the sandbox sleeps, with the finished runs' sandboxes; the answer wakes it",
+                    "nobody has answered or worked for a while, so the sandbox sleeps, with the finished runs' sandboxes; the answer wakes it",
                 )
                 .await;
             }
@@ -3091,7 +3113,9 @@ async fn start_session(
     mcp_servers.insert(CONTROL_SERVER_NAME.into(), entry);
 
     let blob = raw_log(&inner.adapters.store.blob_dir(), run.id);
+    let task = ctx.clone();
     let raw = move |line: &str| {
+        task.touch();
         if let Some(f) = &blob {
             let _ = writeln!(f.lock().unwrap(), "{line}");
         }

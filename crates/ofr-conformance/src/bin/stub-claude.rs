@@ -35,6 +35,9 @@
 //!   when a background task ends, writing REPORT and then following SCRIPT,
 //!   when there is one.
 //!
+//! - `mutter: SECONDS`: the agent starts a background subagent that writes
+//!   `still going N` twice a second for SECONDS.
+//!
 //! With `--replay-user-messages`, it prints each message back as it takes it.
 //!
 //! Like claude, it keeps each session's messages in its home directory, and
@@ -259,6 +262,19 @@ async fn turn(session: &str, mcp: &Value, prompt: &str, n: &mut u32) -> (String,
                                "session_id": session, "num_turns": 1, "duration_ms": 1, "total_cost_usd": 0.0,
                                "origin": {"kind": "task-notification"}}),
                     );
+                });
+            }
+            "mutter" => {
+                let secs: u64 = rest.parse().unwrap_or(1);
+                let session = session.to_string();
+                std::thread::spawn(move || {
+                    for i in 1..=secs * 2 {
+                        std::thread::sleep(std::time::Duration::from_millis(500));
+                        out(
+                            json!({"type": "assistant", "parent_tool_use_id": "toolu_mutter", "session_id": session,
+                                   "message": {"role": "assistant", "content": [{"type": "text", "text": format!("still going {i}")}]}}),
+                        );
+                    }
                 });
             }
             "exit" => std::process::exit(rest.parse().unwrap_or(1)),

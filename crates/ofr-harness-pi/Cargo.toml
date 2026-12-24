@@ -1,0 +1,18 @@
+[package]
+name = "ofr-harness-pi"
+description = "ofr's pi harness: drives pi's RPC mode in a run's sandbox"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+ofr-core.workspace = true
+ofr-harness-kit.workspace = true
+ofr-ofs.workspace = true
+ofr-types.workspace = true
+serde_json.workspace = true
+tokio.workspace = true

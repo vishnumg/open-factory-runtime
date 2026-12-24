@@ -12,8 +12,8 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures::Stream;
-use ofr_ofs::RunSpec;
 use ofr_ofs::model::{InstanceShape, RunnerFile};
+use ofr_ofs::{ResolvedHarness, RunSpec};
 use ofr_types::{
     Activity, ActivityKind, BenchmarkRunId, DeliveryView, FactoryView, QuestionView, RunId, RunState, RunView,
     ScoreView, SecretSource, SendMessage, TaskId, TaskView,
@@ -407,24 +407,26 @@ pub struct HarnessOutcome {
 #[async_trait]
 pub trait Harness: Send + Sync {
     /// The variables the harness logs in with under `auth.source: environment`,
-    /// such as `CLAUDE_CODE_OAUTH_TOKEN`. Core looks each one up in the run's
-    /// factory's secrets, so a login comes from ofrd's environment or is set
-    /// through the API.
-    fn login_secrets(&self) -> &'static [&'static str] {
-        &[]
+    /// such as `CLAUDE_CODE_OAUTH_TOKEN`, for a run with this harness block: an
+    /// agent that works with several model providers needs the login of its
+    /// model's. Core looks each one up in the run's factory's secrets, so a
+    /// login comes from ofrd's environment or is set through the API.
+    fn login_secrets(&self, harness: &ResolvedHarness) -> Vec<String> {
+        let _ = harness;
+        vec![]
     }
     /// Variables passed along with a login when they have a value, such as
     /// `ANTHROPIC_BASE_URL`. They are not a login themselves.
-    fn login_settings(&self) -> &'static [&'static str] {
-        &[]
+    fn login_settings(&self) -> Vec<String> {
+        vec![]
     }
     /// Host paths the sandbox needs, such as the harness binary.
     fn mounts(&self) -> Vec<Mount>;
     /// The hosts the harness itself connects to, such as its model provider's
-    /// API, given the run's login. A run with a network policy may always
-    /// reach them (platform egress).
-    fn hosts(&self, auth: &HarnessAuthValue) -> Vec<String> {
-        let _ = auth;
+    /// API, given the run's harness block and login. A run with a network
+    /// policy may always reach them (platform egress).
+    fn hosts(&self, harness: &ResolvedHarness, auth: &HarnessAuthValue) -> Vec<String> {
+        let _ = (harness, auth);
         vec![]
     }
     /// Start a session. One run is one session; inline stages and gate answers

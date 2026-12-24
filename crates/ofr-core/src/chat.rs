@@ -129,7 +129,9 @@ async fn your_turn(inner: &Arc<Inner>, ctx: &Arc<TaskCtx>, live: &mut Live) -> R
         outputs: None,
         note: None,
         opened_at: Timestamp::now(),
+        answers: vec![],
         answer: None,
+        choice: None,
         answered_by: None,
         answered_at: None,
     };

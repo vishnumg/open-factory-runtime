@@ -375,6 +375,16 @@ impl Checker<'_> {
                     format!("`{foreman}` drives the root scope, so it must not be staffed inside a nested scope"),
                 );
             }
+            for (gate, g) in &stage.gates {
+                if let Err(why) = g.answers() {
+                    self.error(
+                        MANIFEST,
+                        &format!("{sp}/gates/{}/x-answers", escape(gate)),
+                        "x-answers",
+                        format!("`x-answers` of gate `{gate}` {why}"),
+                    );
+                }
+            }
             for (i, t) in stage.to.targets().into_iter().enumerate() {
                 if t != "end" && !siblings.contains(t) {
                     let tp = edge_ptr(&format!("{sp}/to"), &stage.to, i);

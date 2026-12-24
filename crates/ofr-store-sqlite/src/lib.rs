@@ -820,7 +820,9 @@ mod tests {
             outputs: Some("'approved'".into()),
             note: None,
             opened_at: Timestamp::now(),
+            answers: vec![],
             answer: None,
+            choice: None,
             answered_by: None,
             answered_at: None,
         };

@@ -167,6 +167,10 @@ where §5.3 is silent:
   checked by the enclosing scope's worker after the scope returns. Every open gate
   must be answered before the stage finishes. The worker judges whether an answer
   satisfies the gate's `outputs`, and may open the gate again.
+- **`x-answers` on a gate** (ofr's extension) lists the answers a person chooses
+  from: different, non-empty texts, checked by `ofr validate`. §5.3 has only
+  `outputs`, a sentence for the worker, which stays what the worker judges by. Text
+  that is one of the answers, in any letter case, counts as choosing it.
 - When no edge's condition holds, the worker ends its turn with a question; the
   run is `BLOCKED` until a person replies.
 - A stage-targeted task starts in the run of the worker driving that stage's

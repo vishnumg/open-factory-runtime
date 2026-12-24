@@ -623,6 +623,7 @@ async fn post_answer(
 ) -> Result<QuestionView, Error> {
     let body = Answer {
         answer: answer.to_string(),
+        choice: None,
         by: answerer(by),
     };
     match &q.gate {
@@ -667,6 +668,7 @@ pub async fn answer(
             // Let ofrd say why: no such gate, or not open.
             let body = Answer {
                 answer: answer.to_string(),
+                choice: None,
                 by: answerer(by),
             };
             return match client
@@ -956,7 +958,9 @@ fn question_of(
         outputs: None,
         note: None,
         opened_at: a.time,
+        answers: vec![],
         answer: None,
+        choice: None,
         answered_by: None,
         answered_at: None,
     }

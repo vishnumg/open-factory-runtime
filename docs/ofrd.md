@@ -157,7 +157,7 @@ ofr ps
 | Variable | Purpose |
 | --- | --- |
 | `CLAUDE_CODE_OAUTH_TOKEN` or `ANTHROPIC_API_KEY` | Claude credentials for runs, unless the harness's `auth` names a secret |
-| Each secret a factory declares | Read by name when a run needs it; never stored |
+| Each secret a factory declares | Read by name when a run needs it, unless a value is [set in ofr](#secrets) |
 | The variable named by `api_token_secret` | The TCP listener's bearer token |
 | `INFISICAL_UNIVERSAL_AUTH_CLIENT_ID`, `INFISICAL_UNIVERSAL_AUTH_CLIENT_SECRET` | The machine identity `ofrd` logs in to Infisical as. Required with `[secrets.infisical]`. |
 | `LANGFUSE_SECRET_KEY`, `LANGFUSE_PUBLIC_KEY` | The Langfuse project's API keys. Required with `[langfuse]`; the public key only without `project_id`. |
@@ -166,21 +166,54 @@ ofr ps
 
 ## Secrets
 
-ofr reads secrets; it does not keep them. A run reads each secret it needs for its
-factory from the secrets adapter: those `factory.yaml` declares, the harness login
-(`CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN`; any one
-is enough) and the clone token named by `forges.github.token_secret`.
+A run reads the secrets it needs by name, as it starts: those `factory.yaml`
+declares, the harness login (`CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY` or
+`ANTHROPIC_AUTH_TOKEN`; any one is enough) and the clone token named by
+`forges.github.token_secret`. The first of these that has a value wins:
 
-`ofrd` looks in two places, in order:
-
-1. **Its own environment.** Set values where `ofrd` starts, or with a tool that
-   injects them, such as `varlock run -- ofrd`, then restart `ofrd`. With
+1. **The task's project**, set in ofr. A project is a repository: the one the task
+   was started with, or the one of the GitHub event that started it. The
+   repositories every task of a factory works on do not count. When a task has two
+   projects with different values for one name, its run stops and says so.
+2. **The factory**, set in ofr.
+3. **Everyone**, set in ofr.
+4. **`ofrd`'s own environment.** Set values where `ofrd` starts, or with a tool
+   that injects them, such as `varlock run -- ofrd`, then restart `ofrd`. With
    [`ofrd-service`](#running-ofrd-as-a-service), that is
-   `ofrd-service secret set NAME` followed by `ofrd-service restart`. A value
-   here wins, for every factory.
-2. **Infisical**, when `[secrets.infisical]` is set. `ofrd` logs in as a machine
+   `ofrd-service secret set NAME` followed by `ofrd-service restart`.
+5. **Infisical**, when `[secrets.infisical]` is set. `ofrd` logs in as a machine
    identity with Universal Auth and reads the factory's folder. Values set in
    Infisical are read again within 15 seconds, without a restart.
+
+A place that cannot be read stops the run with the reason; the run never takes a
+value from further down instead. Harness logins are read together from the first
+place that has any of them, so a project's Claude token is not mixed with an API
+key everyone uses.
+
+### Values set in ofr
+
+```sh
+ofr secret set GITHUB_TOKEN                      # for everyone; asks for the value
+ofr secret set GITHUB_TOKEN --factory software   # for one factory
+ofr secret set GITHUB_TOKEN --project acme/app   # for one repository
+ofr secret rm GITHUB_TOKEN --project acme/app
+```
+
+`ofrd` keeps them in `secrets.json` in its [data directory](#core), not
+encrypted, in a file only its user can read. They need no restart: a run that
+starts, tries again or wakes from sleep reads the values as they are then. A run
+that is awake keeps those it started with.
+
+- `PUT /v1/secrets/{name}` with `{"value"}` sets one, and `DELETE` removes it.
+  `?project=owner/name` or `?factory=` says whom it is for; without either it is
+  for everyone. A project on another forge is `forge:owner/name`.
+- `GET /v1/secrets` lists what is set: `name`, `project` or `factory`, and
+  `setAt`. No request returns a value.
+
+`ofrd`'s own secrets, such as the Slack app's, can be set for everyone too. The
+names `ofrd.toml` and [Environment](#environment) mention for `ofrd` itself, such
+as the API token and the Infisical and Langfuse credentials, are read from its
+environment only.
 
 ### Infisical
 
@@ -208,13 +241,14 @@ is enough) and the clone token named by `forges.github.token_secret`.
 
 `ofrd` refuses to start when the section is set and either variable is missing.
 When Infisical cannot be reached, or refuses the identity, a run that needs a
-secret from it ends `ERROR` with the reason, and `ofr secret ls` shows the
+secret from it stops with the reason, and `ofr secret ls` shows the
 secrets as `unreadable`.
 
 `ofr secret ls` and `GET /v1/factories/{f}/secrets` list every secret the
 factory's runs need, with its role (`declared`, `harnessLogin`, `cloneToken`) and
-its source (`environment` or `infisical`) when it has a value, and `error` when
-the store could not be read. Values are never returned.
+its source (`project`, `factory`, `everyone`, `environment` or `infisical`) when it
+has a value, and `error` when it could not be read. `--project` and `?project=`
+show them as a task on that repository reads them. Values are never returned.
 
 ## Running ofrd as a service
 

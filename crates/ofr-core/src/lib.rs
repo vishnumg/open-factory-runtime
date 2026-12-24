@@ -41,6 +41,7 @@ mod journal;
 mod runtime;
 mod scope;
 mod scoring;
+mod secrets;
 pub mod telemetry;
 pub mod triggers;
 

@@ -77,6 +77,7 @@ pub async fn runtime(config: &Config) -> anyhow::Result<Runtime> {
             Some(h) => Some(std::time::Duration::from_secs(h * 3600)),
         },
         identity_key: Some(data.join("oidc-signing-key.der")),
+        secrets_file: Some(data.join("secrets.json")),
         ingress_url: config.ingress_base_url(),
         telemetry: telemetry::config(config, &data, |name| std::env::var(name).ok())?,
     };

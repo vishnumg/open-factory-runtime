@@ -21,7 +21,7 @@ use ofr_client::{ActivityQuery, Client, TaskQuery};
 use ofr_core::{Adapters, Forge, Harness, Integration, Mount, Runtime, RuntimeConfig};
 use ofr_types::{
     Activity, ActivityKind, Answer, CheckStart, DiagnosticSeverity, EndTask, QuestionKind, RunState, SecretRole,
-    SecretSource, SendMessage, SubmitTask, Target, TaskView,
+    SecretScope, SecretSource, SecretView, SendMessage, SubmitTask, Target, TaskView,
 };
 
 /// The image cases run in. The stub is built on the host, so the image's glibc
@@ -232,6 +232,7 @@ async fn runtime(
     let mut config = RuntimeConfig {
         default_image: image(),
         identity_key: Some(data.join("oidc-signing-key.der")),
+        secrets_file: Some(data.join("secrets.json")),
         ..Default::default()
     };
     tune(&mut config);
@@ -2058,6 +2059,211 @@ async fn the_secrets_status_lists_what_runs_read_and_what_is_missing() {
             "CLAUDE_CODE_OAUTH_TOKEN has 14 chars, ends -99"
         ]
     );
+    ofrd.stop().await;
+}
+
+/// Secret values set through the API (ofr's choice): one belongs to a project,
+/// a factory or everyone, the narrowest wins, before ofrd's environment, and
+/// no value comes back. A run reads them as it starts, without a restart.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_secret_set_through_the_api_reaches_the_runs_it_is_for() {
+    if !docker_available().await {
+        return;
+    }
+    let image = git_image().await;
+    let ofrd = Ofrd::start(&[("DEPLOY_TOKEN", "environment-1")]).await;
+    let c = &ofrd.client;
+    let f = repos_factory(
+        "levels",
+        &image,
+        "secrets: [DEPLOY_TOKEN]\n",
+        "description: writes\nsecrets: [DEPLOY_TOKEN]",
+    );
+    let name = c.add_factory(&f.path().to_string_lossy()).await.unwrap().name;
+    let everyone = SecretScope::default();
+    let factory_only = SecretScope {
+        factory: Some(name.clone()),
+        ..Default::default()
+    };
+    let project = |p: &str| SecretScope {
+        project: Some(p.into()),
+        ..Default::default()
+    };
+    let source = async |p: Option<&str>| {
+        let list = c.factory_secrets_for(&name, p).await.unwrap();
+        list.into_iter().find(|s| s.name == "DEPLOY_TOKEN").unwrap()
+    };
+    let app = "stub:acme/app";
+    assert_eq!(source(Some(app)).await.source, Some(SecretSource::Environment));
+    c.set_secret("DEPLOY_TOKEN", &everyone, "for-everyone-22")
+        .await
+        .unwrap();
+    assert_eq!(source(Some(app)).await.source, Some(SecretSource::Everyone));
+    c.set_secret("DEPLOY_TOKEN", &factory_only, "for-factory-333")
+        .await
+        .unwrap();
+    assert_eq!(source(Some(app)).await.source, Some(SecretSource::Factory));
+    let set = c
+        .set_secret("DEPLOY_TOKEN", &project("stub:Acme/App"), "for-app-4444")
+        .await
+        .unwrap();
+    assert_eq!(set.project.as_deref(), Some(app));
+    assert_eq!(source(Some(app)).await.source, Some(SecretSource::Project));
+    assert_eq!(source(None).await.source, Some(SecretSource::Factory));
+
+    let run = async |repos: &[&str]| {
+        c.submit(
+            &name,
+            &SubmitTask {
+                target: Target {
+                    worker: Some("writer".into()),
+                    stage: None,
+                },
+                prompt: "env-shape: DEPLOY_TOKEN".into(),
+                repos: repos.iter().map(|r| r.parse().unwrap()).collect(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+    };
+    let (task, activity) = finish(c, &run(&["acme/app"]).await).await;
+    assert_eq!(task.state, RunState::Succeeded, "{activity:#?}");
+    assert_eq!(messages(&activity), ["DEPLOY_TOKEN has 12 chars, ends 444"]);
+
+    // Two projects of one task that differ stop it, until they agree.
+    c.set_secret("DEPLOY_TOKEN", &project("stub:acme/docs"), "for-docs-55555")
+        .await
+        .unwrap();
+    let both = run(&["acme/app", "acme/docs"]).await;
+    let (q, _) = asks_to_retry(c, &both, 0).await;
+    assert!(
+        q.prompt
+            .contains("`stub:acme/app` and `stub:acme/docs` have different values"),
+        "{}",
+        q.prompt
+    );
+    assert!(!q.prompt.contains("for-app"));
+    c.remove_secret("DEPLOY_TOKEN", &project("stub:acme/docs"))
+        .await
+        .unwrap();
+    c.answer_question(&both.id.to_string(), q.id, &choose("retry", ""))
+        .await
+        .unwrap();
+    let (task, activity) = finish(c, &both).await;
+    assert_eq!(task.state, RunState::Succeeded, "{activity:#?}");
+
+    // The list names what is set, and for whom. Nothing shows a value.
+    let list = c.secrets().await.unwrap();
+    let rows: Vec<_> = list
+        .iter()
+        .map(|s| (s.name.as_str(), s.project.as_deref(), s.factory.as_deref()))
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            ("DEPLOY_TOKEN", None, None),
+            ("DEPLOY_TOKEN", None, Some("levels")),
+            ("DEPLOY_TOKEN", Some(app), None)
+        ]
+    );
+    let shown = serde_json::to_string(&(&list, &set, &activity)).unwrap();
+    assert!(!shown.contains("for-"), "{shown}");
+    use std::os::unix::fs::PermissionsExt;
+    let file = ofrd.data.join("secrets.json");
+    assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+
+    // A store that cannot be read never falls back to a wider value.
+    let kept = std::fs::read(&file).unwrap();
+    std::fs::write(&file, "{").unwrap();
+    assert!(source(Some(app)).await.error.is_some());
+    let task = run(&["acme/app"]).await;
+    let (q, _) = asks_to_retry(c, &task, 0).await;
+    assert!(
+        q.prompt.contains("could not read the secret `DEPLOY_TOKEN`"),
+        "{}",
+        q.prompt
+    );
+    let err = c.set_secret("DEPLOY_TOKEN", &everyone, "would-lose-the-rest").await;
+    assert!(err.is_err(), "a file that cannot be read is not written over");
+    std::fs::write(&file, kept).unwrap();
+    c.answer_question(&task.id.to_string(), q.id, &choose("stop", ""))
+        .await
+        .unwrap();
+
+    let status = |r: Result<SecretView, ofr_client::Error>| match r {
+        Err(ofr_client::Error::Api { status, .. }) => status.as_u16(),
+        x => panic!("{x:?}"),
+    };
+    let both = SecretScope {
+        factory: Some(name.clone()),
+        project: Some(app.into()),
+    };
+    let nobody = SecretScope {
+        factory: Some("nobody".into()),
+        ..Default::default()
+    };
+    assert_eq!(status(c.set_secret("A B", &everyone, "x").await), 400);
+    assert_eq!(status(c.set_secret("A", &everyone, "").await), 400);
+    assert_eq!(status(c.set_secret("A", &both, "x").await), 400);
+    assert_eq!(status(c.set_secret("A", &project("app"), "x").await), 400);
+    assert_eq!(status(c.set_secret("A", &nobody, "x").await), 404);
+    assert_eq!(status(c.remove_secret("A", &everyone).await), 404);
+    ofrd.stop().await;
+}
+
+/// The harness's logins come from one level together, so a project's token is
+/// not mixed with the API key everyone uses. A session that sleeps takes the
+/// values set meanwhile when it wakes.
+#[tokio::test(flavor = "multi_thread")]
+async fn logins_come_from_one_level_and_a_woken_session_takes_new_values() {
+    if !docker_available().await {
+        return;
+    }
+    let ofrd = Ofrd::start_tuned(DataDir::new(), &[], &[("ANTHROPIC_API_KEY", "environment-key")], |c| {
+        c.conversation_sleep = Duration::from_secs(1);
+    })
+    .await;
+    let c = &ofrd.client;
+    let f = factory(&[
+        ("factory.yaml", manifest("secrets: [DEPLOY_TOKEN]\n")),
+        ("runners/box.yaml", runner("")),
+        (
+            "workers/foreman/worker.md",
+            worker("workerRole: foreman\nsecrets: [DEPLOY_TOKEN]", "Foreman."),
+        ),
+    ]);
+    let everyone = SecretScope::default();
+    c.set_secret("CLAUDE_CODE_OAUTH_TOKEN", &everyone, "app-login-1")
+        .await
+        .unwrap();
+    c.set_secret("DEPLOY_TOKEN", &everyone, "first-value-1").await.unwrap();
+    let shapes = "env-shape: DEPLOY_TOKEN\nenv-shape: CLAUDE_CODE_OAUTH_TOKEN\nenv-shape: ANTHROPIC_API_KEY";
+    let task = submit(c, f.path(), None, shapes).await;
+    let id = task.id.to_string();
+    let seen = next_turn(c, &task, 0).await;
+    assert_eq!(
+        messages(&seen),
+        [
+            "DEPLOY_TOKEN has 13 chars, ends e-1",
+            "CLAUDE_CODE_OAUTH_TOKEN has 11 chars, ends n-1",
+            "ANTHROPIC_API_KEY is unset"
+        ]
+    );
+    let seen = until(
+        c,
+        &task,
+        seen.last().unwrap().seq,
+        |a| matches!(&a.kind, ActivityKind::Notice { message } if message.contains("sleeps")),
+    )
+    .await;
+    c.set_secret("DEPLOY_TOKEN", &everyone, "second-value-22")
+        .await
+        .unwrap();
+    c.send_message(&id, &say("env-shape: DEPLOY_TOKEN")).await.unwrap();
+    let seen = next_turn(c, &task, seen.last().unwrap().seq).await;
+    assert_eq!(messages(&seen), ["DEPLOY_TOKEN has 15 chars, ends -22"]);
+    c.end_task(&id, &EndTask::default()).await.unwrap();
     ofrd.stop().await;
 }
 

@@ -225,8 +225,8 @@ enum Command {
     /// Manage the factories ofrd hosts.
     #[command(subcommand)]
     Factory(FactoryCommand),
-    /// A factory's secrets: which its runs need, and whether ofrd can read
-    /// each one (from its environment). Values are never shown.
+    /// Secrets: which a factory's runs need and where each comes from, and
+    /// setting their values. Values are never shown.
     #[command(subcommand)]
     Secret(SecretCommand),
     /// A factory's automations (§5.4): list them, or fire one now.
@@ -343,7 +343,44 @@ enum SecretCommand {
     Ls {
         #[command(flatten)]
         which: Which,
+        /// As a task on this repository reads them. OWNER/NAME or FORGE:OWNER/NAME.
+        #[arg(long, value_name = "REPO")]
+        project: Option<String>,
     },
+    /// Set a secret's value for a project, a factory or, without either,
+    /// everyone. Asks for the value, or reads it from standard input. Runs
+    /// that start from now on read it.
+    Set {
+        name: String,
+        #[command(flatten)]
+        whom: Whom,
+    },
+    /// Remove a value set with `ofr secret set` or in the app.
+    Rm {
+        name: String,
+        #[command(flatten)]
+        whom: Whom,
+    },
+}
+
+/// Whom a secret's value is for. Default: everyone.
+#[derive(clap::Args, Clone)]
+struct Whom {
+    /// Only tasks on this repository. OWNER/NAME or FORGE:OWNER/NAME.
+    #[arg(long, value_name = "REPO", conflicts_with = "factory")]
+    project: Option<String>,
+    /// Only this factory's tasks, by name.
+    #[arg(long)]
+    factory: Option<String>,
+}
+
+impl From<Whom> for ofr_types::SecretScope {
+    fn from(w: Whom) -> Self {
+        Self {
+            project: w.project,
+            factory: w.factory,
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -483,8 +520,15 @@ fn main() -> ExitCode {
                         daemon::factory_new(&ctx, dir, name.as_deref()).await
                     }
                     Command::Factory(FactoryCommand::Rm { name }) => daemon::factory_rm(&ctx, name).await,
-                    Command::Secret(SecretCommand::Ls { which }) => {
-                        daemon::secret_ls(&ctx, which.factory.as_deref(), which.dir.as_deref()).await
+                    Command::Secret(SecretCommand::Ls { which, project }) => {
+                        let project = project.as_deref();
+                        daemon::secret_ls(&ctx, which.factory.as_deref(), which.dir.as_deref(), project).await
+                    }
+                    Command::Secret(SecretCommand::Set { name, whom }) => {
+                        daemon::secret_set(&ctx, name, &whom.clone().into()).await
+                    }
+                    Command::Secret(SecretCommand::Rm { name, whom }) => {
+                        daemon::secret_rm(&ctx, name, &whom.clone().into()).await
                     }
                     Command::Automation(AutomationCommand::Ls { which }) => {
                         daemon::automation_ls(&ctx, which.factory.as_deref(), which.dir.as_deref()).await

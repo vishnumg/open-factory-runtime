@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 use crate::adapters::{Lookup, OFRD_SECRETS};
 use crate::ingress::{self, Headers, MAX_BODY};
 use crate::runtime::{EVENT_PAYLOAD, Inner, LoadedFactory, Runtime, RuntimeError, Start};
+use crate::secrets::ReadFor;
 use crate::triggers::{self, Cron, Event, GITHUB_WEBHOOK_SECRET, SLACK_BOT_TOKEN, SLACK_SIGNING_SECRET};
 
 /// A schedule's identity: factory, automation and the schedule's `name`
@@ -324,7 +325,12 @@ impl Runtime {
             return refuse(d, 413, format!("the body is larger than {} KB", MAX_BODY / 1024));
         }
         // Authentication comes before anything reads the body (Warp's order).
-        let secret = match self.inner.adapters.secrets.get(&req.factory, &secret_name).await {
+        let secret = match self
+            .inner
+            .secrets
+            .get(ReadFor::factory(&req.factory), &secret_name)
+            .await
+        {
             Ok(Some(secret)) => secret,
             Ok(None) => {
                 tracing::warn!(factory = %req.factory, secret = %secret_name, "a delivery arrived, but its secret has no value");
@@ -561,7 +567,7 @@ impl Runtime {
     pub async fn slack(&self) -> SlackView {
         let mut secrets = vec![];
         for name in [SLACK_SIGNING_SECRET, SLACK_BOT_TOKEN] {
-            let (source, error) = match self.inner.adapters.secrets.source(OFRD_SECRETS, name).await {
+            let (source, error) = match self.inner.secrets.source(ReadFor::ofrd(), name).await {
                 Ok(source) => (source, None),
                 Err(e) => (None, Some(format!("{e:#}"))),
             };
@@ -636,8 +642,7 @@ impl Runtime {
             return ev;
         };
         let integration = self.inner.adapters.integrations.get(&thread.integration).cloned();
-        let token =
-            crate::adapters::secret_or_none(self.inner.adapters.secrets.as_ref(), OFRD_SECRETS, SLACK_BOT_TOKEN).await;
+        let token = self.inner.secrets.get_or_none(ReadFor::ofrd(), SLACK_BOT_TOKEN).await;
         let (Some(integration), Some(token)) = (integration, token) else {
             return ev;
         };
@@ -700,9 +705,7 @@ impl Runtime {
                 }
                 if let (Some(integration), false) = (integration, names.is_empty()) {
                     let token = match triggers::token_secret(&t.provider) {
-                        Some(s) => {
-                            crate::adapters::secret_or_none(self.inner.adapters.secrets.as_ref(), OFRD_SECRETS, s).await
-                        }
+                        Some(s) => self.inner.secrets.get_or_none(ReadFor::ofrd(), s).await,
                         None => None,
                     };
                     for (key, lookup, n) in &names {

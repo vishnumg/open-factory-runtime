@@ -53,12 +53,12 @@ factory's directory is in no Git checkout, or its files differ from the commit.
 - **The `claude` binary.** It is mounted read-only into the sandbox, so the image
   needs no installation. Set `claude_path` in [ofrd.toml](ofrd.md) if it is not
   on `PATH`.
-- **Claude credentials** where `ofrd` reads secrets (its environment, or Infisical): `CLAUDE_CODE_OAUTH_TOKEN`
+- **Claude credentials** as a [secret](ofrd.md#secrets): `CLAUDE_CODE_OAUTH_TOKEN`
   (created with `claude setup-token`) or `ANTHROPIC_API_KEY`, unless the
   harness's `auth` names a secret.
   Your own `~/.claude` login is never copied into a sandbox.
-- **Secrets** the factory declares, read by name from `ofrd`'s environment or
-  from Infisical ([Secrets](ofrd.md#secrets)).
+- **Secrets** the factory declares, set with `ofr secret set`, in `ofrd`'s
+  environment or in Infisical ([Secrets](ofrd.md#secrets)).
 - **git** in the runner image, when the run spec lists repositories.
 
 ## Runners

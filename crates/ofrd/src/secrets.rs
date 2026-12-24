@@ -1,6 +1,7 @@
 //! Where ofrd reads secrets: its own environment first, then the store
 //! ofrd.toml names, if any. A value in the environment wins, so a variable
-//! set for one ofrd overrides what the store holds.
+//! set for one ofrd overrides what the store holds. Values set through the API
+//! come before both; ofr-core keeps those.
 
 use std::sync::Arc;
 

@@ -24,6 +24,7 @@ use crate::control::{CONTROL_SERVER_NAME, ControlServer, Point, RunControl};
 use crate::egress::{Egress, EgressPolicy};
 use crate::journal::{CUT_OFF, INTERRUPTED, Recovery, Replay, Step};
 use crate::scope::Entry;
+use crate::secrets::{ReadFor, SecretValues, WithEnv};
 
 /// Where a run finds the payload of the event that started its task.
 pub const EVENT_PAYLOAD: &str = "/ofr/event-payload.json";
@@ -51,6 +52,9 @@ pub struct RuntimeConfig {
     /// Where ofrd keeps its OIDC signing key for cloud identity, created on
     /// first start. `None` turns cloud identity off.
     pub identity_key: Option<PathBuf>,
+    /// The file that keeps secret values set through the API, readable by
+    /// ofrd's user only. `None` lets none be set.
+    pub secrets_file: Option<PathBuf>,
     /// The ingress's public URL. The OIDC issuer is `<ingress_url>/oidc`.
     pub ingress_url: Option<String>,
     /// Where traces are exported. `None` exports none.
@@ -68,6 +72,7 @@ impl Default for RuntimeConfig {
             conversation_end: std::time::Duration::from_secs(7 * 24 * 3600),
             turn_silence: Some(std::time::Duration::from_secs(2 * 3600)),
             identity_key: None,
+            secrets_file: None,
             ingress_url: None,
             telemetry: None,
         }
@@ -160,6 +165,8 @@ pub(crate) struct TaskCtx {
     /// Repositories requested at launch, or by the automation that started
     /// the task, prepared for every run (§5.1, §4).
     pub launch_repos: Vec<ofr_ofs::ResolvedRepo>,
+    /// The repositories the task was started for, whose own secrets it reads.
+    pub projects: Vec<String>,
     /// The root run's spec, when an automation overrides its worker's (§4).
     pub root_spec: Option<RunSpec>,
     /// The event that started the task, written into every run's sandbox.
@@ -217,6 +224,14 @@ pub(crate) struct TaskCtx {
 }
 
 impl TaskCtx {
+    /// Whose secrets the task's runs read.
+    fn reads(&self) -> ReadFor<'_> {
+        ReadFor {
+            factory: &self.factory.view.name,
+            projects: &self.projects,
+        }
+    }
+
     /// Someone wrote: the time until the task's sandboxes sleep starts again.
     pub fn touch(&self) {
         *self.last_active.lock().unwrap() = tokio::time::Instant::now();
@@ -335,6 +350,8 @@ pub(crate) struct Start {
 }
 
 pub(crate) struct Inner {
+    /// Every secret is read through this, never from the adapter itself.
+    pub secrets: Arc<SecretValues>,
     pub adapters: Adapters,
     pub(crate) config: RuntimeConfig,
     pub(crate) control: Arc<ControlServer>,
@@ -498,7 +515,9 @@ impl Runtime {
             None => None,
         };
         let (bus, _) = broadcast::channel(4096);
+        let secrets = SecretValues::new(adapters.secrets.clone(), config.secrets_file.clone());
         let inner = Arc::new_cyclic(|me| Inner {
+            secrets: Arc::new(secrets),
             adapters,
             config,
             control,
@@ -849,10 +868,16 @@ impl Runtime {
         let thread = request.trigger.as_ref().and_then(|t| t.thread.clone());
         let conversation = request.trial.is_none() && is_conversation(loaded, &worker, request.trigger.as_ref());
         let trial_ref = request.trial.as_ref().map(|t| Box::new(t.r.clone()));
+        let projects = projects(
+            &request.launch_repos,
+            request.trigger.as_ref(),
+            request.payload.as_ref(),
+        );
         let ctx = new_ctx(
             &self.inner,
             task_id,
             loaded.clone(),
+            projects,
             request.launch_repos,
             request.root_spec,
             request.payload,
@@ -934,6 +959,7 @@ impl Runtime {
             &self.inner,
             id,
             loaded,
+            projects(&recovery.launch_repos, task.trigger.as_ref(), recovery.payload.as_ref()),
             recovery.launch_repos,
             root_spec,
             recovery.payload,
@@ -1375,6 +1401,7 @@ fn new_ctx(
     inner: &Inner,
     id: TaskId,
     factory: Arc<LoadedFactory>,
+    projects: Vec<String>,
     launch_repos: Vec<ofr_ofs::ResolvedRepo>,
     root_spec: Option<RunSpec>,
     payload: Option<Value>,
@@ -1384,7 +1411,7 @@ fn new_ctx(
     let outbox = thread.and_then(|t| {
         crate::conversation::Outbox::open(
             &inner.adapters.integrations,
-            inner.adapters.secrets.clone(),
+            inner.secrets.clone(),
             inner.adapters.store.clone(),
             id,
             t,
@@ -1398,6 +1425,7 @@ fn new_ctx(
         outbox,
         id,
         factory,
+        projects,
         cancel: CancellationToken::new(),
         sandboxes: Mutex::new(vec![]),
         secret_values: RwLock::new(HashSet::new()),
@@ -1444,10 +1472,11 @@ pub(crate) fn judge_ctx(
     inner: &Inner,
     id: TaskId,
     factory: Arc<LoadedFactory>,
+    projects: Vec<String>,
     labels: Vec<String>,
     files: Vec<(String, Vec<u8>)>,
 ) -> Arc<TaskCtx> {
-    let ctx = new_ctx(inner, id, factory, vec![], None, None, None, false);
+    let ctx = new_ctx(inner, id, factory, projects, vec![], None, None, None, false);
     let mut ctx = Arc::into_inner(ctx).expect("a new context has one owner");
     ctx.judge = Some(labels);
     ctx.files = files;
@@ -1647,20 +1676,48 @@ pub(crate) fn launch_repos(
     Ok(out)
 }
 
-/// The repositories a new task works on, for `TaskView::repos`.
-fn repos_of(loaded: &LoadedFactory, worker: &str, start: &Start) -> Vec<RepoRequest> {
-    let resolved = |r: &ofr_ofs::ResolvedRepo| RepoRequest {
+fn named(r: &ofr_ofs::ResolvedRepo) -> RepoRequest {
+    RepoRequest {
         owner: r.owner.clone(),
         name: r.name.clone(),
         code_forge: Some(r.code_forge.clone().unwrap_or_else(|| DEFAULT_FORGE.into())),
+    }
+}
+
+/// The repository of the GitHub event that started a task.
+fn event_repo(trigger: Option<&ofr_types::TriggerView>, payload: Option<&Value>) -> Option<RepoRequest> {
+    trigger.filter(|t| t.provider.as_deref() == Some("github"))?;
+    let name = payload?["repository"]["full_name"].as_str()?;
+    format!("github:{name}").parse().ok()
+}
+
+/// The projects a task is for: the repositories it was started with, and its
+/// event's. Those its factory always works on are not: they are the same for
+/// every task, so their secrets are the factory's.
+pub(crate) fn projects(
+    launch_repos: &[ofr_ofs::ResolvedRepo],
+    trigger: Option<&ofr_types::TriggerView>,
+    payload: Option<&Value>,
+) -> Vec<String> {
+    let all = launch_repos.iter().map(named).chain(event_repo(trigger, payload));
+    let mut out: Vec<String> = all.map(|r| crate::secrets::project(&r)).collect();
+    let mut seen = HashSet::new();
+    out.retain(|p| seen.insert(p.clone()));
+    out
+}
+
+/// The projects a recorded task is for, whose secrets its judges read too.
+pub(crate) fn projects_of(inner: &Inner, task: &TaskView) -> Vec<String> {
+    let recovery = inner.adapters.store.recovery(task.id).ok().flatten();
+    let Some(r) = recovery.and_then(|v| serde_json::from_value::<Recovery>(v).ok()) else {
+        return vec![];
     };
-    let from_event = start
-        .trigger
-        .as_ref()
-        .filter(|t| t.provider.as_deref() == Some("github"))
-        .and(start.payload.as_ref())
-        .and_then(|p| p["repository"]["full_name"].as_str())
-        .and_then(|n| format!("github:{n}").parse().ok());
+    projects(&r.launch_repos, task.trigger.as_ref(), r.payload.as_ref())
+}
+
+/// The repositories a new task works on, for `TaskView::repos`.
+fn repos_of(loaded: &LoadedFactory, worker: &str, start: &Start) -> Vec<RepoRequest> {
+    let from_event = event_repo(start.trigger.as_ref(), start.payload.as_ref());
     let own = match &start.root_spec {
         Some(s) => s.repositories.clone(),
         None => loaded.factory.worker_run_spec(worker).repositories,
@@ -1669,9 +1726,9 @@ fn repos_of(loaded: &LoadedFactory, worker: &str, start: &Start) -> Vec<RepoRequ
     for r in start
         .launch_repos
         .iter()
-        .map(resolved)
+        .map(named)
         .chain(from_event)
-        .chain(own.iter().map(resolved))
+        .chain(own.iter().map(named))
     {
         let shown = |x: &RepoRequest| x.to_string().to_ascii_lowercase();
         if !out.iter().any(|x| shown(x) == shown(&r)) {
@@ -3111,16 +3168,14 @@ pub(crate) async fn ask(
 /// The run's credentials and MCP servers: what both starting and resuming a
 /// session need.
 /// A secret a run cannot start without.
-async fn required_secret(secrets: &dyn Secrets, factory: &str, name: &str, what: &str) -> Result<String, Stop> {
-    secrets
-        .get(factory, name)
-        .await
-        .map_err(|e| unreadable(name, e))?
-        .ok_or_else(|| {
-            Stop::error(format!(
-                "{what} `{name}` has no value; set it where ofrd reads secrets (its environment, or the secret store ofrd.toml names) and try again"
-            ))
-        })
+async fn required_secret(inner: &Inner, ctx: &TaskCtx, name: &str, what: &str) -> Result<String, Stop> {
+    let value = inner.secrets.get(ctx.reads(), name).await;
+    value.map_err(|e| unreadable(name, e))?.ok_or_else(|| {
+        Stop::error(format!(
+            "{what} `{name}` has no value; set it with `ofr secret set {name}`, in the app, or where ofrd reads \
+             secrets (its environment, or the secret store ofrd.toml names), and try again"
+        ))
+    })
 }
 
 fn unreadable(name: &str, e: anyhow::Error) -> Stop {
@@ -3137,7 +3192,6 @@ struct Creds {
 
 async fn creds(inner: &Arc<Inner>, ctx: &Arc<TaskCtx>, run: &RunView, spec: &RunSpec) -> Result<Creds, Stop> {
     let a = &inner.adapters;
-    let factory = ctx.factory.view.name.as_str();
     let harness = a.harnesses.get(&spec.harness.kind).cloned().ok_or_else(|| {
         Stop::error(format!(
             "harness `{}` is not installed in ofrd; installed: {}",
@@ -3153,21 +3207,28 @@ async fn creds(inner: &Arc<Inner>, ctx: &Arc<TaskCtx>, run: &RunView, spec: &Run
     let mut env = vec![];
     let mut values: HashMap<String, String> = HashMap::new();
     for name in &spec.secrets {
-        let value = required_secret(a.secrets.as_ref(), factory, name, "secret").await?;
+        let value = required_secret(inner, ctx, name, "secret").await?;
         values.insert(name.clone(), value.clone());
         env.push((name.clone(), value));
     }
     let auth = match &spec.harness.auth {
         Some(auth) if auth.source == AuthSource::Secret => {
             let name = auth.secret_name.clone().unwrap_or_default();
-            let value = required_secret(a.secrets.as_ref(), factory, &name, "the harness's auth secret").await?;
+            let value = required_secret(inner, ctx, &name, "the harness's auth secret").await?;
             ctx.secret_values.write().unwrap().insert(value.clone());
             HarnessAuthValue::Secret(value)
         }
         _ => {
-            let mut login: Vec<(String, String)> = vec![];
-            for n in harness.login_secrets().iter().chain(harness.login_settings()) {
-                let value = a.secrets.get(factory, n).await.map_err(|e| unreadable(n, e))?;
+            // From one level: a project's token is not mixed with the API
+            // key everyone uses, which claude would prefer.
+            let mut login = inner
+                .secrets
+                .of_one_level(ctx.reads(), harness.login_secrets())
+                .await
+                .map_err(|e| unreadable(&e.name, e.why))?;
+            for n in harness.login_settings() {
+                let value = inner.secrets.get(ctx.reads(), n).await;
+                let value = value.map_err(|e| unreadable(n, e))?;
                 if let Some(v) = value {
                     login.push((n.to_string(), v));
                 }
@@ -3348,6 +3409,9 @@ async fn attach(
         .map_err(|e| Stop::error(format!("could not resume the run's sandbox: {e}")))?;
     ctx.journal_sandboxes.lock().unwrap().retain(|id| id != sandbox.id());
     ctx.sandboxes.lock().unwrap().push(sandbox.clone());
+    // The sandbox was created with the secrets as they were then.
+    let env = c.env.clone();
+    let sandbox = Arc::new(WithEnv { sandbox, env });
     start_session(inner, ctx, run, &r.spec, c, sandbox, r.user, r.workdir, point, resume).await
 }
 
@@ -3469,9 +3533,7 @@ async fn prepare(
             .and_then(|l| l.registry_credential_secret_name.as_deref())
         {
             Some(name) => {
-                let factory = ctx.factory.view.name.as_str();
-                let value =
-                    required_secret(a.secrets.as_ref(), factory, name, "the runner's registry credential").await?;
+                let value = required_secret(inner, ctx, name, "the runner's registry credential").await?;
                 ctx.secret_values.write().unwrap().insert(value.clone());
                 Some(value)
             }
@@ -3507,15 +3569,7 @@ async fn prepare(
     }
 
     // Repositories, before setup commands, so setup can use them (Warp's order).
-    let paths = checkout(
-        ctx,
-        inner.adapters.secrets.as_ref(),
-        sandbox.as_ref(),
-        &user,
-        &checkouts,
-        &say,
-    )
-    .await?;
+    let paths = checkout(ctx, &inner.secrets, sandbox.as_ref(), &user, &checkouts, &say).await?;
     // Where setup commands and the agent start: inside the repository when the
     // run has exactly one, as Warp works from the repository root; otherwise
     // the workspace that holds them (ofr's choice; the spec is silent).
@@ -3658,7 +3712,7 @@ pub(crate) const DEFAULT_FORGE: &str = "github";
 /// pull requests are the agents' business.
 async fn checkout(
     ctx: &TaskCtx,
-    secrets: &dyn Secrets,
+    secrets: &SecretValues,
     sandbox: &dyn Sandbox,
     user: &AgentUser,
     repos: &[Checkout],
@@ -3702,10 +3756,7 @@ async fn checkout(
         };
         let path = format!("{workspace}/{dir}");
         let token = match forge.token_secret() {
-            Some(s) => secrets
-                .get(&ctx.factory.view.name, s)
-                .await
-                .map_err(|e| unreadable(s, e))?,
+            Some(s) => secrets.get(ctx.reads(), s).await.map_err(|e| unreadable(s, e))?,
             None => None,
         };
         ctx.secret_values

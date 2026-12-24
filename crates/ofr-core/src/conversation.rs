@@ -17,8 +17,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use ofr_types::{ActivityKind, Answer, QuestionKind, RunState, SendMessage, TaskId, ThreadRef};
 use tokio::sync::mpsc;
 
-use crate::adapters::{Integration, OFRD_SECRETS, Secrets, Store};
+use crate::adapters::{Integration, Store};
 use crate::runtime::Runtime;
+use crate::secrets::{ReadFor, SecretValues};
 use crate::triggers::{self, Reply};
 
 /// Slack's longest message is 40,000 characters; results are cut well before.
@@ -52,7 +53,7 @@ impl Outbox {
     /// its integration. Posts go out one at a time, in order.
     pub fn open(
         integrations: &HashMap<String, Arc<dyn Integration>>,
-        secrets: Arc<dyn Secrets>,
+        secrets: Arc<SecretValues>,
         store: Arc<dyn Store>,
         task: TaskId,
         thread: ThreadRef,
@@ -63,7 +64,7 @@ impl Outbox {
         let at = thread.clone();
         tokio::spawn(async move {
             while let Some(out) = rx.recv().await {
-                let Some(token) = crate::adapters::secret_or_none(secrets.as_ref(), OFRD_SECRETS, secret).await else {
+                let Some(token) = secrets.get_or_none(ReadFor::ofrd(), secret).await else {
                     tracing::warn!(task = %task, secret, "cannot post to the task's thread: the secret has no value");
                     continue;
                 };

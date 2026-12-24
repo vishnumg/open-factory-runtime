@@ -81,7 +81,7 @@ eliminate it.
 - A task's journal, kept to recover it after a restart, holds only what its run
   records and activity already hold: the agent's final messages, the edges and
   gates it named, and the questions put to people. Secret values are never written
-  to it; a resumed session reads them again from the secrets adapter.
+  to it; a resumed session reads them again.
 
 ## Repository checkout
 
@@ -105,10 +105,15 @@ run itself.
 
 ## Secrets
 
-- Secret values come by name from `ofrd`'s environment, then from Infisical when
-  `[secrets.infisical]` is set. ofr only reads them: they are never stored in the
-  factory, the configuration file or the database, and the API never returns
-  them. `ofrd` keeps a factory's Infisical values in memory for up to 15 seconds.
+- Secret values come by name from those set in ofr (for a project, a factory or
+  everyone), then from `ofrd`'s environment, then from Infisical when
+  `[secrets.infisical]` is set. They are never stored in the factory, the
+  configuration file or the database, and the API never returns them.
+- Values set in ofr are in `secrets.json` in `ofrd`'s data directory, mode `0600`
+  and not encrypted: whoever can read files as `ofrd`'s user, or a backup of that
+  directory, can read them. Whoever can call the API can replace them, and could
+  start a task that uses them.
+- `ofrd` keeps a factory's Infisical values in memory for up to 15 seconds.
 - The Infisical machine identity's credentials come from `ofrd`'s environment,
   never from the configuration file. Give the identity read access only, to the
   project and environment `ofrd` uses.

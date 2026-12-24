@@ -95,8 +95,8 @@ Do this once per `ofrd`, not per factory.
    request URL's host with your ingress URL.
 2. Install the app to your workspace.
 3. Give `ofrd` the bot token as `SLACK_BOT_TOKEN` and the signing secret as
-   `SLACK_SIGNING_SECRET`. These are `ofrd`'s own secrets: put them in `ofrd`'s
-   environment and restart it (under [`ofrd-service`](ofrd.md#running-ofrd-as-a-service):
+   `SLACK_SIGNING_SECRET`. These are `ofrd`'s own secrets: set them for everyone
+   with `ofr secret set`, or put them in `ofrd`'s environment and restart it (under [`ofrd-service`](ofrd.md#running-ofrd-as-a-service):
    `ofrd-service secret set SLACK_BOT_TOKEN`,
    `ofrd-service secret set SLACK_SIGNING_SECRET`, then `ofrd-service restart`),
    or, with [Infisical](ofrd.md#infisical) and `path = "/{factory}"`, in the

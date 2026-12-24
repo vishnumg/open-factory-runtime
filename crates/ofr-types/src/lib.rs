@@ -355,11 +355,55 @@ pub struct SecretStatus {
     pub error: Option<String>,
 }
 
-/// Where a secret's value comes from: the store ofrd's secrets adapter
-/// reads. Values are set there, never through ofr.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// Whom a secret value set through ofr is for: a project, a factory, or, with
+/// neither, everyone.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SecretScope {
+    /// A repository, `owner/name` or `forge:owner/name`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    /// A factory's name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub factory: Option<String>,
+}
+
+/// `PUT /v1/secrets/{name}`: the value to keep. ofr never returns it.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetSecret {
+    pub value: String,
+}
+
+impl fmt::Debug for SetSecret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SetSecret(..)")
+    }
+}
+
+/// A secret value set through ofr: its name and whom it is for, not the value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SecretView {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub factory: Option<String>,
+    pub set_at: Timestamp,
+}
+
+/// Where a secret's value comes from. The first that has one wins, in this
+/// order; the first three are set through ofr.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum SecretSource {
+    /// Set for the task's project.
+    Project,
+    /// Set for the factory.
+    Factory,
+    /// Set for everyone.
+    Everyone,
     /// ofrd's environment.
     Environment,
     /// The Infisical project named in ofrd.toml's `[secrets.infisical]`.

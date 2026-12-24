@@ -66,6 +66,12 @@ These follow directly from the spec and are not choices:
   every child run. A factory's own MCP server named `ofr` is replaced, with a
   notice.
 - **`${NAME}` in MCP server settings expands only declared secrets.**
+- **Where secret values come from** is left to the runtime. A value set in ofr
+  belongs to a project (a repository the task was started with, or its GitHub
+  event's), a factory or everyone; the first found wins in that order, then
+  `ofrd`'s environment, then its secret store. One that cannot be read stops the
+  run, as do two projects of one task with different values. A harness's logins
+  are read from one of these places together.
 - **Secret values are redacted** from activity and logs (values of 6 or more
   characters).
 - **Cloud identity fails closed**: a run with `cloudProviders` ends as `ERROR`
@@ -282,7 +288,7 @@ infrastructure-killed task as `ERROR`, not retryable.
   an agent spawned, benchmark trials and judges end without asking.
 - A resumed run keeps its container, started again if the host stopped it. Its
   session continues with `claude --resume`, with a new control-server token, and
-  its secrets are read again, never stored.
+  its secrets are read again, so it takes values set meanwhile.
 - Each task runs from a copy of its factory taken when the factory was added
   (`factory.yaml`, `stages/`, `workers/`, `skills/` and the other §2
   directories), so an edit reaches only tasks started after `ofr factory add`

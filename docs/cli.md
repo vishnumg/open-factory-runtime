@@ -8,7 +8,7 @@ command talks to the `ofrd` daemon.
 - [Authoring](#authoring): `init`, `validate`, `config`
 - [Tasks](#tasks): `run`, `ps`, `attach`, `answer`, `say`, `end`, `cancel`
 - [Factories](#factories): `factory add`, `factory ls`, `factory new`, `factory rm`
-- [Secrets](#secrets): `secret ls`
+- [Secrets](#secrets): `secret ls`, `secret set`, `secret rm`
 - [Automations](#automations): `automation ls`, `automation fire`, `deliveries`
 - [Exit codes](#exit-codes)
 
@@ -165,9 +165,11 @@ See [Evaluation](evaluation.md#benchmarks).
 
 | Command | Description |
 | --- | --- |
-| `ofr secret ls` | Lists the secrets the factory's runs need (declared, harness login, clone token, registry credential), and where each value comes from (`environment`, `infisical`), or `missing`, or `unreadable` when the store could not be read. Never the values. |
+| `ofr secret ls` | Lists the secrets the factory's runs need (declared, harness login, clone token, registry credential), and where each value comes from (`project`, `factory`, `everyone`, `environment`, `infisical`), or `missing`, or `unreadable` when the store could not be read. Never the values. `-f DIR` or `--factory NAME` chooses the factory; `--project REPO` shows them as a task on that repository reads them. |
+| `ofr secret set NAME` | Sets a value for everyone, or with `--factory NAME` or `--project REPO` for one factory or repository. Asks for the value, or reads it from standard input. |
+| `ofr secret rm NAME` | Removes a value set in ofr, for everyone or for the given `--factory` or `--project`. |
 
-It takes `-f DIR` or `--factory NAME` to choose the factory. See
+See
 [Secrets](ofrd.md#secrets).
 
 ## Cloud identity

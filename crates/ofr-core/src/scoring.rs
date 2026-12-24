@@ -28,7 +28,7 @@ use sha2::{Digest, Sha256};
 use crate::adapters::{ActivityFilter, ScoreFilter};
 use crate::runtime::{
     DiffTarget, Inner, LoadedFactory, Runtime, RuntimeError, TaskCtx, close_run, emit, emit_state, judge_ctx, new_run,
-    open_run, release_sandboxes, run_diffs, send,
+    open_run, projects_of, release_sandboxes, run_diffs, send,
 };
 
 /// Where the judge finds the evidence.
@@ -241,7 +241,14 @@ async fn run_judge(
             vec![]
         }
     };
-    let ctx = judge_ctx(inner, view.task, factory.clone(), labels.clone(), files);
+    let ctx = judge_ctx(
+        inner,
+        view.task,
+        factory.clone(),
+        projects_of(inner, &task),
+        labels.clone(),
+        files,
+    );
     let mut run = new_run(view.task, Some(under), &scorer.file.name, None);
     run.scorer = Some(scorer.file.name.clone());
     view.scorer_run = Some(run.id);

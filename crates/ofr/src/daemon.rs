@@ -216,12 +216,12 @@ pub(crate) async fn client_and_factory(
     Ok((client, name))
 }
 
-pub async fn secret_ls(ctx: &Ctx, factory: Option<&str>, dir: Option<&Path>) -> u8 {
+pub async fn secret_ls(ctx: &Ctx, factory: Option<&str>, dir: Option<&Path>, project: Option<&str>) -> u8 {
     let (client, name) = match client_and_factory(ctx, factory, dir).await {
         Ok(x) => x,
         Err(code) => return code,
     };
-    match client.factory_secrets(&name).await {
+    match client.factory_secrets_for(&name, project).await {
         Ok(list) if ctx.json => outln!("{}", serde_json::to_string(&list).unwrap()),
         Ok(list) if list.is_empty() => outln!("factory `{name}` needs no secrets"),
         Ok(list) => {
@@ -238,8 +238,65 @@ pub async fn secret_ls(ctx: &Ctx, factory: Option<&str>, dir: Option<&Path>) -> 
     OK
 }
 
+pub async fn secret_set(ctx: &Ctx, name: &str, scope: &ofr_types::SecretScope) -> u8 {
+    let value = match secret_value(name) {
+        Ok(v) => v,
+        Err(e) => return ctx.fail(&format!("could not read the value: {e}")),
+    };
+    let client = match connect(ctx).await {
+        Ok(c) => c,
+        Err(e) => return ctx.fail(&e),
+    };
+    match client.set_secret(name, scope, &value).await {
+        Ok(s) => secret_changed(ctx, &s, "set"),
+        Err(e) => ctx.api_fail(&e),
+    }
+}
+
+pub async fn secret_rm(ctx: &Ctx, name: &str, scope: &ofr_types::SecretScope) -> u8 {
+    let client = match connect(ctx).await {
+        Ok(c) => c,
+        Err(e) => return ctx.fail(&e),
+    };
+    match client.remove_secret(name, scope).await {
+        Ok(s) => secret_changed(ctx, &s, "removed"),
+        Err(e) => ctx.api_fail(&e),
+    }
+}
+
+/// The value, never an argument, so it stays out of the shell's history: asked
+/// for without showing it, or standard input without its last line break.
+fn secret_value(name: &str) -> std::io::Result<String> {
+    use std::io::{IsTerminal, Read};
+    if std::io::stdin().is_terminal() {
+        return rpassword::prompt_password(format!("value of {name}: "));
+    }
+    let mut value = String::new();
+    std::io::stdin().read_to_string(&mut value)?;
+    let end = value.trim_end_matches(['\r', '\n']).len();
+    value.truncate(end);
+    Ok(value)
+}
+
+fn secret_changed(ctx: &Ctx, s: &ofr_types::SecretView, what: &str) -> u8 {
+    if ctx.json {
+        outln!("{}", serde_json::to_string(s).unwrap());
+        return OK;
+    }
+    let whom = match (&s.project, &s.factory) {
+        (Some(p), _) => format!("the project {p}"),
+        (_, Some(f)) => format!("the factory {f}"),
+        _ => "everyone".into(),
+    };
+    outln!("{} {what} for {whom}", s.name);
+    OK
+}
+
 fn secret_source(s: &ofr_types::SecretStatus) -> &'static str {
     match s.source {
+        Some(ofr_types::SecretSource::Project) => "project",
+        Some(ofr_types::SecretSource::Factory) => "factory",
+        Some(ofr_types::SecretSource::Everyone) => "everyone",
         Some(ofr_types::SecretSource::Environment) => "environment",
         Some(ofr_types::SecretSource::Infisical) => "infisical",
         None if s.error.is_some() => "unreadable",

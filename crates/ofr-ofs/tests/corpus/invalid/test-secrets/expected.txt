@@ -1,0 +1,1 @@
+workers/helper/worker.md:3:1: error[x-test-secrets]: `x-test-secrets` must be a list of names of secrets, such as [IMAGE_KEY]

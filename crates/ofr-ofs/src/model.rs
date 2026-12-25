@@ -227,6 +227,27 @@ pub struct WorkerFile {
     pub required_repos: Option<Vec<RepoRef>>,
     #[serde(default)]
     pub network_policy: Field<NetworkPolicy>,
+    /// Secrets the worker also gets in a sealed test run (ofr's extension).
+    #[serde(default, rename = "x-test-secrets")]
+    pub x_test_secrets: Option<Value>,
+}
+
+impl WorkerFile {
+    /// The names in `x-test-secrets`, or why it names none.
+    pub fn test_secrets(&self) -> Result<Vec<String>, &'static str> {
+        const SHAPE: &str = "must be a list of names of secrets, such as [IMAGE_KEY]";
+        let Some(v) = &self.x_test_secrets else {
+            return Ok(vec![]);
+        };
+        let list = v.as_array().ok_or(SHAPE)?.iter();
+        let name = |n: &Value| {
+            n.as_str()
+                .filter(|n| !n.trim().is_empty())
+                .map(String::from)
+                .ok_or(SHAPE)
+        };
+        list.map(name).collect()
+    }
 }
 
 /// Frontmatter of `automations/<name>/automation.md` (§5.4).

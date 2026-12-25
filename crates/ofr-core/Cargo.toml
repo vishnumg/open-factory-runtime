@@ -21,6 +21,7 @@ jiff.workspace = true
 ofr-ofs.workspace = true
 ofr-types.workspace = true
 reqwest.workspace = true
+rustix.workspace = true
 rmcp = { workspace = true, features = ["transport-streamable-http-server"] }
 serde.workspace = true
 serde_json.workspace = true

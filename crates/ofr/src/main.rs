@@ -302,6 +302,10 @@ enum BenchmarkCommand {
         /// How many trials run at once.
         #[arg(long, value_name = "N")]
         parallel: Option<usize>,
+        /// Run the trials on private copies of their repositories, with a
+        /// stand-in for `gh` and without the factory's secrets.
+        #[arg(long)]
+        sealed: bool,
         /// Print the run id and return at once.
         #[arg(short, long)]
         detach: bool,
@@ -687,6 +691,7 @@ fn main() -> ExitCode {
                         configurations,
                         tasks,
                         parallel,
+                        sealed,
                         detach,
                     }) => {
                         let (factory, suite) = match suite.split_once('/') {
@@ -705,6 +710,7 @@ fn main() -> ExitCode {
                                     configurations: configurations.clone(),
                                     tasks: tasks.clone(),
                                     parallel: *parallel,
+                                    sealed: *sealed,
                                 },
                                 detach: *detach,
                             },

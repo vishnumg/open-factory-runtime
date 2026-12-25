@@ -453,6 +453,11 @@ fn evidence(
     for (name, diff) in diffs.into_iter().filter(|(_, d)| !d.trim().is_empty()) {
         files.push((format!("{EVIDENCE}/diffs/{name}.diff"), Evidence::Text(diff)));
     }
+    if task.sealed {
+        // Its forge knows nothing of them.
+        let pulls = serde_json::to_string_pretty(&crate::sealed::pulls(inner, task.id)?)?;
+        files.push((format!("{EVIDENCE}/pull-requests.json"), Evidence::Text(pulls)));
+    }
     let delivered: Vec<_> = items
         .iter()
         .filter_map(|a| match &a.kind {

@@ -325,6 +325,7 @@ impl Runtime {
                 trigger: Some(trigger),
                 payload,
                 trial: None,
+                sealed: None,
                 labels: Default::default(),
                 limit_usd: None,
                 submission: None,

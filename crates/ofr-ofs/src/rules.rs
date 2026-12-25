@@ -212,6 +212,20 @@ impl Checker<'_> {
                 policies.push((worker_file(&w.name), p.clone()));
             }
         }
+        let wrong: Vec<_> = self
+            .f
+            .workers
+            .values()
+            .filter_map(|w| Some((worker_file(&w.name), w.file.test_secrets().err()?)))
+            .collect();
+        for (file, why) in wrong {
+            self.error(
+                &file,
+                "/x-test-secrets",
+                "x-test-secrets",
+                format!("`x-test-secrets` {why}"),
+            );
+        }
         for (file, p) in policies {
             for (key, hosts) in [("allowedHosts", &p.allowed_hosts), ("deniedHosts", &p.denied_hosts)] {
                 for (i, host) in hosts.iter().flatten().enumerate() {

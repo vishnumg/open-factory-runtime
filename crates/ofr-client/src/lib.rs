@@ -625,6 +625,12 @@ impl Client {
             .await
     }
 
+    /// `GET /v1/tasks/{id}/pull-requests`: what a sealed task opened.
+    pub async fn sealed_pull_requests(&self, task: &str) -> Result<Vec<ofr_types::SealedPullRequest>> {
+        self.call(Method::GET, &format!("/v1/tasks/{}/pull-requests", encode(task)), None)
+            .await
+    }
+
     /// `POST /v1/tasks/{id}/scores`: judge the task now with its factory's scorers.
     pub async fn score(&self, task: &str, request: &ofr_types::ScoreRequest) -> Result<Vec<ofr_types::ScoreView>> {
         self.call(

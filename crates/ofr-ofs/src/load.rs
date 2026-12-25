@@ -16,7 +16,7 @@ use crate::frontmatter;
 use crate::model::*;
 use crate::schema::{self, Kind};
 use crate::yaml::{self, Doc, Pos};
-use crate::{SPEC_VERSION, rules};
+use crate::{SpecVersion, rules, unsupported};
 
 /// Why a tree could not be validated at all (`ofr validate` exits 2).
 #[derive(Debug)]
@@ -44,13 +44,13 @@ impl fmt::Display for LoadError {
             LoadError::UnsupportedVersion { found } if found == "v1alpha1" => write!(
                 f,
                 "this is a Warp Factories v1alpha1 definition (schemaVersion: v1alpha1). \
-                 ofr reads Open Factory Spec {SPEC_VERSION} only; v1alpha1 uses different \
-                 spellings (for example FOREMAN and managedSecret where {SPEC_VERSION} uses \
-                 foreman and secret), so set schemaVersion: \"{SPEC_VERSION}\" and convert the files"
+                 ofr reads Open Factory Spec 0.1 and 0.2.0 only; v1alpha1 uses different \
+                 spellings (for example FOREMAN and managedSecret where the spec uses \
+                 foreman and secret), so set schemaVersion: \"0.2.0\" and convert the files"
             ),
             LoadError::UnsupportedVersion { found } => write!(
                 f,
-                "schemaVersion {found:?} is not supported; ofr reads Open Factory Spec {SPEC_VERSION} only"
+                "schemaVersion {found:?} is not supported; ofr reads Open Factory Spec 0.1 and 0.2.0 only"
             ),
             LoadError::Io(p, e) => write!(f, "could not read {}: {e}", p.display()),
         }
@@ -116,6 +116,8 @@ pub struct Skill {
 #[derive(Debug, Clone)]
 pub struct Factory {
     pub root: PathBuf,
+    /// The spec version its `schemaVersion` names.
+    pub version: SpecVersion,
     pub manifest: Option<FactoryFile>,
     pub workers: IndexMap<String, Worker>,
     pub automations: IndexMap<String, Automation>,
@@ -185,6 +187,8 @@ impl Factory {
 /// The result of loading and validating a factory tree.
 #[derive(Debug)]
 pub struct Report {
+    /// The spec version it was read as.
+    pub version: SpecVersion,
     pub diagnostics: Vec<Diagnostic>,
     /// The factory, when it has no errors.
     pub factory: Option<Factory>,
@@ -219,6 +223,7 @@ pub fn load(root: &Path) -> Result<Report, LoadError> {
         diags: Vec::new(),
         f: Factory {
             root: root.to_path_buf(),
+            version: SpecVersion::default(),
             manifest: None,
             workers: IndexMap::new(),
             automations: IndexMap::new(),
@@ -235,6 +240,9 @@ pub fn load(root: &Path) -> Result<Report, LoadError> {
     };
 
     l.manifest()?;
+    if l.f.version == SpecVersion::V0_2_0 {
+        l.diags.extend(unsupported::folders(root));
+    }
     l.workers()?;
     l.automations()?;
     l.yaml_dir("runners", Kind::Runner, |f, name, v| {
@@ -252,6 +260,7 @@ pub fn load(root: &Path) -> Result<Report, LoadError> {
     diags.sort_by(|a, b| (&a.file, a.line, a.column).cmp(&(&b.file, b.line, b.column)));
     let ok = !diags.iter().any(Diagnostic::is_error) && f.manifest.is_some();
     Ok(Report {
+        version: f.version,
         manifest: f.document("factory.yaml").cloned(),
         diagnostics: diags,
         factory: ok.then_some(f),
@@ -359,7 +368,15 @@ impl Loader {
             self.f.present.broken.insert(rel.to_string());
             return None;
         }
-        let errs = schema::check(kind, rel, &doc, line_offset);
+        let version = self.f.version;
+        // What ofr cannot do is said once, in its own words.
+        let mut errs = match version {
+            SpecVersion::V0_1 => vec![],
+            SpecVersion::V0_2_0 => unsupported::check(kind, rel, &doc, line_offset),
+        };
+        if errs.is_empty() {
+            errs = schema::check(version, kind, rel, &doc, line_offset);
+        }
         let ok = errs.is_empty();
         self.diags.extend(errs);
         let value = doc.value.clone();
@@ -414,14 +431,20 @@ impl Loader {
     fn manifest(&mut self) -> Result<(), LoadError> {
         let rel = "factory.yaml";
         let Some(text) = self.read(rel)? else { return Ok(()) };
-        let Some(doc) = self.parse_yaml(rel, &text, 0) else {
+        let Some(mut doc) = self.parse_yaml(rel, &text, 0) else {
             return Ok(());
         };
         // A different format is not something ofr can validate: stop here.
-        if let Some(Value::String(v)) = doc.value.get("schemaVersion")
-            && v != SPEC_VERSION
+        if let Some(Value::String(v)) = doc.value.get("schemaVersion") {
+            let known = SpecVersion::named(v);
+            self.f.version = known.ok_or_else(|| LoadError::UnsupportedVersion { found: v.clone() })?;
+        }
+        if self.f.version == SpecVersion::V0_2_0
+            && doc.value.get("workerDefaults").is_none()
+            && doc.rename("agentDefaults", "workerDefaults")
         {
-            return Err(LoadError::UnsupportedVersion { found: v.clone() });
+            let old = Diagnostic::warning(rel, "§5.1", "`agentDefaults` is deprecated: name it `workerDefaults`");
+            self.diags.push(old.at(doc.pos("/workerDefaults")));
         }
         self.f.manifest = self.typed(Kind::Factory, rel, doc, 0, false);
         Ok(())
@@ -433,6 +456,9 @@ impl Loader {
         let mut out = Vec::new();
         for (name, ft) in entries(&self.root.join(dir), dir, &mut self.diags)? {
             let rel_dir = join(dir, &name);
+            if unsupported::folder(self.f.version, &name) {
+                continue;
+            }
             if !ft.is_dir() {
                 self.diags.push(Diagnostic::warning(
                     &rel_dir,
@@ -510,6 +536,9 @@ impl Loader {
     ) -> Result<(), LoadError> {
         for (file, ft) in entries(&self.root.join(dir), dir, &mut self.diags)? {
             let rel = join(dir, &file);
+            if unsupported::folder(self.f.version, &file) {
+                continue;
+            }
             let name = match file.strip_suffix(".yaml") {
                 Some(n) if ft.is_file() && !n.is_empty() => n.to_string(),
                 _ => {

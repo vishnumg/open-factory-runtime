@@ -179,7 +179,7 @@ async fn version() -> Json<VersionView> {
     Json(VersionView {
         version: env!("CARGO_PKG_VERSION").into(),
         api: API_VERSION.into(),
-        spec_version: ofr_ofs::SPEC_VERSION.into(),
+        spec_version: ofr_ofs::SpecVersion::ALL.map(|v| v.name()).join(", "),
     })
 }
 

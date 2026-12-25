@@ -1,0 +1,3 @@
+factory.yaml:4:1: error[§4]: ofr does not run hooks yet, and the spec does not let it ignore them: remove `hooks`
+factory.yaml:9:3: error[§4]: ofr does not run hooks yet, and the spec does not let it ignore them: remove `hooks`
+workers/foreman/worker.md:3:1: error[§4]: ofr does not run hooks yet, and the spec does not let it ignore them: remove `hooks`

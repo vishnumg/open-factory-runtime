@@ -1,4 +1,5 @@
-//! The spec's JSON Schemas, vendored byte for byte from the pinned spec commit.
+//! The spec's JSON Schemas, vendored byte for byte from the spec commits in
+//! [`SpecVersion::commit`].
 
 use std::sync::OnceLock;
 
@@ -6,6 +7,7 @@ use jsonschema::error::ValidationErrorKind;
 use jsonschema::{Registry, Validator};
 use serde_json::Value;
 
+use crate::SpecVersion;
 use crate::diagnostic::Diagnostic;
 use crate::yaml::{Doc, Pos, escape};
 
@@ -48,21 +50,44 @@ impl Kind {
         }
     }
 
-    fn source(self) -> &'static str {
+    fn source(self, version: SpecVersion) -> &'static str {
+        macro_rules! both {
+            ($file:literal) => {
+                match version {
+                    SpecVersion::V0_1 => include_str!(concat!("../schemas/", $file)),
+                    SpecVersion::V0_2_0 => include_str!(concat!("../schemas/0.2.0/", $file)),
+                }
+            };
+        }
         match self {
-            Kind::Factory => include_str!("../schemas/factory.schema.json"),
-            Kind::Worker => include_str!("../schemas/worker.schema.json"),
-            Kind::Automation => include_str!("../schemas/automation.schema.json"),
-            Kind::Runner => include_str!("../schemas/runner.schema.json"),
-            Kind::Webhook => include_str!("../schemas/webhook.schema.json"),
-            Kind::Scorer => include_str!("../schemas/scorer.schema.json"),
-            Kind::BenchmarkSuite => include_str!("../schemas/benchmark-suite.schema.json"),
-            Kind::BenchmarkTask => include_str!("../schemas/benchmark-task.schema.json"),
+            Kind::Factory => both!("factory.schema.json"),
+            Kind::Worker => both!("worker.schema.json"),
+            Kind::Automation => both!("automation.schema.json"),
+            Kind::Runner => both!("runner.schema.json"),
+            Kind::Webhook => both!("webhook.schema.json"),
+            Kind::Scorer => both!("scorer.schema.json"),
+            Kind::BenchmarkSuite => both!("benchmark-suite.schema.json"),
+            Kind::BenchmarkTask => both!("benchmark-task.schema.json"),
         }
     }
 }
 
-const COMMON: &str = include_str!("../schemas/common.schema.json");
+/// The schemas the others refer to, by file name.
+fn shared(version: SpecVersion) -> &'static [(&'static str, &'static str)] {
+    match version {
+        SpecVersion::V0_1 => &[("common.schema.json", include_str!("../schemas/common.schema.json"))],
+        SpecVersion::V0_2_0 => &[
+            (
+                "common.schema.json",
+                include_str!("../schemas/0.2.0/common.schema.json"),
+            ),
+            (
+                "import.schema.json",
+                include_str!("../schemas/0.2.0/import.schema.json"),
+            ),
+        ],
+    }
+}
 
 /// The schemas have no `$id`, so their relative `$ref`s ("common.schema.json#/…")
 /// resolve against this base, where the shared definitions are registered.
@@ -72,45 +97,70 @@ fn parse(src: &str) -> Value {
     serde_json::from_str(src).expect("vendored schema is valid JSON")
 }
 
-fn validators() -> &'static Vec<(Kind, Validator)> {
-    static V: OnceLock<Vec<(Kind, Validator)>> = OnceLock::new();
-    V.get_or_init(|| {
-        let registry = Registry::new()
-            .add(format!("{BASE}common.schema.json"), parse(COMMON))
-            .expect("common schema registers")
-            .prepare()
-            .expect("registry builds");
-        Kind::ALL
-            .iter()
-            .map(|&k| {
-                let v = jsonschema::options()
-                    .with_registry(&registry)
-                    .with_base_uri(format!("{BASE}{}", k.file()))
-                    .build(&parse(k.source()))
-                    .unwrap_or_else(|e| panic!("vendored schema {} compiles: {e}", k.file()));
-                (k, v)
-            })
-            .collect()
-    })
+type Validators = Vec<((SpecVersion, Kind), Validator)>;
+
+fn validators() -> &'static Validators {
+    static V: OnceLock<Validators> = OnceLock::new();
+    V.get_or_init(|| SpecVersion::ALL.into_iter().flat_map(compile).collect())
 }
 
-fn validator(kind: Kind) -> &'static Validator {
+fn compile(version: SpecVersion) -> Validators {
+    let base = format!("{BASE}{}/", version.name());
+    let mut registry = Registry::new();
+    for (file, source) in shared(version) {
+        registry = registry
+            .add(format!("{base}{file}"), parse(source))
+            .expect("shared schema registers");
+    }
+    let registry = registry.prepare().expect("registry builds");
+    let one = |kind: Kind| {
+        let v = jsonschema::options()
+            .with_registry(&registry)
+            .with_base_uri(format!("{base}{}", kind.file()))
+            .build(&parse(kind.source(version)))
+            .unwrap_or_else(|e| panic!("vendored schema {} compiles: {e}", kind.file()));
+        ((version, kind), v)
+    };
+    Kind::ALL.into_iter().map(one).collect()
+}
+
+fn validator(version: SpecVersion, kind: Kind) -> &'static Validator {
     &validators()
         .iter()
-        .find(|(k, _)| *k == kind)
+        .find(|(of, _)| *of == (version, kind))
         .expect("every kind has a validator")
         .1
 }
 
+/// The place in 0.1's schema of a rule that 0.2.0 has elsewhere, because it
+/// holds there only without `extends`.
+fn place_in_0_1(kind: Kind, path: &str) -> String {
+    let path = path.replace("blueprintStage/else/", "blueprintStage/");
+    let within = |prefix: &str| path.strip_prefix(prefix).map(String::from);
+    match kind {
+        Kind::Automation => within("/allOf/1/then").or_else(|| within("/allOf/2/").map(|p| format!("/allOf/1/{p}"))),
+        Kind::Runner => within("/allOf/0/then"),
+        // Two targets break a rule of their own too.
+        Kind::Scorer if path.ends_with("/not") => Some("/oneOf".into()),
+        Kind::Scorer => within("/allOf/0/then"),
+        _ => None,
+    }
+    .unwrap_or(path)
+}
+
 /// Validates a document against its schema. `line_offset` is added to every line,
 /// for frontmatter that starts below the first line of its file.
-pub fn check(kind: Kind, file: &str, doc: &Doc, line_offset: usize) -> Vec<Diagnostic> {
+pub fn check(version: SpecVersion, kind: Kind, file: &str, doc: &Doc, line_offset: usize) -> Vec<Diagnostic> {
     let mut found: Vec<(String, bool, Diagnostic)> = Vec::new();
-    for err in validator(kind).iter_errors(&doc.value) {
+    for err in validator(version, kind).iter_errors(&doc.value) {
         let pointer = err.instance_path().as_str().to_string();
         let schema_path = err.schema_path().as_str().to_string();
         let is_type = matches!(err.kind(), ValidationErrorKind::Type { .. });
-        let (at, message, help) = match known(kind, &schema_path, &pointer, &doc.value) {
+        let place = match version {
+            SpecVersion::V0_1 => schema_path.clone(),
+            SpecVersion::V0_2_0 => place_in_0_1(kind, &schema_path),
+        };
+        let (at, message, help) = match known(kind, &place, &pointer, &doc.value) {
             Some(k) => k,
             None => describe(err.kind(), &pointer, &doc.value),
         };
@@ -386,5 +436,5 @@ fn warp_hint(value: &str, options: &Value) -> Option<String> {
     let candidate = renamed.map(str::to_string).unwrap_or_else(|| value.to_lowercase());
     opts.iter()
         .any(|o| o.as_str() == Some(&candidate))
-        .then(|| format!("Open Factory Spec 0.1 spells this `{candidate}` (`{value}` is Warp's v1alpha1 spelling)"))
+        .then(|| format!("the Open Factory Spec spells this `{candidate}` (`{value}` is Warp's v1alpha1 spelling)"))
 }

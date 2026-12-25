@@ -36,7 +36,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
-use ofr_ofs::{Diagnostic, Report, SPEC_COMMIT, SPEC_VERSION};
+use ofr_ofs::{Diagnostic, Report};
 use serde_json::{Value, json};
 
 #[derive(Parser)]
@@ -926,8 +926,8 @@ fn validate(dir: &Path, json: bool) -> u8 {
                 "valid": errors == 0,
                 "errors": errors,
                 "warnings": warnings,
-                "specVersion": SPEC_VERSION,
-                "specCommit": SPEC_COMMIT,
+                "specVersion": report.version.name(),
+                "specCommit": report.version.commit(),
                 "diagnostics": report.diagnostics,
             })
         );
@@ -957,8 +957,9 @@ fn validate(dir: &Path, json: bool) -> u8 {
                 String::new()
             };
             outln!(
-                "factory `{}` is valid Open Factory Spec {SPEC_VERSION}: {}{warn}",
+                "factory `{}` is valid Open Factory Spec {}: {}{warn}",
                 m.name,
+                f.version.name(),
                 parts.join(", ")
             );
         } else {

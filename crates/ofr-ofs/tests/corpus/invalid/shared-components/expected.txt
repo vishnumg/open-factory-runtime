@@ -1,0 +1,7 @@
+automations/daily/automation.md:2:1: error[§4.1]: ofr does not read shared components yet: copy what this factory needs into its own files
+factory.yaml:4:1: error[§4.1]: ofr does not read shared components yet: copy what this factory needs into its own files
+factory.yaml:6:3: error[§4.1]: ofr does not read shared components yet: copy what this factory needs into its own files
+factory.yaml:13:7: error[§4.1]: ofr does not read shared components yet: copy what this factory needs into its own files
+imports: error[§4.1]: ofr does not read shared components yet: copy what this factory needs into its own files
+runners/@acme: error[§4.1]: ofr does not read shared components yet: copy what this factory needs into its own files
+workers/foreman/worker.md:2:1: error[§4.1]: ofr does not read shared components yet: copy what this factory needs into its own files

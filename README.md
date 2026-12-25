@@ -2,10 +2,10 @@
 
 [![CI](https://github.com/vishnumg/open-factory-runtime/actions/workflows/ci.yml/badge.svg)](https://github.com/vishnumg/open-factory-runtime/actions/workflows/ci.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
-[![Open Factory Spec 0.1](https://img.shields.io/badge/Open%20Factory%20Spec-0.1-informational.svg)](https://github.com/warpdotdev/open-factory-spec)
+[![Open Factory Spec 0.1 and 0.2.0](https://img.shields.io/badge/Open%20Factory%20Spec-0.1%20%7C%200.2.0-informational.svg)](https://github.com/warpdotdev/open-factory-spec)
 
 Open Factory Runtime (`ofr`) is a runtime for the
-[Open Factory Spec](https://github.com/warpdotdev/open-factory-spec) (OFS) v0.1,
+[Open Factory Spec](https://github.com/warpdotdev/open-factory-spec) (OFS) v0.1 and v0.2.0,
 written in Rust. It loads, validates and resolves factories exactly as the spec
 defines them, and runs them: each run is an AI coding agent in its own sandbox,
 driven through the factory's blueprint, gates and automations.

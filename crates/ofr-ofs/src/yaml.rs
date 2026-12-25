@@ -27,6 +27,27 @@ pub struct Doc {
 }
 
 impl Doc {
+    /// Give a top-level key another name. Returns whether it is there.
+    pub fn rename(&mut self, from: &str, to: &str) -> bool {
+        let Some(value) = self.value.as_object_mut().and_then(|o| o.remove(from)) else {
+            return false;
+        };
+        self.value[to] = value;
+        let (old, new) = (format!("/{from}"), format!("/{to}"));
+        let below = |p: &str| {
+            p.strip_prefix(&old)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        };
+        let spans = std::mem::take(&mut self.spans).into_iter();
+        self.spans = spans
+            .map(|(p, pos)| match below(&p) {
+                true => (p.replacen(&old, &new, 1), pos),
+                false => (p, pos),
+            })
+            .collect();
+        true
+    }
+
     /// Position of the node at `pointer`, or of its closest ancestor that has one.
     pub fn pos(&self, pointer: &str) -> Pos {
         let mut p = pointer;

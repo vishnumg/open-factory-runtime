@@ -1,0 +1,11 @@
+schemaVersion: "0.2.0"
+name: case
+repositories: []
+hooks:
+  - format: cursor
+    path: /opt/hooks
+workerDefaults:
+  model: m
+  hooks:
+    - format: cursor
+      path: /opt/more

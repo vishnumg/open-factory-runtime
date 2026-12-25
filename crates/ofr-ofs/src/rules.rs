@@ -216,15 +216,19 @@ impl Checker<'_> {
             .f
             .workers
             .values()
-            .filter_map(|w| Some((worker_file(&w.name), w.file.test_secrets().err()?)))
+            .flat_map(|w| {
+                let fields = [
+                    ("x-test-secrets", w.file.test_secrets().err()),
+                    ("x-past-tasks", w.file.past_tasks().err()),
+                    ("x-comparisons", w.file.comparisons().err()),
+                ];
+                let file = worker_file(&w.name);
+                let wrong = fields.into_iter().filter_map(|(key, why)| Some((key, why?)));
+                wrong.map(move |(key, why)| (file.clone(), key, why))
+            })
             .collect();
-        for (file, why) in wrong {
-            self.error(
-                &file,
-                "/x-test-secrets",
-                "x-test-secrets",
-                format!("`x-test-secrets` {why}"),
-            );
+        for (file, key, why) in wrong {
+            self.error(&file, &format!("/{key}"), key, format!("`{key}` {why}"));
         }
         for (file, p) in policies {
             for (key, hosts) in [("allowedHosts", &p.allowed_hosts), ("deniedHosts", &p.denied_hosts)] {
@@ -695,6 +699,14 @@ impl Checker<'_> {
             }
             if let Some(st) = &s.file.stage {
                 self.stage_exists(&file, "/stage", "§5.8", st, stages);
+            }
+            for (slug, t) in &s.tasks {
+                let file = format!("benchmarks/{}/tasks/{slug}.yaml", s.slug);
+                for (key, wrong) in [("x-check", t.check().err()), ("x-answer", t.answer().err())] {
+                    if let Some(why) = wrong {
+                        self.error(&file, &format!("/{key}"), key, format!("`{key}` {why}"));
+                    }
+                }
             }
             let mut configs = HashSet::new();
             for (i, c) in s.file.configurations.iter().enumerate() {

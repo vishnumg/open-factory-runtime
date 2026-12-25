@@ -165,6 +165,7 @@ pub(crate) enum Origin {
     GitHub {
         place: ofr_types::GitHubFolder,
         commit: Option<String>,
+        tree: Option<String>,
     },
 }
 
@@ -246,6 +247,8 @@ pub(crate) struct TaskCtx {
     pub trial: Option<crate::benchmarks::Trial>,
     /// Set when nothing the task does may reach a forge (see `sealed`).
     pub sealed: Option<crate::sealed::Seal>,
+    /// What has to succeed before the task's judge starts.
+    pub check: Option<crate::sealed::Check>,
     /// Held while a sealed task copies a repository.
     pub(crate) copying: tokio::sync::Mutex<()>,
 }
@@ -390,6 +393,10 @@ pub(crate) struct Inner {
     pub(crate) issuer: Option<Arc<crate::identity::Issuer>>,
     /// The tasks keeping each run's identity tokens fresh.
     refreshers: Mutex<HashMap<RunId, tokio::task::JoinHandle<()>>>,
+    /// The tasks answering each run's `factory-compare`.
+    answering: Mutex<HashMap<RunId, tokio::task::JoinHandle<()>>>,
+    /// Serializes changes to improvement rounds.
+    pub(crate) rounds: Mutex<()>,
     pub factories: RwLock<HashMap<String, Arc<LoadedFactory>>>,
     /// What the last check of each factory from GitHub saw.
     pub github: Mutex<crate::github::SeenByFactory>,
@@ -570,6 +577,8 @@ impl Runtime {
             control,
             issuer,
             refreshers: Mutex::new(HashMap::new()),
+            answering: Mutex::new(HashMap::new()),
+            rounds: Mutex::new(()),
             factories: RwLock::new(HashMap::new()),
             github: Mutex::default(),
             schedules: Mutex::new(schedules),
@@ -598,6 +607,7 @@ impl Runtime {
                     let origin = Origin::GitHub {
                         place: github.place,
                         commit: view.commit,
+                        tree: view.tree,
                     };
                     let path = std::path::Path::new(&view.path);
                     rt.load_from(path, origin, Some(view.added_at), false, |_, _| Ok(()))
@@ -615,6 +625,7 @@ impl Runtime {
         crate::scoring::sweep(&rt.inner);
         rt.inner.recovered.store(true, Ordering::SeqCst);
         rt.resume_benchmarks();
+        rt.resume_rounds();
         rt.inner.prune_copies();
         tokio::spawn(crate::automations::schedule_loop(rt.inner.clone()));
         tokio::spawn(crate::follow::follow_loop(rt.inner.clone()));
@@ -745,16 +756,19 @@ impl Runtime {
             Origin::GitHub { place, .. } => PathBuf::from(place.to_string()),
         };
         let (_, triggers) = self.check(root, &shown, strict).await?;
-        let (commit, github) = match origin {
-            Origin::Folder => (crate::journal::commit_of(root).await, None),
-            Origin::GitHub { place, commit } => {
+        let (commit, tree, github) = match origin {
+            Origin::Folder => {
+                let (commit, tree) = crate::journal::commit_of(root).await.unzip();
+                (commit, tree, None)
+            }
+            Origin::GitHub { place, commit, tree } => {
                 let github = ofr_types::GitHubFactory {
                     place,
                     checked_at: None,
                     new_commit: None,
                     problem: None,
                 };
-                (commit, Some(github))
+                (commit, tree, Some(github))
             }
         };
         // Tasks run from a copy of the factory as it was added, so an edit on
@@ -799,6 +813,7 @@ impl Runtime {
             .unwrap_or_else(Timestamp::now);
         let view = FactoryView {
             commit,
+            tree,
             github,
             ..view_of(&factory, root_str, added_at)
         };
@@ -970,6 +985,8 @@ impl Runtime {
             cost_usd: None,
             limit_usd: match request.limit_usd {
                 Some(usd) => Some(usd),
+                // A round's test runs have one limit together.
+                None if request.trial.as_ref().is_some_and(|t| t.r.round.is_some()) => None,
                 None => store.factory_settings(&loaded.view.name)?.task_limit_usd,
             },
             deliverables: vec![],
@@ -1055,7 +1072,13 @@ impl Runtime {
                 )
             })?;
         let view = match self.inner.factories.read().unwrap().get(&task.factory) {
-            Some(f) => f.view.clone(),
+            // Named as it is known here, with the workers of the version it runs.
+            Some(f) => FactoryView {
+                name: task.factory.clone(),
+                github: f.view.github.clone(),
+                commit: task.factory_commit.clone(),
+                ..view_of(&factory, f.view.path.clone(), f.view.added_at)
+            },
             None => view_of(
                 &factory,
                 recovery.factory.to_string_lossy().into_owned(),
@@ -1586,6 +1609,7 @@ fn new_ctx(
         files: vec![],
         trial: None,
         sealed: None,
+        check: None,
         copying: Default::default(),
     })
 }
@@ -1612,12 +1636,14 @@ pub(crate) fn judge_ctx(
     projects: Vec<String>,
     labels: Vec<String>,
     files: Vec<(String, crate::deliverables::Evidence)>,
+    check: Option<crate::sealed::Check>,
 ) -> Arc<TaskCtx> {
     let ctx = new_ctx(inner, id, factory, projects, vec![], None, None, None, false);
     let mut ctx = Arc::into_inner(ctx).expect("a new context has one owner");
     ctx.judge = Some(labels);
     ctx.sealed = crate::sealed::of_task(inner, id);
     ctx.files = files;
+    ctx.check = check;
     Arc::new(ctx)
 }
 
@@ -1883,7 +1909,7 @@ fn repos_of(loaded: &LoadedFactory, worker: &str, start: &Start) -> Vec<RepoRequ
     out
 }
 
-fn view_of(factory: &ofr_ofs::Factory, path: String, added_at: Timestamp) -> FactoryView {
+pub(crate) fn view_of(factory: &ofr_ofs::Factory, path: String, added_at: Timestamp) -> FactoryView {
     let manifest = factory.manifest();
     FactoryView {
         name: manifest.name.clone(),
@@ -1894,6 +1920,7 @@ fn view_of(factory: &ofr_ofs::Factory, path: String, added_at: Timestamp) -> Fac
         has_blueprint: manifest.blueprint.is_some(),
         added_at,
         commit: None,
+        tree: None,
         github: None,
     }
 }
@@ -3134,7 +3161,8 @@ pub(crate) async fn close_run(
         }
     }
     // What the run changed in its repositories, for scorers to judge (§5.7).
-    if !interrupted && ctx.judge.is_none() && !ctx.factory.factory.scorers.is_empty() {
+    let judged = ctx.trial.is_some() || !ctx.factory.factory.scorers.is_empty();
+    if !interrupted && ctx.judge.is_none() && judged {
         // Diffs kept when a stage finished stay when the sandbox can't be read.
         if let Some(diffs) = run_diffs(inner, ctx, live.diff_target()).await {
             crate::scoring::save_diffs(inner, live.run.id, &diffs);
@@ -3241,7 +3269,7 @@ impl Live {
 }
 
 /// `s` as one word for `sh`.
-fn shell_word(s: &str) -> String {
+pub(crate) fn shell_word(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
@@ -3559,8 +3587,10 @@ fn sandbox_network(inner: &Arc<Inner>, ctx: &Arc<TaskCtx>, run: &RunView, spec: 
 /// Close a run's control endpoint and stop refreshing its identity tokens.
 fn close_endpoints(inner: &Inner, run: RunId) {
     inner.control.close(run);
-    if let Some(h) = inner.refreshers.lock().unwrap().remove(&run) {
-        h.abort();
+    for helpers in [&inner.refreshers, &inner.answering] {
+        if let Some(h) = helpers.lock().unwrap().remove(&run) {
+            h.abort();
+        }
     }
 }
 
@@ -3724,6 +3754,8 @@ async fn prepare(
         });
     }
 
+    let compares = crate::rounds::compares(ctx, &run.worker);
+
     // The sandbox.
     let (runner_name, runner_spec) = match &spec.runner {
         Some(r) => (r.name.clone(), r.spec.clone()),
@@ -3760,6 +3792,9 @@ async fn prepare(
             if let Some(p) = &spec.cloud_providers {
                 env.extend(crate::identity::run_identity(p, &run.id.short()).env);
             }
+            if compares {
+                env.extend(crate::rounds::patience());
+            }
             env
         },
         mounts: {
@@ -3771,9 +3806,12 @@ async fn prepare(
                     }
                 }
             }
-            if ctx.sealed.is_some() && ctx.judge.is_none() {
+            if ctx.sealed.is_some() && (ctx.judge.is_none() || ctx.check.is_some()) {
                 let mount = crate::sealed::mount(inner, ctx);
-                m.push(mount.map_err(|e| Stop::error(format!("could not make a sealed task's folder: {e:#}")))?);
+                let mut mount =
+                    mount.map_err(|e| Stop::error(format!("could not make a sealed task's folder: {e:#}")))?;
+                mount.read_only = ctx.judge.is_some();
+                m.push(mount);
             }
             m
         },
@@ -3824,6 +3862,10 @@ async fn prepare(
     if ctx.sealed.is_some() && ctx.judge.is_none() {
         crate::sealed::install(sandbox.as_ref()).await?;
     }
+    if let Some(check) = &ctx.check {
+        check.run(sandbox.as_ref(), &user).await?;
+    }
+    crate::rounds::provide(inner, ctx, run, sandbox.as_ref(), &user).await?;
     // Repositories, before setup commands, so setup can use them (Warp's order).
     let paths = checkout(ctx, &inner.secrets, sandbox.as_ref(), &user, &checkouts, &say).await?;
     // Where setup commands and the agent start: inside the repository when the
@@ -3906,6 +3948,13 @@ async fn start_session(
     );
     mcp_servers.insert(CONTROL_SERVER_NAME.into(), entry);
 
+    if crate::rounds::compares(ctx, &run.worker) {
+        let answering = crate::rounds::serve(inner.clone(), ctx.clone(), run.id, sandbox.clone(), user.name.clone());
+        let old = inner.answering.lock().unwrap().insert(run.id, tokio::spawn(answering));
+        if let Some(old) = old {
+            old.abort();
+        }
+    }
     let blob = raw_log(&inner.adapters.store.blob_dir(), run.id);
     let task = ctx.clone();
     let raw = move |line: &str| {

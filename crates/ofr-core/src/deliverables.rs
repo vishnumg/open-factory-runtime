@@ -119,7 +119,7 @@ pub(crate) async fn deliver(
 }
 
 /// Copy a file out of a sandbox. The inner error is one the agent can act on.
-async fn copy_out(place: &Place, from: &str, to: &std::path::Path) -> anyhow::Result<Result<u64, String>> {
+pub(crate) async fn copy_out(place: &Place, from: &str, to: &std::path::Path) -> anyhow::Result<Result<u64, String>> {
     const READ: &str = r#"if [ ! -e "$1" ]; then echo "there is no such file" >&2; exit 3; fi
 if [ ! -f "$1" ]; then echo "it is not a file; to deliver a folder, make an archive of it" >&2; exit 3; fi
 exec head -c "$2" -- "$1""#;

@@ -625,6 +625,18 @@ impl Client {
             .await
     }
 
+    /// `GET /v1/factories/{f}/rounds`: its improvement rounds, newest first.
+    pub async fn rounds(&self, factory: &str) -> Result<Vec<ofr_types::RoundView>> {
+        self.call(Method::GET, &format!("/v1/factories/{}/rounds", encode(factory)), None)
+            .await
+    }
+
+    /// `GET /v1/rounds/{task}`
+    pub async fn round(&self, task: &str) -> Result<ofr_types::RoundView> {
+        self.call(Method::GET, &format!("/v1/rounds/{}", encode(task)), None)
+            .await
+    }
+
     /// `GET /v1/tasks/{id}/pull-requests`: what a sealed task opened.
     pub async fn sealed_pull_requests(&self, task: &str) -> Result<Vec<ofr_types::SealedPullRequest>> {
         self.call(Method::GET, &format!("/v1/tasks/{}/pull-requests", encode(task)), None)

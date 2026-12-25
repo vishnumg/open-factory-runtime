@@ -1,0 +1,5 @@
+title: Easy
+prompt: Do it.
+successCriteria: It is done.
+x-check: [make, check]
+x-answer: ""

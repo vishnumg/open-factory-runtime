@@ -7,7 +7,7 @@ command talks to the `ofrd` daemon.
 - [Global options](#global-options)
 - [Authoring](#authoring): `init`, `validate`, `config`
 - [Tasks](#tasks): `run`, `ps`, `attach`, `answer`, `say`, `end`, `deliverables`, `cancel`
-- [Factories](#factories): `factory add`, `factory ls`, `factory new`, `factory limits`, `factory update`, `factory rm`
+- [Factories](#factories): `factory add`, `factory ls`, `factory new`, `factory limits`, `factory tests`, `factory rounds`, `factory update`, `factory rm`
 - [Secrets](#secrets): `secret ls`, `secret set`, `secret rm`
 - [Automations](#automations): `automation ls`, `automation fire`, `automation pause`, `automation resume`, `missed`, `deliveries`
 - [Exit codes](#exit-codes)
@@ -168,7 +168,9 @@ See [Evaluation](evaluation.md#benchmarks).
 | `ofr factory new DIR [--name NAME]` | Writes the starter factory into an empty or missing directory on ofrd's machine and adds it. |
 | `ofr factory add --github OWNER/NAME/FOLDER@BRANCH` | Adds a [factory from GitHub](running-tasks.md#factories-from-github). Without `@BRANCH`, the repository's default branch; without a folder, the repository's top. |
 | `ofr factory update NAME [--auto on\|off]` | Uses the newest version of a factory from GitHub now, or switches its automatic updates. |
-| `ofr factory limits NAME [--task USD] [--month USD]` | Shows what the factory may [spend](running-tasks.md#spending-limits) before it asks you, after changing what is given. `none` removes a limit. |
+| `ofr factory limits NAME [--task USD] [--month USD] [--round USD]` | Shows what the factory may [spend](running-tasks.md#spending-limits) before it asks you, after changing what is given. `--round` is for the test runs of one [improvement round](evaluation.md#improvement-rounds). `none` removes a limit. |
+| `ofr factory tests NAME [--visible DIR] [--hidden DIR]` | Shows the folders with the [test tasks](evaluation.md#test-tasks) for improvement rounds, after changing what is given. The folders are on ofrd's machine. `none` removes one. |
+| `ofr factory rounds NAME` | Lists the factory's [improvement rounds](evaluation.md#improvement-rounds), newest first: task, state, start, cost of the test runs, result, pull request. |
 | `ofr factory rm NAME` | Stops hosting a factory. Its files are left in place. Refused while any of its tasks is open. |
 
 ## Secrets

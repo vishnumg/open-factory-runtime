@@ -157,7 +157,7 @@ pub(crate) const FACTORY_ENTRIES: &[&str] = &[
 /// The Git commit the factory at `root` is at: its checkout's HEAD, if the
 /// factory's own files are as that commit has them. ofr only reads Git here;
 /// without Git, or in no checkout, there is no commit to show.
-pub(crate) async fn commit_of(root: &Path) -> Option<String> {
+pub(crate) async fn commit_of(root: &Path) -> Option<(String, String)> {
     let git = async |args: &[&str]| {
         let out = tokio::process::Command::new("git")
             // Reading must take no lock and start no file monitor.
@@ -175,9 +175,10 @@ pub(crate) async fn commit_of(root: &Path) -> Option<String> {
     };
     let read = async {
         let head = git(&["rev-parse", "--verify", "HEAD"]).await?;
+        let tree = git(&["rev-parse", "--verify", "HEAD:./"]).await?;
         let mut status = vec!["status", "--porcelain", "--ignored", "--untracked-files=all", "--"];
         status.extend(FACTORY_ENTRIES);
-        git(&status).await?.is_empty().then_some(head)
+        git(&status).await?.is_empty().then_some((head, tree))
     };
     tokio::time::timeout(std::time::Duration::from_secs(10), read)
         .await
@@ -202,7 +203,7 @@ pub(crate) fn copy_factory(from: &Path, to: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
+pub(crate) fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(to)?;
     for entry in std::fs::read_dir(from)? {
         let entry = entry?;

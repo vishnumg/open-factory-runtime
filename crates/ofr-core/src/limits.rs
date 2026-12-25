@@ -21,7 +21,7 @@ use crate::runtime::{Inner, Live, Runtime, RuntimeError, Stop, TaskCtx, ask, ask
 /// Less than this is nothing left.
 const CENT: f64 = 0.01;
 
-fn left(l: &SpendingLimit) -> f64 {
+pub(crate) fn left(l: &SpendingLimit) -> f64 {
     l.limit_usd - l.spent_usd
 }
 
@@ -46,6 +46,11 @@ impl Inner {
         let store = &self.adapters.store;
         let factory = &ctx.factory.view.name;
         let task = store.task(ctx.id)?;
+        // The test runs of an improvement round have one limit together, and
+        // are not on the month's.
+        if let Some(round) = task.as_ref().and_then(|t| t.trial.as_ref()?.round) {
+            return self.round_limit(factory, round);
+        }
         let task = task.and_then(|t| {
             Some(SpendingLimit {
                 on: LimitOn::Task,
@@ -62,6 +67,19 @@ impl Inner {
             }),
         };
         Ok(task.into_iter().chain(month).min_by(|a, b| left(a).total_cmp(&left(b))))
+    }
+
+    /// The limit on the test runs of an improvement round.
+    pub(crate) fn round_limit(&self, factory: &str, round: ofr_types::TaskId) -> anyhow::Result<Option<SpendingLimit>> {
+        let store = &self.adapters.store;
+        let Some(limit_usd) = store.factory_settings(factory)?.round_limit_usd else {
+            return Ok(None);
+        };
+        Ok(Some(SpendingLimit {
+            on: LimitOn::Round,
+            limit_usd,
+            spent_usd: store.spent_on_round(round)?,
+        }))
     }
 
     /// The limit that lets the task spend nothing more, if one does.
@@ -109,6 +127,9 @@ fn reason(ctx: &TaskCtx, l: &SpendingLimit) -> String {
     let (spent, limit) = (l.spent_usd, l.limit_usd);
     match l.on {
         LimitOn::Task => format!("this task has spent ${spent:.2}, and its limit is ${limit:.2}"),
+        LimitOn::Round => {
+            format!("the round's test runs have spent ${spent:.2}, and their limit is ${limit:.2}")
+        }
         LimitOn::Month => format!(
             "the factory `{}` has spent ${spent:.2} this month, and its limit is ${limit:.2}",
             ctx.factory.view.name
@@ -262,6 +283,20 @@ impl Runtime {
         if let Some(limit) = change.month_limit_usd {
             check(limit)?;
             settings.month_limit_usd = limit;
+        }
+        if let Some(limit) = change.round_limit_usd {
+            check(limit)?;
+            settings.round_limit_usd = limit;
+        }
+        for (folder, setting) in [
+            (change.visible_tests, &mut settings.visible_tests),
+            (change.hidden_tests, &mut settings.hidden_tests),
+        ] {
+            let Some(folder) = folder else { continue };
+            if let Some(folder) = &folder {
+                crate::rounds::check_tests(folder, &loaded).map_err(RuntimeError::Invalid)?;
+            }
+            *setting = folder;
         }
         if let Some(on) = change.auto_update {
             if loaded.view.github.is_none() {

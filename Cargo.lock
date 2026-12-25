@@ -1627,6 +1627,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "subtle",
+ "tar",
  "tempfile",
  "tokio",
  "tokio-stream",

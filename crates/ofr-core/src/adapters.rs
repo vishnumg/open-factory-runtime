@@ -124,6 +124,14 @@ pub trait Store: Send + Sync {
     fn put_score(&self, score: &ScoreView) -> anyhow::Result<()>;
     /// Scores that match `filter`, newest first.
     fn scores(&self, filter: &ScoreFilter) -> anyhow::Result<Vec<ScoreView>>;
+    /// What the test runs of an improvement round and their judges cost.
+    fn spent_on_round(&self, round: TaskId) -> anyhow::Result<f64>;
+    /// Insert or replace an improvement round, kept as `body`. `comparing` is
+    /// whether a comparison of it goes on.
+    fn put_round(&self, task: TaskId, factory: &str, comparing: bool, body: &Value) -> anyhow::Result<()>;
+    fn round(&self, task: TaskId) -> anyhow::Result<Option<Value>>;
+    /// Improvement rounds, newest first; `comparing` only those that compare.
+    fn rounds(&self, factory: Option<&str>, comparing: bool) -> anyhow::Result<Vec<Value>>;
     /// Insert or replace a benchmark run, kept as `body`.
     fn put_benchmark(&self, id: BenchmarkRunId, factory: &str, finished: bool, body: &Value) -> anyhow::Result<()>;
     fn benchmark(&self, id: BenchmarkRunId) -> anyhow::Result<Option<Value>>;

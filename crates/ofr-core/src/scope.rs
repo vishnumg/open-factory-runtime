@@ -188,6 +188,9 @@ async fn walk(
             Some(child) if kind != Kind::Inline => child,
             _ => &*driver,
         };
+        if let Some(outputs) = &outputs {
+            crate::rounds::handed_on(inner, ctx, &did.run.worker, outputs);
+        }
         let (worker, target) = (did.run.worker.clone(), did.diff_target());
         crate::scoring::stage_finished(inner, ctx, &current, did.run.id, &worker, target, seq).await;
         // A benchmark trial of a stage ends when the stage does (§5.8).

@@ -1,0 +1,4 @@
+benchmarks/books/tasks/easy.yaml:4:1: error[x-check]: `x-check` must be text
+benchmarks/books/tasks/easy.yaml:5:1: error[x-answer]: `x-answer` must be text
+workers/helper/worker.md:3:1: error[x-past-tasks]: `x-past-tasks` must be `true` or `false`
+workers/helper/worker.md:4:1: error[x-comparisons]: `x-comparisons` must be `read` or `run`

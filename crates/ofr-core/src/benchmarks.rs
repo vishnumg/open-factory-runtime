@@ -20,8 +20,8 @@ use std::time::Duration;
 use jiff::Timestamp;
 use ofr_ofs::model::{Label, ScorerFile};
 use ofr_types::{
-    BenchmarkRunId, BenchmarkRunView, ConfigurationSummary, RunState, ScoreStatus, ScoreUnit, ScorerAverage,
-    StartBenchmark, Target, TaskId, TaskView, TrialRef, TrialView,
+    Answer, BenchmarkRunId, BenchmarkRunView, ConfigurationSummary, QuestionKind, RunState, ScoreStatus, ScoreUnit,
+    ScorerAverage, StartBenchmark, Target, TaskId, TaskView, TrialRef, TrialView,
 };
 use serde::{Deserialize, Serialize};
 
@@ -45,6 +45,47 @@ pub(crate) struct Trial {
     pub stage: Option<String>,
     /// The suite targets the whole task (`scopeMode: task`).
     pub task_scope: bool,
+    /// The script that has to succeed on what a sealed trial made.
+    #[serde(default)]
+    pub check: Option<String>,
+}
+
+/// A benchmark task, as its trials do it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct TestTask {
+    pub task_slug: String,
+    pub title: String,
+    pub prompt: String,
+    pub success_criteria: String,
+    pub pins: Vec<ofr_ofs::model::RepoPin>,
+    #[serde(default)]
+    pub check: Option<String>,
+    #[serde(default)]
+    pub answer: Option<String>,
+}
+
+impl TestTask {
+    pub fn of(slug: &str, file: &ofr_ofs::model::BenchmarkTaskFile) -> Self {
+        Self {
+            task_slug: slug.to_string(),
+            title: file.title.clone(),
+            prompt: file.prompt.clone(),
+            success_criteria: file.success_criteria.clone(),
+            pins: file.pins(),
+            check: file.check().unwrap_or_default(),
+            answer: file.answer().unwrap_or_default(),
+        }
+    }
+}
+
+/// What a trial does, and under what.
+pub(crate) struct Assignment<'a> {
+    pub r: TrialRef,
+    pub suite_slug: &'a str,
+    pub target: &'a Target,
+    pub sealed: Option<Seal>,
+    pub test: &'a TestTask,
 }
 
 /// A benchmark run as it is kept.
@@ -75,11 +116,8 @@ struct Record {
 #[serde(rename_all = "camelCase")]
 struct TrialRecord {
     configuration: String,
-    task_slug: String,
-    title: String,
-    prompt: String,
-    success_criteria: String,
-    pins: Vec<ofr_ofs::model::RepoPin>,
+    #[serde(flatten)]
+    test: TestTask,
     #[serde(default)]
     task: Option<TaskId>,
     /// Set once the trial ended and was never started (the run was cancelled).
@@ -162,15 +200,8 @@ impl Runtime {
                     list(f.suites.values().map(|s| s.slug.as_str()))
                 ))
             })?;
-        let target = Target {
-            worker: s.file.worker.clone(),
-            stage: s.file.stage.clone(),
-        };
-        // Without configurations the suite runs the factory as it is (ofr's choice).
-        let mut configurations: Vec<String> = s.file.configurations.iter().map(|c| c.name.clone()).collect();
-        if configurations.is_empty() {
-            configurations.push("factory".into());
-        }
+        let target = target(s);
+        let mut configurations = configurations(s);
         for c in &request.configurations {
             if !configurations.contains(c) {
                 return Err(RuntimeError::NotFound(format!(
@@ -204,11 +235,7 @@ impl Runtime {
             for c in &configurations {
                 trials.push(TrialRecord {
                     configuration: c.clone(),
-                    task_slug: slug.clone(),
-                    title: task.title.clone(),
-                    prompt: task.prompt.clone(),
-                    success_criteria: task.success_criteria.clone(),
-                    pins: task.pins(),
+                    test: TestTask::of(slug, task),
                     task: None,
                     cancelled: false,
                     judged: false,
@@ -217,6 +244,15 @@ impl Runtime {
         }
         if trials.is_empty() {
             return Err(RuntimeError::Invalid(format!("suite `{}` has no tasks", s.file.name)));
+        }
+        if !request.sealed
+            && let Some(t) = trials.iter().find(|t| t.test.check.is_some())
+        {
+            return Err(RuntimeError::Invalid(format!(
+                "task `{}` of suite `{}` has an `x-check`, which looks at a sealed trial's own copy of its repository; \
+                 run it with `--sealed`",
+                t.test.task_slug, s.file.name
+            )));
         }
         let record = Record {
             id: BenchmarkRunId::new(),
@@ -329,6 +365,19 @@ impl Runtime {
     }
 }
 
+/// The configurations a suite runs: its own, or the factory as it is (ofr's choice).
+pub(crate) fn configurations(suite: &ofr_ofs::Suite) -> Vec<String> {
+    let own: Vec<String> = suite.file.configurations.iter().map(|c| c.name.clone()).collect();
+    if own.is_empty() { vec!["factory".into()] } else { own }
+}
+
+pub(crate) fn target(suite: &ofr_ofs::Suite) -> Target {
+    Target {
+        worker: suite.file.worker.clone(),
+        stage: suite.file.stage.clone(),
+    }
+}
+
 fn list<'a>(items: impl Iterator<Item = &'a str>) -> String {
     let v: Vec<String> = items.map(|i| format!("`{i}`")).collect();
     if v.is_empty() { "none".into() } else { v.join(", ") }
@@ -371,13 +420,14 @@ async fn drive(inner: Arc<Inner>, loaded: Arc<LoadedFactory>, id: BenchmarkRunId
                 }
                 continue;
             };
-            if !settled(&view) {
+            let answered = || answer_gates(&rt, &view, r.trials[i].test.answer.as_deref()?).then_some(());
+            if !settled(&view) || view.state == RunState::Blocked && answered().is_some() {
                 running += 1;
                 done = false;
                 continue;
             }
             if !t.judged {
-                judge_trial(&inner, &loaded, &r, &r.trials[i], &view);
+                judge_trial(&inner, &loaded, &r.suite_slug, &r.target, &t.test, &view);
                 r.trials[i].judged = true;
                 changed = true;
             }
@@ -401,7 +451,21 @@ async fn drive(inner: Arc<Inner>, loaded: Arc<LoadedFactory>, id: BenchmarkRunId
                 if r.trials[i].task.is_some() || r.trials[i].cancelled {
                     continue;
                 }
-                match start_trial(&rt, &loaded, &r, &r.trials[i]) {
+                let t = &r.trials[i];
+                let assignment = Assignment {
+                    r: TrialRef {
+                        benchmark_run: Some(r.id),
+                        round: None,
+                        suite: r.suite.clone(),
+                        configuration: t.configuration.clone(),
+                        task: t.test.task_slug.clone(),
+                    },
+                    suite_slug: &r.suite_slug,
+                    target: &r.target,
+                    sealed: r.sealed.clone(),
+                    test: &t.test,
+                };
+                match start_trial(&rt, &loaded, assignment) {
                     Ok(task) => {
                         r.trials[i].task = Some(task);
                         running += 1;
@@ -423,6 +487,11 @@ async fn drive(inner: Arc<Inner>, loaded: Arc<LoadedFactory>, id: BenchmarkRunId
             };
             r.finished_at = Some(Timestamp::now());
             changed = true;
+            for t in r.trials.iter().filter(|t| t.test.check.is_some()) {
+                if let Some(view) = task(t).filter(|v| v.state.is_final()) {
+                    crate::sealed::forget(&inner, view.id);
+                }
+            }
         }
         if changed {
             // A cancel saved meanwhile wins.
@@ -441,8 +510,30 @@ async fn drive(inner: Arc<Inner>, loaded: Arc<LoadedFactory>, id: BenchmarkRunId
     }
 }
 
+/// Give the gates a trial stopped at the answer its benchmark task has for
+/// them. Whether it goes on.
+pub(crate) fn answer_gates(rt: &Runtime, task: &TaskView, text: &str) -> bool {
+    let mut goes_on = false;
+    for q in task.questions.iter().filter(|q| q.is_open()) {
+        let answer = Answer {
+            answer: text.to_string(),
+            by: Some("the benchmark task".into()),
+            ..Default::default()
+        };
+        if q.kind != QuestionKind::Gate {
+            return false;
+        }
+        match rt.answer_question(&task.id.to_string(), &q.id.to_string(), answer) {
+            Ok(_) => goes_on = true,
+            Err(e) => tracing::warn!(task = %task.id, error = %e, "could not answer a trial's gate"),
+        }
+    }
+    goes_on
+}
+
 /// Start one trial's task.
-fn start_trial(rt: &Runtime, loaded: &Arc<LoadedFactory>, r: &Record, t: &TrialRecord) -> Result<TaskId, RuntimeError> {
+pub(crate) fn start_trial(rt: &Runtime, loaded: &Arc<LoadedFactory>, a: Assignment) -> Result<TaskId, RuntimeError> {
+    let t = a.test;
     let f = &loaded.factory;
     let forges = &rt.inner.adapters.forges;
     let mut pins = vec![];
@@ -472,28 +563,24 @@ fn start_trial(rt: &Runtime, loaded: &Arc<LoadedFactory>, r: &Record, t: &TrialR
         pins.push((repo, p.commit.clone()));
     }
     let trial = Trial {
-        r: TrialRef {
-            benchmark_run: r.id,
-            suite: r.suite.clone(),
-            configuration: t.configuration.clone(),
-            task: t.task_slug.clone(),
-        },
-        suite_slug: r.suite_slug.clone(),
+        r: a.r,
+        suite_slug: a.suite_slug.to_string(),
         pins,
-        stage: r.target.stage.clone(),
-        task_scope: r.target.worker.is_none() && r.target.stage.is_none(),
+        stage: a.target.stage.clone(),
+        task_scope: a.target.worker.is_none() && a.target.stage.is_none(),
+        check: a.sealed.as_ref().and(t.check.clone()),
     };
     let view = rt.start_task(
         loaded,
         Start {
-            target: r.target.clone(),
+            target: a.target.clone(),
             prompt: t.prompt.clone(),
             launch_repos,
             root_spec: None,
             trigger: None,
             payload: None,
             trial: Some(trial),
-            sealed: r.sealed.clone(),
+            sealed: a.sealed,
             labels: Default::default(),
             limit_usd: None,
             submission: None,
@@ -502,8 +589,16 @@ fn start_trial(rt: &Runtime, loaded: &Arc<LoadedFactory>, r: &Record, t: &TrialR
     Ok(view.id)
 }
 
-/// Start a settled trial's correctness judge, on the trial's target.
-fn judge_trial(inner: &Arc<Inner>, loaded: &Arc<LoadedFactory>, r: &Record, t: &TrialRecord, task: &TaskView) {
+/// Start a settled trial's correctness judge, on the trial's target. The judge
+/// is `loaded`'s.
+pub(crate) fn judge_trial(
+    inner: &Arc<Inner>,
+    loaded: &Arc<LoadedFactory>,
+    suite_slug: &str,
+    target: &Target,
+    test: &TestTask,
+    task: &TaskView,
+) {
     // A trial that ended in error or was cancelled did not finish its work.
     if matches!(task.state, RunState::Error | RunState::Cancelled) {
         return;
@@ -511,7 +606,7 @@ fn judge_trial(inner: &Arc<Inner>, loaded: &Arc<LoadedFactory>, r: &Record, t: &
     let Some(root) = task.runs.iter().find(|x| x.parent.is_none()) else {
         return;
     };
-    let unit = match (&r.target.worker, &r.target.stage) {
+    let unit = match (&target.worker, &target.stage) {
         (_, Some(stage)) => {
             let history = task_activity(inner, task.id).unwrap_or_default();
             stage_units(task, &history, |s| s == stage)
@@ -521,7 +616,11 @@ fn judge_trial(inner: &Arc<Inner>, loaded: &Arc<LoadedFactory>, r: &Record, t: &
         (Some(_), None) => ScoreUnit::Run { run: root.id },
         (None, None) => ScoreUnit::Task,
     };
-    let judge = correctness(loaded, &r.suite_slug, &t.success_criteria);
+    let mut judge = correctness(loaded, suite_slug, &test.success_criteria);
+    if test.check.is_some() && judge.spec.runner.is_none() {
+        // The check looks at the work with the tools it was made with.
+        judge.spec.runner = loaded.factory.worker_run_spec(&loaded.view.foreman).runner;
+    }
     crate::scoring::start(inner, loaded, task.id, judge, unit, None);
 }
 
@@ -569,8 +668,8 @@ fn view(inner: &Inner, r: &Record) -> BenchmarkRunView {
         });
         trials.push(TrialView {
             configuration: t.configuration.clone(),
-            task_slug: t.task_slug.clone(),
-            title: t.title.clone(),
+            task_slug: t.test.task_slug.clone(),
+            title: t.test.title.clone(),
             task: t.task,
             state: match (&task, t.cancelled) {
                 (Some(task), _) => task.state,

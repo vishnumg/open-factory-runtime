@@ -157,6 +157,8 @@ pub struct TaskQuery {
     pub labels: Vec<String>,
     /// Only tasks that work on this repository.
     pub repo: Option<RepoRequest>,
+    /// The tries of factories that are not added, in place of tasks.
+    pub tries: bool,
 }
 
 impl TaskQuery {
@@ -180,6 +182,9 @@ impl TaskQuery {
         }
         if let Some(r) = &self.repo {
             parts.push(format!("repo={}", encode(&r.to_string())));
+        }
+        if self.tries {
+            parts.push("tries=true".into());
         }
         if parts.is_empty() {
             String::new()
@@ -534,6 +539,11 @@ impl Client {
             Self::json(request),
         )
         .await
+    }
+
+    /// `POST /v1/tries`: one sealed task with a factory that is not added.
+    pub async fn try_factory(&self, request: &ofr_types::TryFactory) -> Result<TaskView> {
+        self.call(Method::POST, "/v1/tries", Self::json(request)).await
     }
 
     /// The same with an `Idempotency-Key`: sending it again with the same key

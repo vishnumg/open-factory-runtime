@@ -552,6 +552,26 @@ pub struct SubmitTask {
     pub limit_usd: Option<f64>,
 }
 
+/// `POST /v1/tries`: do one task with a factory that is not added, such as a
+/// draft. It is sealed: nothing it does reaches a code forge.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TryFactory {
+    /// The factory's folder on the daemon's machine. The task works from a copy.
+    pub path: String,
+    pub prompt: String,
+    /// The repository to work on, as a private copy. Without one the task has
+    /// only those the factory names itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<RepoRequest>,
+    /// The factory's secrets this try may have, beside the harness's login.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secrets: Vec<String>,
+    /// What it may spend before it asks. Default: $10.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit_usd: Option<f64>,
+}
+
 /// `POST /v1/factories/{f}/check`: what a task with this target and these
 /// repositories would miss, without starting it.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -776,6 +796,10 @@ pub struct TaskView {
     /// It works on private copies, with nothing it does reaching a forge.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub sealed: bool,
+    /// It tries a factory that is not added (see [`TryFactory`]), and
+    /// `factory` is only that factory's own name.
+    #[serde(default, rename = "try", skip_serializing_if = "std::ops::Not::not")]
+    pub is_try: bool,
     /// The labels the task was submitted with.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub labels: BTreeMap<String, String>,

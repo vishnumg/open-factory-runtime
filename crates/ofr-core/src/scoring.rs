@@ -722,6 +722,11 @@ impl Runtime {
     /// pending score, which replaces any earlier score of it.
     pub fn score(&self, id: &str, request: ScoreRequest) -> Result<Vec<ScoreView>, RuntimeError> {
         let task = self.task(id)?;
+        if task.is_try {
+            return Err(RuntimeError::Conflict(
+                "a try is judged by its own factory's scorers when it ends, not on demand".into(),
+            ));
+        }
         let loaded = self.loaded(&task.factory)?;
         let f = &loaded.factory;
         if f.scorers.is_empty() {

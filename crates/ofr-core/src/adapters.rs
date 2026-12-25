@@ -179,6 +179,8 @@ pub struct TaskFilter {
     /// Only tasks that work on this repository, in any letter case. Without a
     /// `code_forge`, on any forge.
     pub repo: Option<RepoRequest>,
+    /// The tries of factories that are not added, in place of tasks.
+    pub tries: bool,
 }
 
 impl Default for TaskFilter {
@@ -190,6 +192,7 @@ impl Default for TaskFilter {
             limit: 50,
             labels: vec![],
             repo: None,
+            tries: false,
         }
     }
 }

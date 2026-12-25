@@ -4099,6 +4099,7 @@ async fn a_queued_task_survives_a_restart() {
         trigger: None,
         trial: None,
         sealed: false,
+        is_try: false,
         labels: Default::default(),
         repos: vec![],
         factory_commit: None,
@@ -4165,6 +4166,7 @@ async fn a_task_without_a_journal_ends_in_error() {
         trigger: None,
         trial: None,
         sealed: false,
+        is_try: false,
         labels: Default::default(),
         repos: vec![],
         factory_commit: None,
@@ -8619,5 +8621,139 @@ async fn a_worker_reads_past_tasks() {
     assert_eq!(stage["output"], "finish: end | built it");
     assert_eq!(stage["costUsd"], 0.5);
     assert!(said[2].contains("**Agent:** building"), "{}", said[2]);
+    ofrd.stop().await;
+}
+
+/// A try (ofr's extension): one sealed task with a factory that is not added.
+/// It works from a copy, gets the secrets a person allowed and no others, asks
+/// at gates, goes on after a restart, and stays apart from the added factory
+/// of the same name.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_try_does_one_task_with_a_factory_that_is_not_added() {
+    if !docker_available().await {
+        return;
+    }
+    let image = sealed_image().await;
+    let secrets = [
+        ("GITHUB_TOKEN", "gh-token-123"),
+        ("DEPLOY_KEY", "deploy-key-1"),
+        ("PICTURE_KEY", "picture-key-1"),
+    ];
+    let make = "git config --global user.name a && git config --global user.email a@b && git switch -qc more \
+                && echo more >> README.md && git commit -qam More && git push -q origin more \
+                && gh pr create --title More --body b; echo hello > /tmp/note.txt";
+    let draft = |rest: &str| {
+        factory(&[
+            (
+                "factory.yaml",
+                format!(
+                    "schemaVersion: \"0.1\"\nname: case\ncodeForges: [stub]\nrepositories: []\n\
+                     workerDefaults:\n  model: stub-model\n  runner: box\n{rest}\
+                     blueprint:\n  worker: foreman\n  start:\n    to: build\n  stages:\n    build:\n      worker: helper\n\
+                     \x20     prompt: |\n        env: GITHUB_TOKEN\n        env: DEPLOY_KEY\n        env-shape: PICTURE_KEY\n\
+                     \x20       shell: {make}\n        deliver: /tmp/note.txt | A note\n        cost: 0.5\n        gate: approval | ready\n\
+                     \x20     gates:\n        approval:\n          prompt: Approve?\n          outputs: \"'yes'\"\n      to: end\n"
+                ),
+            ),
+            (
+                "runners/box.yaml",
+                format!("platform:\n  os: linux\n  linux:\n    dockerImage: {image}\n"),
+            ),
+            ("workers/foreman/worker.md", worker("workerRole: foreman", "Foreman.")),
+            (
+                "workers/helper/worker.md",
+                worker(
+                    "description: helps\nsecrets: [GITHUB_TOKEN, DEPLOY_KEY, PICTURE_KEY]",
+                    "Helper.",
+                ),
+            ),
+        ])
+    };
+    let ofrd = Ofrd::start(&secrets).await;
+    let c = &ofrd.client;
+    let added = basic("", "description: helps");
+    c.add_factory(&added.path().to_string_lossy()).await.unwrap();
+
+    let dir = draft("");
+    let request = ofr_types::TryFactory {
+        path: dir.path().to_string_lossy().into_owned(),
+        prompt: "finish: build | | go".into(),
+        repo: Some("stub:acme/app".parse().unwrap()),
+        secrets: vec!["PICTURE_KEY".into()],
+        limit_usd: Some(3.0),
+    };
+    let refused = async |change: &dyn Fn(&mut ofr_types::TryFactory)| {
+        let mut r = request.clone();
+        change(&mut r);
+        let error = format!("{:?}", c.try_factory(&r).await.unwrap_err());
+        assert!(error.contains("status: 4"), "{error}");
+        error
+    };
+    let said = refused(&|r| r.secrets = vec!["GITHUB_TOKEN".into()]).await;
+    assert!(said.contains("never gets `GITHUB_TOKEN`"), "{said}");
+    let said = refused(&|r| r.secrets = vec!["OTHER".into()]).await;
+    assert!(said.contains("does not use a secret `OTHER`"), "{said}");
+    refused(&|r| r.prompt = " ".into()).await;
+    refused(&|r| r.limit_usd = Some(0.0)).await;
+    let broken = draft("colour: red\n");
+    let said = refused(&|r| r.path = broken.path().to_string_lossy().into_owned()).await;
+    assert!(said.contains("colour"), "{said}");
+    // A login of its own choice is a secret like any other.
+    let login = draft("");
+    let manifest = login.path().join("factory.yaml");
+    let harness = "harness: {type: claude, model: stub-model, auth: {source: secret, secretName: DEPLOY_KEY}}";
+    let text = std::fs::read_to_string(&manifest).unwrap();
+    std::fs::write(&manifest, text.replace("model: stub-model", harness)).unwrap();
+    let said = refused(&|r| r.path = login.path().to_string_lossy().into_owned()).await;
+    assert!(said.contains("logs in with the secret `DEPLOY_KEY`"), "{said}");
+
+    let task = c.try_factory(&request).await.unwrap();
+    assert!(task.is_try && task.sealed);
+    assert_eq!(task.limit_usd, Some(3.0));
+    let id = task.id.to_string();
+    let asked = |a: &Activity| matches!(a.kind, ActivityKind::GateOpened { .. });
+    let seen = until(c, &task, 0, asked).await;
+    let said = messages(&seen);
+    assert_eq!(
+        said,
+        [
+            "GITHUB_TOKEN is unset",
+            "DEPLOY_KEY is unset",
+            "PICTURE_KEY has 13 chars, ends y-1"
+        ]
+    );
+
+    // Nothing of it is the added factory's.
+    assert_eq!(c.factories().await.unwrap().len(), 1);
+    let listed = async |c: &Client, tries| {
+        let query = TaskQuery {
+            tries,
+            ..Default::default()
+        };
+        let all = c.tasks(&query).await.unwrap();
+        all.iter().map(|t| t.id).collect::<Vec<_>>()
+    };
+    assert_eq!(listed(c, false).await, []);
+    assert_eq!(listed(c, true).await, [task.id]);
+    assert_eq!(c.factory_settings("case").await.unwrap().month_spent_usd, 0.0);
+    let (code, _) = status(c.score(&id, &Default::default()).await.unwrap_err());
+    assert_eq!(code, 409);
+
+    // The draft may change or go, and so may the added factory.
+    drop(dir);
+    let ofrd = Ofrd::start_in(ofrd.stop().await, &secrets, STUB_LOGIN).await;
+    let c = &ofrd.client;
+    c.remove_factory("case").await.unwrap();
+    c.answer_gate(&id, "build", "approval", &answer("say: finish: end | built"))
+        .await
+        .unwrap();
+    let (done, activity) = finish(c, &task).await;
+    assert_eq!(done.state, RunState::Succeeded, "{activity:#?}");
+    assert_eq!(done.cost_usd, Some(0.5));
+    assert_eq!(done.deliverables[0].title, "A note");
+    assert_eq!(c.sealed_pull_requests(&id).await.unwrap()[0].title, "More");
+    assert_eq!(listed(c, true).await, [task.id]);
+    let copies = std::fs::read_dir(ofrd.data.join("factories")).map(|d| d.count());
+    assert_eq!(copies.unwrap_or(0), 0, "its copy of the factory is gone");
     ofrd.stop().await;
 }

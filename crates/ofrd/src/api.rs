@@ -71,6 +71,7 @@ pub fn router(rt: Runtime, system: SystemView) -> Router {
         .route("/v1/secrets/{name}", put(set_secret).delete(remove_secret))
         .route("/v1/factories/{f}/update", post(update_factory))
         .route("/v1/validate", post(validate))
+        .route("/v1/tries", post(try_factory))
         .route("/v1/folders", get(folders))
         .route("/v1/sandboxes", get(sandboxes))
         .route("/v1/slack", get(slack))
@@ -204,6 +205,13 @@ async fn update_factory(State(rt): State<Runtime>, Path(f): Path<String>) -> Api
 
 async fn validate(State(rt): State<Runtime>, Json(body): Json<ValidateFactory>) -> ApiResult<Validation> {
     Ok(Json(rt.validate(&body.path).await?))
+}
+
+async fn try_factory(
+    State(rt): State<Runtime>,
+    Json(body): Json<ofr_types::TryFactory>,
+) -> Result<(StatusCode, Json<ofr_types::TaskView>), ApiError> {
+    Ok((StatusCode::CREATED, Json(rt.try_factory(body).await?)))
 }
 
 #[derive(Deserialize)]
@@ -483,6 +491,9 @@ struct TasksQuery {
     limit: Option<usize>,
     /// `owner/name` or `forge:owner/name`.
     repo: Option<String>,
+    /// The tries of factories that are not added, in place of tasks.
+    #[serde(default)]
+    tries: bool,
 }
 
 async fn sandboxes(State(rt): State<Runtime>) -> ApiResult<Vec<ofr_types::SandboxView>> {
@@ -525,6 +536,7 @@ async fn tasks(
         limit: q.limit.unwrap_or(50).clamp(1, 500),
         labels,
         repo: q.repo.map(|r| r.parse()).transpose().map_err(RuntimeError::Invalid)?,
+        tries: q.tries,
     };
     Ok(Json(rt.tasks(&filter)?))
 }

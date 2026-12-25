@@ -59,12 +59,13 @@ impl Inner {
             })
         });
         let month = match store.factory_settings(factory)?.month_limit_usd {
-            None => None,
-            Some(limit_usd) => Some(SpendingLimit {
+            // A try is no task of an added factory with its name.
+            Some(limit_usd) if !ctx.is_try() => Some(SpendingLimit {
                 on: LimitOn::Month,
                 limit_usd,
                 spent_usd: store.spent(factory, month_start()?)?,
             }),
+            _ => None,
         };
         Ok(task.into_iter().chain(month).min_by(|a, b| left(a).total_cmp(&left(b))))
     }

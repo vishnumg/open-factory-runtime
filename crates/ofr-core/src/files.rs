@@ -191,7 +191,7 @@ impl Runtime {
                 .lock()
                 .unwrap()
                 .values()
-                .filter(|t| t.factory.view.name == name)
+                .filter(|t| t.factory.view.name == name && !t.is_try())
                 .count();
             if open > 0 {
                 return Err(RuntimeError::Conflict(format!(

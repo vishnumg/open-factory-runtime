@@ -294,6 +294,35 @@ not in use yet, and `problem` (`commit`, `message`, `diagnostics`) when the last
 or update failed. `POST /v1/factories/{f}/update` updates now, and `autoUpdate` in
 `PATCH /v1/factories/{f}/settings` is the switch.
 
+## Trying a factory
+
+`ofr try` does one task with a factory that is not added, such as a draft:
+
+```sh
+ofr try ./my-draft "Make a page about otters" --repo me/zoo --secret PICTURE_KEY
+```
+
+- It works from a copy of the folder, so you can go on editing.
+- It is sealed, as a [sealed trial](evaluation.md#sealed-trials) is: repositories are
+  private copies, and `gh` is a stand-in. The pull requests it would have opened
+  are at `GET /v1/tasks/{id}/pull-requests`.
+- Its runs get the harness's login and the secrets you name, never the token of a
+  code forge. A secret you name is used for real, because a try still reaches the
+  internet. If the factory logs in with a secret of its own choice, name that too.
+- Gates and other questions ask you as usual, and [deliverables](#deliverables) are kept.
+- Its automations never start, and its workers get no `x-past-tasks` or
+  `x-comparisons`.
+- It may spend $10 before it asks, or what `--limit` says.
+
+A try carries the factory's name, but is apart from an added factory with that name:
+it is not in the list of tasks, the past tasks, the scores or the month's limit.
+`ofr ps --tries` lists tries.
+
+Through the API: `POST /v1/tries` with `path`, `prompt` and, if you want, `repo`
+(`{"owner": ..., "name": ...}`), `secrets` and `limitUsd` returns a task, which has
+`"try": true`. `GET /v1/tasks?tries=true` lists them. `POST /v1/validate` checks a
+folder without running anything.
+
 ## Spending limits
 
 A factory has two limits, both on until you change them:

@@ -176,6 +176,9 @@ how a caller keeps track of them. In ofr:
 - An `Idempotency-Key` belongs to one factory and is kept as long as its task.
 - `factoryCommit` is read from Git when the factory is loaded, only if the factory's
   own files are exactly as that commit has them. ofr changes nothing in Git.
+- **Tries** (ofr's extension, `ofr try`): one sealed task with a factory that is not
+  added. It gets no secret but the harness's login and those named for it. See
+  [Trying a factory](running-tasks.md#trying-a-factory).
 
 ## Blueprints
 

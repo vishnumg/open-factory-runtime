@@ -5,15 +5,15 @@
 //! came before it. Pushes go there, and `gh` is a stand-in that keeps pull
 //! requests in a file next to them. The runs get the harness's login, and of
 //! the factory's secrets only those a worker names in `x-test-secrets`; the
-//! token of a code forge never.
+//! token of a code forge never. A try gets those a person chose instead.
 //!
 //! A sealed run still reaches the internet, within its `networkPolicy`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Read;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use anyhow::Context;
 use ofr_ofs::RunSpec;
@@ -22,6 +22,7 @@ use ofr_types::{ActivityKind, SealedPullRequest, TaskId};
 use rustix::fs::OFlags;
 use serde::{Deserialize, Serialize};
 
+use crate::Adapters;
 use crate::adapters::{AgentUser, ExecOptions, Forge, Mount, Sandbox};
 use crate::journal::Recovery;
 use crate::runtime::{Inner, Runtime, RuntimeError, Stop, TaskCtx, tail};
@@ -75,17 +76,22 @@ pub(crate) struct Seal {
     secrets: BTreeMap<String, BTreeSet<String>>,
     /// Secrets that log a harness in or pull a runner's image.
     logins: BTreeSet<String>,
+    /// The task tries a factory that is not added (see `tries`).
+    #[serde(default, rename = "try")]
+    pub is_try: bool,
+}
+
+/// Secrets no sealed run gets: they open a code forge.
+fn never(forges: &HashMap<String, Arc<dyn Forge>>) -> BTreeSet<&str> {
+    let tokens = forges.values().filter_map(|f| f.token_secret());
+    tokens.chain(["GITHUB_TOKEN", "GH_TOKEN"]).collect()
 }
 
 impl Seal {
     /// What `factory` allows. For a changed version of a factory this is the
     /// one in use, so that a change cannot ask for more.
-    pub fn of(
-        factory: &ofr_ofs::Factory,
-        forges: &std::collections::HashMap<String, std::sync::Arc<dyn Forge>>,
-    ) -> Self {
-        let mut never: BTreeSet<&str> = forges.values().filter_map(|f| f.token_secret()).collect();
-        never.extend(["GITHUB_TOKEN", "GH_TOKEN"]);
+    pub fn of(factory: &ofr_ofs::Factory, forges: &HashMap<String, Arc<dyn Forge>>) -> Self {
+        let never = never(forges);
         let mut specs = vec![];
         for worker in factory.workers.keys() {
             specs.push(factory.worker_run_spec(worker));
@@ -110,7 +116,45 @@ impl Seal {
                 })
                 .collect(),
             logins: logins.filter(|n| !never.contains(n.as_str())).collect(),
+            is_try: false,
         }
+    }
+
+    /// The seal of a try: the secrets a person chose for it, and no others.
+    /// What the factory itself says it may have in tests counts for nothing.
+    pub fn for_try(factory: &ofr_ofs::Factory, a: &Adapters, chosen: &BTreeSet<String>) -> Result<Self, String> {
+        let never = never(&a.forges);
+        if let Some(name) = chosen.iter().find(|n| never.contains(n.as_str())) {
+            return Err(format!(
+                "a try never gets `{name}`: nothing it does may reach a code forge"
+            ));
+        }
+        let workers: Vec<RunSpec> = factory.workers.keys().map(|w| factory.worker_run_spec(w)).collect();
+        let judges: Vec<RunSpec> = factory.scorers.keys().map(|s| factory.scorer_run_spec(s)).collect();
+        let mut logins = BTreeSet::new();
+        for spec in workers.iter().chain(&judges) {
+            let own = a.harnesses.get(&spec.harness.kind);
+            let own = own.map(|h| h.login_secrets(&spec.harness)).unwrap_or_default();
+            // A factory could name any secret as its login.
+            for name in login(spec).into_iter().chain(registry(spec)) {
+                if !own.contains(&name) && !chosen.contains(&name) {
+                    return Err(format!(
+                        "this factory logs in with the secret `{name}`, which this try may not have: allow it, or change the factory"
+                    ));
+                }
+                logins.insert(name);
+            }
+        }
+        let known = |n: &&String| !logins.contains(*n) && !workers.iter().any(|w| w.secrets.contains(*n));
+        if let Some(name) = chosen.iter().find(known) {
+            return Err(format!("this factory does not use a secret `{name}`"));
+        }
+        let workers = factory.workers.keys().map(|w| (w.clone(), chosen.clone()));
+        Ok(Self {
+            secrets: workers.collect(),
+            logins,
+            is_try: true,
+        })
     }
 
     /// The seal for a changed version of the factory this one is for: a worker
@@ -129,6 +173,7 @@ impl Seal {
                 .map(|(name, w)| (name.clone(), names(w)))
                 .collect(),
             logins: self.logins.clone(),
+            is_try: self.is_try,
         }
     }
 

@@ -772,6 +772,20 @@ impl Cron {
     }
 }
 
+impl Cron {
+    /// The last time it was due, up to and including `now`. `None` for
+    /// `@every`, which has no times of its own.
+    pub fn last_before(&self, now: Timestamp) -> Option<Timestamp> {
+        match self {
+            Self::Every(_) => None,
+            Self::Pattern(c) => {
+                let utc = now.to_zoned_datetime(jiff::tz::TimeZone::UTC);
+                c.find_previous_occurrence(&utc, true).ok().map(|z| z.timestamp())
+            }
+        }
+    }
+}
+
 /// An event from a GitHub webhook delivery, by its `X-GitHub-Event` header and
 /// payload, mapped onto Warp's event names. `None` for events ofr's catalog lacks.
 pub fn github_event(kind: &str, payload: &Value) -> Option<Event> {

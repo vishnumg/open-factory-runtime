@@ -1,33 +1,24 @@
 //! Automations (§5.4) start tasks on their own: when a schedule fires, and
 //! when a delivery to the ingress carries an event their triggers match.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-use jiff::Timestamp;
+use jiff::{SignedDuration, Timestamp};
 use ofr_types::{
-    AutomationView, DeliveryOutcome, DeliveryView, FireAutomation, StartedTask, Target, TaskView, TriggerSummary,
-    TriggerView,
+    AnswerMissed, AutomationView, DeliveryOutcome, DeliveryView, FireAutomation, MissedAction, MissedAnswered,
+    MissedStart, StartedTask, Target, TaskView, TriggerSummary, TriggerView,
 };
 use ofr_types::{SecretRole, SecretStatus, SlackListener, SlackRefusal, SlackView};
 use serde_json::{Value, json};
 
-use crate::adapters::{Lookup, OFRD_SECRETS};
+use crate::adapters::{Lookup, OFRD_SECRETS, ScheduleKey, ScheduleState};
 use crate::github::{BEFORE_A_TASK, BEFORE_AN_EVENT};
 use crate::ingress::{self, Headers, MAX_BODY};
 use crate::runtime::{EVENT_PAYLOAD, Inner, LoadedFactory, Runtime, RuntimeError, Start};
 use crate::secrets::ReadFor;
 use crate::triggers::{self, Cron, Event, GITHUB_WEBHOOK_SECRET, SLACK_BOT_TOKEN, SLACK_SIGNING_SECRET};
-
-/// A schedule's identity: factory, automation and the schedule's `name`
-/// (empty for the one unnamed schedule an automation may have, §5.4).
-pub type ScheduleKey = (String, String, String);
-
-/// When a schedule fires next.
-pub struct ScheduleState {
-    cron: String,
-    pub next: Timestamp,
-}
 
 /// What ofrd has heard from the Slack app since it started.
 #[derive(Default)]
@@ -107,10 +98,12 @@ impl Runtime {
             .factory
             .automations
             .iter()
-            .map(|(name, a)| AutomationView {
+            .map(|(name, a)| (name, a, self.inner.is_paused(factory, name)))
+            .map(|(name, a, paused)| AutomationView {
                 name: name.clone(),
                 display_name: a.file.display_name.clone(),
                 enabled: a.file.enabled,
+                paused,
                 target: target_of(a),
                 triggers: a
                     .file
@@ -138,7 +131,7 @@ impl Runtime {
                             cron: t.schedule.as_ref().map(|s| s.cron.clone()),
                             // The scheduler's next fire; for a schedule it has not
                             // picked up yet (the factory was just added), the cron's.
-                            next_fire: schedule.as_ref().and_then(|s| {
+                            next_fire: schedule.as_ref().filter(|_| !paused).and_then(|s| {
                                 schedules
                                     .get(&(factory.to_string(), name.clone(), s.clone()))
                                     .map(|st| st.next)
@@ -182,6 +175,106 @@ impl Runtime {
             ..TriggerView::default()
         };
         self.start_automation(&loaded, automation, trigger, request.payload)
+    }
+
+    /// Pause an automation, or let its triggers start tasks again. It is kept
+    /// apart from the file's `enabled`, so no file changes.
+    pub fn pause_automation(
+        &self,
+        factory: &str,
+        automation: &str,
+        paused: bool,
+    ) -> Result<AutomationView, RuntimeError> {
+        let find = |rt: &Self| {
+            let mut list = rt.automations(factory)?;
+            let at = list.iter().position(|a| a.name == automation).ok_or_else(|| {
+                RuntimeError::NotFound(format!("factory `{factory}` has no automation `{automation}`"))
+            })?;
+            Ok::<_, RuntimeError>(list.swap_remove(at))
+        };
+        find(self)?;
+        {
+            let mut all = self.inner.paused.lock().unwrap();
+            self.inner.adapters.store.set_paused(factory, automation, paused)?;
+            let key = (factory.to_string(), automation.to_string());
+            match paused {
+                true => all.insert(key),
+                false => all.remove(&key),
+            };
+        }
+        self.inner.schedule_wake.notify_one();
+        find(self)
+    }
+
+    /// The starts schedules missed while ofrd was not running, which wait for
+    /// a person: one for each schedule, however many it missed.
+    pub fn missed(&self) -> Vec<MissedStart> {
+        let schedules = self.inner.schedules.lock().unwrap();
+        let factories = self.inner.factories.read().unwrap();
+        let mut list: Vec<_> = schedules
+            .iter()
+            .filter(|((factory, ..), _)| factories.contains_key(factory))
+            .filter_map(|(key, state)| Some((key, state.missed.clone()?)))
+            .collect();
+        list.sort_by(|a, b| a.0.cmp(b.0));
+        list.into_iter().map(|(_, m)| m).collect()
+    }
+
+    /// Run or skip a missed start.
+    pub async fn answer_missed(&self, id: &str, answer: AnswerMissed) -> Result<MissedAnswered, RuntimeError> {
+        // Taken first, so two answers cannot both start it.
+        let (key, missed) = {
+            let mut schedules = self.inner.schedules.lock().unwrap();
+            let found = schedules
+                .iter_mut()
+                .find(|(_, s)| s.missed.as_ref().is_some_and(|m| m.id == id));
+            let Some((key, state)) = found else {
+                return Err(RuntimeError::NotFound(format!(
+                    "no missed start `{id}`; it may have been run or skipped already"
+                )));
+            };
+            let missed = state.missed.take().expect("found by it");
+            if let Err(e) = self.inner.adapters.store.put_schedule(key, state) {
+                state.missed = Some(missed);
+                return Err(e.into());
+            }
+            (key.clone(), missed)
+        };
+        if answer.action == MissedAction::Skip {
+            return Ok(MissedAnswered { missed, task: None });
+        }
+        match self.run_missed(&missed, answer.by).await {
+            Ok(task) => Ok(MissedAnswered {
+                missed,
+                task: Some(task),
+            }),
+            Err(e) => {
+                // It did not start, so it still waits.
+                if let Some(state) = self.inner.schedules.lock().unwrap().get_mut(&key)
+                    && state.missed.is_none()
+                {
+                    state.missed = Some(missed);
+                    self.inner.keep_schedule(&key, state);
+                }
+                Err(e)
+            }
+        }
+    }
+
+    async fn run_missed(&self, missed: &MissedStart, by: Option<String>) -> Result<TaskView, RuntimeError> {
+        self.freshen(&missed.factory, BEFORE_A_TASK).await;
+        let loaded = self.loaded(&missed.factory)?;
+        if !loaded.factory.automations.contains_key(&missed.automation) {
+            return Err(RuntimeError::NotFound(format!(
+                "factory `{}` has no automation `{}`",
+                missed.factory, missed.automation
+            )));
+        }
+        let trigger = TriggerView {
+            fired_by: Some(by.unwrap_or_else(|| "a person".into())),
+            ..cron_fired(&missed.automation, missed.schedule.clone())
+        };
+        self.start_automation(&loaded, &missed.automation, trigger, None)
     }
 
     /// A factory's recent deliveries, newest first.
@@ -239,17 +332,17 @@ impl Runtime {
         )
     }
 
-    /// Whether an enabled automation has a trigger that matches the event.
-    fn wants(loaded: &LoadedFactory, name: &str, ev: &Event) -> bool {
+    /// Whether an automation that is on has a trigger that matches the event.
+    fn wants(&self, loaded: &LoadedFactory, name: &str, ev: &Event) -> bool {
         let triggers = loaded.triggers.get(name).into_iter().flatten();
-        loaded.factory.automations[name].file.enabled && triggers.into_iter().any(|t| triggers::matches(t, ev))
+        self.inner.is_on(loaded, name) && triggers.into_iter().any(|t| triggers::matches(t, ev))
     }
 
     /// The factory to give an event to: a newer version from GitHub, when
     /// this one would start a task for it.
     async fn newest_for(&self, loaded: &Arc<LoadedFactory>, ev: &Event) -> Arc<LoadedFactory> {
         let mut names = loaded.factory.automations.keys();
-        match names.any(|name| Self::wants(loaded, name, ev)) {
+        match names.any(|name| self.wants(loaded, name, ev)) {
             true => self.freshened(loaded, BEFORE_AN_EVENT).await,
             false => loaded.clone(),
         }
@@ -261,7 +354,7 @@ impl Runtime {
         let mut started = vec![];
         let mut errors = vec![];
         for name in loaded.factory.automations.keys() {
-            if !Self::wants(loaded, name, ev) {
+            if !self.wants(loaded, name, ev) {
                 continue;
             }
             let trigger = TriggerView {
@@ -606,7 +699,10 @@ impl Runtime {
         }
         let mut listeners = vec![];
         for loaded in self.inner.factories.read().unwrap().values() {
-            for (name, a) in loaded.factory.automations.iter().filter(|(_, a)| a.file.enabled) {
+            for (name, a) in loaded.factory.automations.iter() {
+                if !self.inner.is_on(loaded, name) {
+                    continue;
+                }
                 for t in a.file.triggers.iter().filter(|t| t.provider == "slack") {
                     let list = |key: &str, sub: Option<&str>| -> Vec<String> {
                         let v = t.filter.as_ref().and_then(|f| f.get(key));
@@ -657,8 +753,8 @@ impl Runtime {
     /// when an automation could start from it. A reaction gets the reacted
     /// message's text as its `keywords`, and that message's thread.
     async fn with_thread(&self, loaded: &LoadedFactory, mut ev: Event) -> Event {
-        let wanted = loaded.factory.automations.iter().any(|(n, a)| {
-            a.file.enabled
+        let wanted = loaded.factory.automations.keys().any(|n| {
+            self.inner.is_on(loaded, n)
                 && loaded.triggers[n]
                     .iter()
                     .any(|t| t.provider == ev.provider && triggers::matches(&cleared(t), &ev))
@@ -786,19 +882,87 @@ impl Runtime {
     }
 }
 
+/// How late a schedule still starts its task by itself: enough for ofrd to
+/// restart. A start missed for longer waits for a person.
+const LATE: SignedDuration = SignedDuration::from_mins(5);
+
+/// Counting what a schedule missed stops here.
+const MOST_COUNTED: u64 = 1000;
+
+fn cron_fired(automation: &str, schedule: Option<String>) -> TriggerView {
+    TriggerView {
+        automation: automation.to_string(),
+        provider: Some("schedule".into()),
+        event: Some("cron_fired".into()),
+        schedule,
+        ..TriggerView::default()
+    }
+}
+
+/// How often a schedule was due from `first`, which has passed, up to `now`,
+/// and the last of those times.
+fn overdue(cron: &Cron, first: Timestamp, now: Timestamp) -> (u64, Timestamp) {
+    let (mut count, mut last) = (1, first);
+    while let Some(next) = cron.next_after(last).filter(|n| *n <= now) {
+        if count == MOST_COUNTED {
+            return (count, cron.last_before(now).unwrap_or(last));
+        }
+        (count, last) = (count + 1, next);
+    }
+    (count, last)
+}
+
+impl Inner {
+    pub(crate) fn is_paused(&self, factory: &str, automation: &str) -> bool {
+        let key = (factory.to_string(), automation.to_string());
+        self.paused.lock().unwrap().contains(&key)
+    }
+
+    /// Whether an automation's triggers start tasks: its file enables it and
+    /// no person paused it.
+    fn is_on(&self, loaded: &LoadedFactory, name: &str) -> bool {
+        let automation = loaded.factory.automations.get(name);
+        automation.is_some_and(|a| a.file.enabled) && !self.is_paused(&loaded.view.name, name)
+    }
+
+    /// Save a schedule, so that a restart knows what it missed.
+    fn keep_schedule(&self, key: &ScheduleKey, state: &ScheduleState) {
+        if let Err(e) = self.adapters.store.put_schedule(key, state) {
+            tracing::error!(factory = %key.0, automation = %key.1, error = %format!("{e:#}"), "could not save a schedule");
+        }
+    }
+
+    /// Drop schedules that are gone, and what they missed.
+    pub(crate) fn drop_schedules(&self, gone: impl Fn(&ScheduleKey) -> bool) {
+        self.drop_from(&mut self.schedules.lock().unwrap(), gone);
+    }
+
+    fn drop_from(&self, schedules: &mut HashMap<ScheduleKey, ScheduleState>, gone: impl Fn(&ScheduleKey) -> bool) {
+        schedules.retain(|key, _| {
+            let gone = gone(key);
+            if gone && let Err(e) = self.adapters.store.delete_schedule(key) {
+                tracing::error!(factory = %key.0, automation = %key.1, error = %format!("{e:#}"), "could not forget a schedule");
+            }
+            !gone
+        });
+    }
+}
+
 /// Keeps the clock for every enabled schedule (§5.4: cron in UTC). A schedule
-/// first counts from when ofrd sees it, so fires missed while ofrd was down are
-/// skipped, as cron skips them. Named schedules keep their next fire across
-/// reloads while their cron is unchanged.
+/// first counts from when ofrd sees it, and keeps its next fire across reloads
+/// and restarts while its cron is unchanged. A fire that passed while ofrd was
+/// down, or its machine slept, waits for a person instead of starting late.
 pub(crate) async fn schedule_loop(inner: Arc<Inner>) {
     let rt = Runtime::from_inner(inner.clone());
     loop {
         let now = Timestamp::now();
         let mut due = vec![];
         let next = {
-            let factories: Vec<Arc<LoadedFactory>> = inner.factories.read().unwrap().values().cloned().collect();
+            // Before the factories are read, so a factory that is removed
+            // meanwhile takes its schedules with it.
             let mut schedules = inner.schedules.lock().unwrap();
-            let mut seen = std::collections::HashSet::new();
+            let factories: Vec<Arc<LoadedFactory>> = inner.factories.read().unwrap().values().cloned().collect();
+            let mut seen = HashSet::new();
             for lf in &factories {
                 for (name, a) in &lf.factory.automations {
                     if !a.file.enabled {
@@ -807,39 +971,59 @@ pub(crate) async fn schedule_loop(inner: Arc<Inner>) {
                     for t in &a.file.triggers {
                         let Some(s) = &t.schedule else { continue };
                         let Ok(cron) = Cron::parse(&s.cron) else { continue };
-                        let key = (lf.view.name.clone(), name.clone(), s.name.clone().unwrap_or_default());
+                        let next = cron.next_after(now).unwrap_or(Timestamp::MAX);
+                        let key: ScheduleKey = (lf.view.name.clone(), name.clone(), s.name.clone().unwrap_or_default());
                         seen.insert(key.clone());
+                        let before = schedules.get(&key).cloned();
                         let state = schedules.entry(key.clone()).or_insert_with(|| ScheduleState {
                             cron: s.cron.clone(),
-                            next: cron.next_after(now).unwrap_or(Timestamp::MAX),
+                            next,
+                            missed: None,
                         });
                         if state.cron != s.cron {
                             state.cron = s.cron.clone();
-                            state.next = cron.next_after(now).unwrap_or(Timestamp::MAX);
+                            state.next = next;
                         }
                         if state.next <= now {
-                            due.push((lf.clone(), key.1.clone(), s.name.clone()));
-                            state.next = cron.next_after(now).unwrap_or(Timestamp::MAX);
+                            let (count, last) = overdue(&cron, state.next, now);
+                            state.next = next;
+                            if inner.is_paused(&key.0, name) {
+                                // Paused: nothing starts and nothing is missed.
+                            } else if now.duration_since(last) <= LATE {
+                                due.push((lf.clone(), name.clone(), s.name.clone()));
+                            } else {
+                                tracing::warn!(factory = %key.0, automation = %name, due = %last, "a schedule missed its start; run or skip it");
+                                let missed = state.missed.get_or_insert_with(|| MissedStart {
+                                    id: uuid::Uuid::new_v4().simple().to_string()[..12].to_string(),
+                                    factory: key.0.clone(),
+                                    automation: name.clone(),
+                                    schedule: s.name.clone(),
+                                    due_at: last,
+                                    count: 0,
+                                });
+                                missed.due_at = last;
+                                missed.count += count;
+                            }
+                        }
+                        if before.as_ref() != Some(&*state) {
+                            inner.keep_schedule(&key, state);
                         }
                     }
                 }
             }
-            schedules.retain(|k, _| seen.contains(k));
-            schedules.values().map(|s| s.next).min()
+            // A factory that could not be loaded may come back: its schedules stay.
+            let loaded: HashSet<&str> = factories.iter().map(|f| f.view.name.as_str()).collect();
+            inner.drop_from(&mut schedules, |k| loaded.contains(k.0.as_str()) && !seen.contains(k));
+            let next = schedules.iter().filter(|(k, _)| seen.contains(*k)).map(|(_, s)| s.next);
+            next.min()
         };
         for (lf, automation, schedule) in due {
-            let trigger = TriggerView {
-                automation: automation.clone(),
-                provider: Some("schedule".into()),
-                event: Some("cron_fired".into()),
-                schedule,
-                ..TriggerView::default()
-            };
+            let trigger = cron_fired(&automation, schedule);
             let rt = rt.clone();
             // Apart from the clock, which must not wait for GitHub.
             tokio::spawn(async move {
                 let lf = rt.freshened(&lf, BEFORE_A_TASK).await;
-                if !lf.factory.automations.get(&automation).is_some_and(|a| a.file.enabled) {
+                if !rt.inner.is_on(&lf, &automation) {
                     return;
                 }
                 if let Err(e) = rt.start_automation(&lf, &automation, trigger, None) {
@@ -868,4 +1052,34 @@ fn cleared(t: &ofr_ofs::model::Trigger) -> ofr_ofs::model::Trigger {
         f.remove("keywords");
     }
     t
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overdue_counts_and_finds_the_last() {
+        let t = |s: &str| s.parse::<Timestamp>().unwrap();
+        let daily = Cron::parse("0 9 * * *").unwrap();
+        assert_eq!(
+            overdue(&daily, t("2026-12-01T09:00:00Z"), t("2026-12-04T08:59:59Z")),
+            (3, t("2026-12-03T09:00:00Z"))
+        );
+        assert_eq!(
+            overdue(&daily, t("2026-12-01T09:00:00Z"), t("2026-12-01T09:00:00Z")),
+            (1, t("2026-12-01T09:00:00Z"))
+        );
+        // A year of minutes is not counted through, but its last is right.
+        let minutely = Cron::parse("* * * * *").unwrap();
+        assert_eq!(
+            overdue(&minutely, t("2025-12-01T00:00:00Z"), t("2026-12-01T00:00:30Z")),
+            (MOST_COUNTED, t("2026-12-01T00:00:00Z"))
+        );
+        let every = Cron::parse("@every 1h").unwrap();
+        assert_eq!(
+            overdue(&every, t("2026-12-01T00:30:00Z"), t("2026-12-01T02:45:00Z")),
+            (3, t("2026-12-01T02:30:00Z"))
+        );
+    }
 }

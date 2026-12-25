@@ -12,8 +12,9 @@ use std::time::Duration;
 use futures::StreamExt;
 use ofr_client::{ActivityQuery, Client, Error, Host, TaskQuery};
 use ofr_types::{
-    Activity, ActivityKind, Answer, AutomationView, DeliveryOutcome, DeliveryView, FactoryView, FireAutomation,
-    QuestionKind, QuestionView, RAISE, RETRY, RunId, RunState, STOP, SubmitTask, Target, TaskView,
+    Activity, ActivityKind, Answer, AnswerMissed, AutomationView, DeliveryOutcome, DeliveryView, FactoryView,
+    FireAutomation, MissedAction, MissedAnswered, MissedStart, QuestionKind, QuestionView, RAISE, RETRY, RunId,
+    RunState, STOP, SubmitTask, Target, TaskView,
 };
 use serde_json::json;
 use tokio::io::AsyncBufReadExt;
@@ -432,10 +433,10 @@ fn automation_lines(a: &AutomationView) -> Vec<String> {
         (Some(w), None) => format!("worker {w}"),
         (None, None) => "foreman".into(),
     };
-    let name = if a.enabled {
-        a.name.clone()
-    } else {
-        format!("{} (disabled)", a.name)
+    let name = match (a.enabled, a.paused) {
+        (false, _) => format!("{} (disabled)", a.name),
+        (true, true) => format!("{} (paused)", a.name),
+        (true, false) => a.name.clone(),
     };
     a.triggers
         .iter()
@@ -452,11 +453,100 @@ fn automation_lines(a: &AutomationView) -> Vec<String> {
                 (None, Some(u), _) => u.clone(),
                 (None, None, Some(p)) => format!("{p} (the ingress listener is off; set ingress_listen)"),
                 _ if !a.enabled => "disabled".into(),
+                _ if a.paused => "paused".into(),
                 _ => String::new(),
             };
             format!("{name}\t{target}\t{trigger}\t{at}")
         })
         .collect()
+}
+
+/// `ofr automation pause` and `ofr automation resume`.
+pub async fn automation_pause(
+    ctx: &Ctx,
+    factory: Option<&str>,
+    dir: Option<&Path>,
+    automation: &str,
+    paused: bool,
+) -> u8 {
+    let (client, name) = match client_and_factory(ctx, factory, dir).await {
+        Ok(x) => x,
+        Err(code) => return code,
+    };
+    match client.pause_automation(&name, automation, paused).await {
+        Ok(a) if ctx.json => outln!("{}", serde_json::to_string(&a).unwrap()),
+        Ok(a) => {
+            for line in automation_lines(&a) {
+                outln!("{line}");
+            }
+        }
+        Err(e) => return ctx.api_fail(&e),
+    }
+    OK
+}
+
+/// `ofr missed`: one line for each, tab-separated.
+pub async fn missed(ctx: &Ctx) -> u8 {
+    let client = match connect(ctx).await {
+        Ok(c) => c,
+        Err(e) => return ctx.fail(&e),
+    };
+    match client.missed().await {
+        Ok(list) if ctx.json => outln!("{}", serde_json::to_string(&list).unwrap()),
+        Ok(list) if list.is_empty() => outln!("no schedule missed a start"),
+        Ok(list) => {
+            for m in &list {
+                outln!("{}", missed_line(m));
+            }
+        }
+        Err(e) => return ctx.api_fail(&e),
+    }
+    OK
+}
+
+fn missed_line(m: &MissedStart) -> String {
+    let schedule = m.schedule.as_ref().map(|s| format!(" ({s})")).unwrap_or_default();
+    let times = match m.count {
+        1 => String::new(),
+        n => format!(", the last of {n}"),
+    };
+    let due = m.due_at.strftime("%Y-%m-%d %H:%M UTC");
+    format!("{}\t{}\t{}{schedule}\tdue {due}{times}", m.id, m.factory, m.automation)
+}
+
+/// `ofr missed run ID`
+pub async fn missed_run(ctx: &Ctx, id: &str, by: Option<&str>, detach: bool) -> u8 {
+    let client = match connect(ctx).await {
+        Ok(c) => c,
+        Err(e) => return ctx.fail(&e),
+    };
+    let answer = AnswerMissed {
+        action: MissedAction::Run,
+        by: answerer(by),
+    };
+    match client.answer_missed(id, &answer).await {
+        Ok(MissedAnswered { task: Some(task), .. }) => started(ctx, &client, &task, detach).await,
+        Ok(_) => ctx.fail("ofrd started no task"),
+        Err(e) => ctx.api_fail(&e),
+    }
+}
+
+/// `ofr missed skip ID`
+pub async fn missed_skip(ctx: &Ctx, id: &str) -> u8 {
+    let client = match connect(ctx).await {
+        Ok(c) => c,
+        Err(e) => return ctx.fail(&e),
+    };
+    let answer = AnswerMissed {
+        action: MissedAction::Skip,
+        by: None,
+    };
+    match client.answer_missed(id, &answer).await {
+        Ok(a) if ctx.json => outln!("{}", serde_json::to_string(&a).unwrap()),
+        Ok(a) => outln!("skipped {} of {}", a.missed.automation, a.missed.factory),
+        Err(e) => return ctx.api_fail(&e),
+    }
+    OK
 }
 
 pub struct FireArgs {

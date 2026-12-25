@@ -44,6 +44,7 @@ ofr-harness-uhp.workspace = true
 ofr-runner-docker.workspace = true
 ofr-secrets-env.workspace = true
 ofr-store-sqlite.workspace = true
+jiff.workspace = true
 rusqlite.workspace = true
 ofr-types.workspace = true
 ofrd.workspace = true

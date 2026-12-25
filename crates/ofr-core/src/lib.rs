@@ -44,6 +44,7 @@ pub mod identity;
 pub mod ingress;
 mod journal;
 mod limits;
+mod places;
 mod runtime;
 mod scope;
 mod scoring;

@@ -49,6 +49,9 @@ pub struct RuntimeConfig {
     /// How long a turn may go without any output from the task's agents
     /// before it counts as cut off. `None` lets it wait forever.
     pub turn_silence: Option<std::time::Duration>,
+    /// How many runs work at once, over all tasks. The rest wait, `QUEUED`.
+    /// `None` lets any number work.
+    pub runs_at_once: Option<usize>,
     /// How often each followed pull request is checked.
     pub follow_interval: std::time::Duration,
     /// Where ofrd keeps its OIDC signing key for cloud identity, created on
@@ -75,6 +78,7 @@ impl Default for RuntimeConfig {
             conversation_sleep: std::time::Duration::from_secs(30 * 60),
             conversation_end: std::time::Duration::from_secs(7 * 24 * 3600),
             turn_silence: Some(std::time::Duration::from_secs(2 * 3600)),
+            runs_at_once: Some(3),
             follow_interval: std::time::Duration::from_secs(60),
             identity_key: None,
             secrets_file: None,
@@ -204,6 +208,8 @@ pub(crate) struct TaskCtx {
     opening: Mutex<HashMap<RunId, String>>,
     /// Turns and sandbox preparations in progress, which a stop interrupts.
     active: AtomicUsize,
+    /// The places its runs hold among those that work at once.
+    pub(crate) places: crate::places::Held,
     /// Runs their agent spawned with `spawn_worker` that have not ended: the
     /// run that waits for each, and what ends it when that run is cut off.
     spawned: Mutex<HashMap<RunId, (RunId, CancellationToken)>>,
@@ -260,7 +266,7 @@ impl TaskCtx {
     }
 
     /// What ends `run` when the run that spawned it is cut off.
-    fn cut_off(&self, run: RunId) -> CancellationToken {
+    pub(crate) fn cut_off(&self, run: RunId) -> CancellationToken {
         let spawned = self.spawned.lock().unwrap();
         spawned.get(&run).map(|(_, t)| t.clone()).unwrap_or_default()
     }
@@ -382,7 +388,9 @@ pub(crate) struct Inner {
     /// What the last check of each factory from GitHub saw.
     pub github: Mutex<crate::github::SeenByFactory>,
     /// Schedules by factory, automation and schedule name, with their next fire.
-    pub schedules: Mutex<HashMap<crate::automations::ScheduleKey, crate::automations::ScheduleState>>,
+    pub schedules: Mutex<HashMap<crate::adapters::ScheduleKey, crate::adapters::ScheduleState>>,
+    /// The automations a person paused, by factory and name.
+    pub paused: Mutex<std::collections::HashSet<(String, String)>>,
     /// Wakes the scheduler when factories change.
     pub schedule_wake: tokio::sync::Notify,
     /// Serializes a delivery's duplicate check with its record.
@@ -396,9 +404,10 @@ pub(crate) struct Inner {
     /// Serializes record-then-broadcast so sequence order is broadcast order.
     activity_lock: Mutex<()>,
     bus: broadcast::Sender<Activity>,
+    pub(crate) places: Arc<crate::places::Places>,
     pub shutdown: CancellationToken,
     /// Cancelled when ofrd stops: turns in progress end as ERROR (interrupted).
-    interrupt: CancellationToken,
+    pub(crate) interrupt: CancellationToken,
     /// Serializes making factory copies with removing unused ones.
     copies: Mutex<()>,
     /// Serializes submissions that carry a key, so two at once start one task.
@@ -543,18 +552,22 @@ impl Runtime {
             )?)),
             None => None,
         };
+        let schedules = adapters.store.schedules()?.into_iter().collect();
+        let paused = adapters.store.paused()?.into_iter().collect();
         let (bus, _) = broadcast::channel(4096);
         let secrets = SecretValues::new(adapters.secrets.clone(), config.secrets_file.clone());
         let inner = Arc::new_cyclic(|me| Inner {
             secrets: Arc::new(secrets),
             adapters,
+            places: crate::places::Places::new(config.runs_at_once),
             config,
             control,
             issuer,
             refreshers: Mutex::new(HashMap::new()),
             factories: RwLock::new(HashMap::new()),
             github: Mutex::default(),
-            schedules: Mutex::new(HashMap::new()),
+            schedules: Mutex::new(schedules),
+            paused: Mutex::new(paused),
             schedule_wake: tokio::sync::Notify::new(),
             ingress_lock: tokio::sync::Mutex::new(()),
             threads: Mutex::new(HashMap::new()),
@@ -1550,6 +1563,7 @@ fn new_ctx(
         asleep: tokio::sync::Mutex::new(HashSet::new()),
         opening: Mutex::new(HashMap::new()),
         active: AtomicUsize::new(0),
+        places: Default::default(),
         spawned: Mutex::new(HashMap::new()),
         flow: Mutex::new(None),
         conversation,
@@ -2172,7 +2186,11 @@ pub(crate) async fn spawn_worker(
     emit_state(inner, &ctx, &run);
     let spec = ctx.run_spec(worker);
     let _waiting = Spawned::new(&ctx, caller.run, run.id);
-    Ok(Box::pin(execute_run(inner, &ctx, run, spec, prompt)).await)
+    let cut = ctx.cut_off(run.id);
+    let lent = crate::places::Lent::new(&ctx, caller.run);
+    let run = Box::pin(execute_run(inner, &ctx, run, spec, prompt)).await;
+    lent.back(inner, &cut).await;
+    Ok(run)
 }
 
 /// Notes a run an agent spawned, while its `spawn_worker` call waits for it.
@@ -2485,7 +2503,7 @@ pub(crate) async fn open_run(
         if let Err(stop) = crate::limits::may_spend(inner, ctx, &mut live).await {
             return Err(Box::new(close_run(inner, ctx, live, Err(stop)).await));
         }
-        let Err(stop) = open(inner, ctx, &mut live, spec).await else {
+        let Err(stop) = open(inner, ctx, &mut live, spec, true).await else {
             return Ok(live);
         };
         let stop = match try_again(inner, ctx, &mut live, &stop).await {
@@ -2498,8 +2516,15 @@ pub(crate) async fn open_run(
 }
 
 /// Open a sandbox and session for the run, or, while replaying the journal,
-/// take the one opened then, to resume before the next turn.
-async fn open(inner: &Arc<Inner>, ctx: &Arc<TaskCtx>, live: &mut Live, spec: &RunSpec) -> Result<(), Stop> {
+/// take the one opened then, to resume before the next turn. `spend` is
+/// whether a question about a spending limit may come first.
+async fn open(
+    inner: &Arc<Inner>,
+    ctx: &Arc<TaskCtx>,
+    live: &mut Live,
+    spec: &RunSpec,
+    spend: bool,
+) -> Result<(), Stop> {
     // What an earlier session of the run cost stays; the new one counts from zero.
     live.spent = live.cost;
     let home = |sandbox: &str, user: &AgentUser, workdir: &str| Resume {
@@ -2543,6 +2568,7 @@ async fn open(inner: &Arc<Inner>, ctx: &Arc<TaskCtx>, live: &mut Live, spec: &Ru
             other => return Err(off_course(ctx, other, "the run opening")),
         }
     }
+    let _working = crate::places::work(inner, ctx, live, spend).await?;
     live.run.state = RunState::Inprogress;
     put_state(inner, ctx, &live.run);
     let id = live.run.id;
@@ -2893,6 +2919,8 @@ async fn attempt(
     let outcome = match ended {
         Some(r) => r,
         None => {
+            // A turn that is tried again was looked at before it started over.
+            let _working = crate::places::work(inner, ctx, live, again.is_none()).await?;
             record(inner, ctx, live.run.id, &Step::TurnStarted);
             let cut_off = ctx.cut_off(live.run.id);
             let r = {
@@ -2954,8 +2982,9 @@ async fn start_over(inner: &Arc<Inner>, ctx: &Arc<TaskCtx>, live: &mut Live, kep
     // When this fails, the next attempt finds out again what is gone.
     live.lost = false;
     if !kept {
-        return open(inner, ctx, live, &home.spec).await;
+        return open(inner, ctx, live, &home.spec, false).await;
     }
+    let _working = crate::places::work(inner, ctx, live, false).await?;
     live.spent = live.cost;
     live.resume = None;
     let budget = live.start_budget(inner, ctx)?;
@@ -3278,6 +3307,7 @@ pub(crate) async fn ask(
     }
     live.run.state = RunState::Blocked;
     put_state(inner, ctx, &live.run);
+    ctx.places.release();
     // Waiting for a person: whatever follows is live.
     ctx.go_live();
     // Like a conversation, a run waiting for answers sleeps when idle; the

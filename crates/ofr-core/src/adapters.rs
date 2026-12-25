@@ -18,8 +18,23 @@ use ofr_types::{
     Activity, ActivityKind, BenchmarkRunId, DeliverableView, DeliveryView, FactorySettings, FactoryView, QuestionView,
     RepoRequest, RunId, RunState, RunView, ScoreView, SecretSource, SendMessage, TaskId, TaskView,
 };
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use tokio::io::AsyncWrite;
+
+/// A schedule's identity: factory, automation and the schedule's `name`
+/// (empty for the one unnamed schedule an automation may have, §5.4).
+pub type ScheduleKey = (String, String, String);
+
+/// When a schedule fires next, and the start it missed that waits for a person.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScheduleState {
+    pub cron: String,
+    pub next: jiff::Timestamp,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub missed: Option<ofr_types::MissedStart>,
+}
 
 /// Rows for factories, tasks and runs, and the activity history beside them.
 ///
@@ -41,6 +56,15 @@ pub trait Store: Send + Sync {
     fn put_factory_settings(&self, factory: &str, settings: &FactorySettings) -> anyhow::Result<()>;
     /// A factory's settings, or the defaults. They stay when it is removed.
     fn factory_settings(&self, factory: &str) -> anyhow::Result<FactorySettings>;
+    /// Save when a schedule is due next and what it missed.
+    fn put_schedule(&self, key: &ScheduleKey, state: &ScheduleState) -> anyhow::Result<()>;
+    fn schedules(&self) -> anyhow::Result<Vec<(ScheduleKey, ScheduleState)>>;
+    fn delete_schedule(&self, key: &ScheduleKey) -> anyhow::Result<()>;
+    /// Remember whether a person paused an automation. It stays when the
+    /// factory is removed, so adding it again starts nothing by surprise.
+    fn set_paused(&self, factory: &str, automation: &str, paused: bool) -> anyhow::Result<()>;
+    /// The paused automations, by factory and name.
+    fn paused(&self) -> anyhow::Result<Vec<(String, String)>>;
     /// Insert or update a run row.
     fn put_run(&self, run: &RunView) -> anyhow::Result<()>;
     /// A task with its runs.

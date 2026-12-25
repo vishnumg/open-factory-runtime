@@ -201,6 +201,7 @@ impl Runtime {
             self.inner.adapters.store.delete_factory(name)?;
             factories.remove(name).expect("checked above")
         };
+        self.inner.drop_schedules(|(factory, ..)| factory == name);
         crate::github::forget(&self.inner, &removed.view);
         self.inner.prune_copies();
         self.inner.schedule_wake.notify_one();

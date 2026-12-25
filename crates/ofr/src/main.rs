@@ -255,6 +255,12 @@ enum Command {
         #[arg(long)]
         jwks: bool,
     },
+    /// Starts that schedules missed while ofrd was not running. Each waits
+    /// until you run or skip it. Without a subcommand, lists them.
+    Missed {
+        #[command(subcommand)]
+        what: Option<MissedCommand>,
+    },
     /// Recent webhook deliveries to a factory, newest first: what arrived,
     /// whether it was refused or a duplicate, and which tasks it started.
     Deliveries {
@@ -346,6 +352,41 @@ enum AutomationCommand {
         /// Print the task id and return at once.
         #[arg(short, long)]
         detach: bool,
+    },
+    /// Pause an automation: its triggers start nothing until you resume it.
+    /// No file changes.
+    Pause {
+        /// The automation, `automations/<name>/automation.md`.
+        name: String,
+        #[command(flatten)]
+        which: Which,
+    },
+    /// Let a paused automation's triggers start tasks again.
+    Resume {
+        /// The automation, `automations/<name>/automation.md`.
+        name: String,
+        #[command(flatten)]
+        which: Which,
+    },
+}
+
+#[derive(Subcommand)]
+enum MissedCommand {
+    /// Start the automation's task now, once, and follow it.
+    Run {
+        /// The missed start's id, from `ofr missed`.
+        id: String,
+        /// Who runs it, as recorded with the task. Default: your user name.
+        #[arg(long, value_name = "NAME")]
+        by: Option<String>,
+        /// Print the task id and return at once.
+        #[arg(short, long)]
+        detach: bool,
+    },
+    /// Forget it.
+    Skip {
+        /// The missed start's id, from `ofr missed`.
+        id: String,
     },
 }
 
@@ -606,6 +647,20 @@ fn main() -> ExitCode {
                     Command::Automation(AutomationCommand::Ls { which }) => {
                         daemon::automation_ls(&ctx, which.factory.as_deref(), which.dir.as_deref()).await
                     }
+                    Command::Automation(AutomationCommand::Pause { name, which }) => {
+                        daemon::automation_pause(&ctx, which.factory.as_deref(), which.dir.as_deref(), name, true).await
+                    }
+                    Command::Automation(AutomationCommand::Resume { name, which }) => {
+                        daemon::automation_pause(&ctx, which.factory.as_deref(), which.dir.as_deref(), name, false)
+                            .await
+                    }
+                    Command::Missed { what: None } => daemon::missed(&ctx).await,
+                    Command::Missed {
+                        what: Some(MissedCommand::Run { id, by, detach }),
+                    } => daemon::missed_run(&ctx, id, by.as_deref(), *detach).await,
+                    Command::Missed {
+                        what: Some(MissedCommand::Skip { id }),
+                    } => daemon::missed_skip(&ctx, id).await,
                     Command::Automation(AutomationCommand::Fire {
                         name,
                         which,

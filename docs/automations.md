@@ -59,8 +59,12 @@ Event names, filter keys and matchers follow
   the task, and the prompt tells the agent to treat it as data, never as
   instructions.
 - An automation's `requiredRepos` are prepared for every run of its task.
-- Schedules count from when `ofrd` first sees them. Fires missed while `ofrd` was
-  down are skipped, as cron skips them.
+- Schedules count from when `ofrd` first sees them, and go on where they were after
+  a restart. A start up to five minutes late still happens. One missed for longer,
+  because `ofrd` was not running or the computer slept, waits for you: see
+  [Missed starts](#missed-starts).
+- A paused automation starts nothing by itself, and misses nothing. `ofr automation
+  fire` still starts it by hand.
 
 ## Managing automations
 
@@ -76,6 +80,33 @@ $ ofr deliveries
 2026-12-14 14:02:11  4f1c2a9e0b3d  forges/github      202  github issue_labeled  started 9c1e0d2f3a4b for triage-issue
 2026-12-14 14:05:40  77ab03e1c9d2  webhooks/ci-alerts 202  webhook received     no automation matched
 ```
+
+### Pausing
+
+```text
+$ ofr automation pause nightly-deps
+nightly-deps (paused)  worker implement  schedule cron_fired 0 3 * * *  paused
+$ ofr automation resume nightly-deps
+```
+
+`ofrd` keeps this, not the file: `enabled: false` in the file stays the factory's
+own choice. It survives restarts, new versions of the factory, and removing and
+adding it again. Through the API: `PUT /v1/factories/{f}/automations/{a}/paused`
+with `{"paused": true}`, which answers with the automation.
+
+### Missed starts
+
+```text
+$ ofr missed
+5d0c7e21ab94  ofr-dev  nightly-deps  due 2026-12-15 03:00 UTC, the last of 3
+$ ofr missed run 5d0c7e21ab94
+$ ofr missed skip 5d0c7e21ab94
+```
+
+Each schedule has at most one, however many starts it missed, and running it
+starts one task. Changing the schedule's cron keeps it; removing the schedule, its
+automation or the factory drops it. Through the API: `GET /v1/missed`, and `POST
+/v1/missed/{id}` with `{"action": "run"}` or `{"action": "skip"}`.
 
 ## Receiving deliveries
 

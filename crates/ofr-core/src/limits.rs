@@ -65,7 +65,7 @@ impl Inner {
     }
 
     /// The limit that lets the task spend nothing more, if one does.
-    fn reached(&self, ctx: &TaskCtx) -> anyhow::Result<Option<SpendingLimit>> {
+    pub(crate) fn reached(&self, ctx: &TaskCtx) -> anyhow::Result<Option<SpendingLimit>> {
         Ok(self.limit(ctx)?.filter(|l| left(l) < CENT))
     }
 

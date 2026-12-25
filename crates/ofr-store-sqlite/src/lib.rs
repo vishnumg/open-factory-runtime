@@ -697,15 +697,21 @@ impl Store for SqliteStore {
         let mut stmt = conn.prepare_cached(
             "SELECT body FROM activity
              WHERE seq > ?1 AND (?2 IS NULL OR factory = ?2) AND (?3 IS NULL OR task = ?3)
+               AND (?5 IS NULL OR json_extract(body, '$.kind') IN (SELECT value FROM json_each(?5)))
              ORDER BY seq LIMIT ?4",
         )?;
+        let kinds = match filter.kinds.is_empty() {
+            true => None,
+            false => Some(serde_json::to_string(&filter.kinds)?),
+        };
         let items = stmt
             .query_map(
                 params![
                     after as i64,
                     filter.factory,
                     filter.task.map(|t| t.to_string()),
-                    limit as i64
+                    limit as i64,
+                    kinds
                 ],
                 |r| r.get::<_, String>(0),
             )?
@@ -1144,8 +1150,8 @@ mod tests {
         let after = store
             .activity(
                 &ActivityFilter {
-                    factory: None,
                     task: Some(t.id),
+                    ..Default::default()
                 },
                 1,
                 10,
@@ -1158,7 +1164,7 @@ mod tests {
                 .activity(
                     &ActivityFilter {
                         factory: Some("g".into()),
-                        task: None
+                        ..Default::default()
                     },
                     0,
                     10

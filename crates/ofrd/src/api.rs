@@ -667,6 +667,8 @@ struct ActivityQuery {
     task: Option<String>,
     /// Resume after this sequence number; `Last-Event-ID` does the same.
     after: Option<u64>,
+    /// Comma-separated kinds, such as `run_state,gate_opened`.
+    kinds: Option<String>,
 }
 
 async fn activity(
@@ -675,6 +677,10 @@ async fn activity(
     Query(q): Query<ActivityQuery>,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiError> {
     let task = q.task.as_deref().map(|t| rt.resolve_task(t)).transpose()?;
+    let kinds: Vec<String> = q.kinds.iter().flat_map(|k| k.split(',')).map(String::from).collect();
+    for kind in &kinds {
+        ofr_types::ActivityKind::check_name(kind).map_err(RuntimeError::Invalid)?;
+    }
     let after = headers
         .get("last-event-id")
         .and_then(|v| v.to_str().ok())
@@ -686,6 +692,7 @@ async fn activity(
             ActivityFilter {
                 factory: q.factory,
                 task,
+                kinds,
             },
             after,
         )

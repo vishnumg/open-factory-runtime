@@ -613,8 +613,8 @@ fn cut(s: &str, max: usize) -> String {
 /// A task's activity, oldest first.
 pub(crate) fn task_activity(inner: &Inner, task: TaskId) -> anyhow::Result<Vec<Activity>> {
     let filter = ActivityFilter {
-        factory: None,
         task: Some(task),
+        ..Default::default()
     };
     let mut all: Vec<Activity> = vec![];
     loop {

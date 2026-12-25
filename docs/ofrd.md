@@ -339,6 +339,15 @@ Services such as Slack and GitHub cannot deliver to a loopback URL: set
 `ingress_url` to a public HTTPS URL that forwards to `ingress_listen`, such as a
 reverse proxy or a tunnel; see [Exposing the ingress](public-ingress.md).
 
+## Following activity through the API
+
+`GET /v1/activity` streams what happens in tasks as server-sent events: what is
+recorded first, then new items as they come. `factory=` and `task=` narrow it,
+and `kinds=` takes a comma-separated list of kinds, such as
+`kinds=run_state,gate_opened`. A kind that does not exist is a 400 error that
+lists the ones that do. After a lost connection, `after=` with the last `seq`, or
+the `Last-Event-ID` header, carries on from there.
+
 ## Changing factories through the API
 
 Control surfaces such as a web UI can change a factory through `ofrd` rather than

@@ -127,8 +127,8 @@ fn exports(a: &Activity) -> bool {
 /// The task's activity up to and including `seq`.
 fn task_history(inner: &Inner, task: TaskId, seq: u64) -> anyhow::Result<Vec<Activity>> {
     let filter = ActivityFilter {
-        factory: None,
         task: Some(task),
+        ..Default::default()
     };
     let mut all = vec![];
     let mut after = 0;

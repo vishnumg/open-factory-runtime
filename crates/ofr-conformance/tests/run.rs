@@ -2107,6 +2107,36 @@ async fn check_lists_the_secrets_a_task_would_miss() {
 /// Stopping ofrd while a client follows a run interrupts its turn: the run
 /// asks whether to try again (ofr's choice; Warp ends infrastructure-killed
 /// tasks), the stream ends, and the sandbox stops but keeps its files.
+/// `kinds` picks what the activity stream carries, recorded and live.
+#[tokio::test(flavor = "multi_thread")]
+async fn activity_can_be_filtered_by_kind() {
+    if !docker_available().await {
+        return;
+    }
+    let ofrd = Ofrd::start(&[]).await;
+    let f = basic("", "description: helps");
+    let of = |kinds: &[&str]| ActivityQuery {
+        kinds: kinds.iter().map(|k| k.to_string()).collect(),
+        ..Default::default()
+    };
+    let names = |a: &Activity| serde_json::to_value(a).unwrap()["kind"].as_str().unwrap().to_string();
+    let live = ofrd.client.activity(&of(&["task_submitted", "message"])).await.unwrap();
+    let task = submit(&ofrd.client, f.path(), Some("helper"), "say: hello").await;
+    finish(&ofrd.client, &task).await;
+    let recorded = ofrd.client.activity(&of(&["message", "task_submitted"])).await.unwrap();
+    for stream in [live.boxed(), recorded.boxed()] {
+        let got: Vec<String> = stream.take(2).map(|a| names(&a.unwrap())).collect().await;
+        assert_eq!(got, ["task_submitted", "message"]);
+    }
+
+    let Err(e) = ofrd.client.activity(&of(&["mesage"])).await else {
+        panic!("a kind that does not exist was accepted")
+    };
+    let said = e.to_string();
+    assert!(said.contains("mesage") && said.contains("`message`"), "{said}");
+    ofrd.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn stopping_ofrd_interrupts_running_turns() {
     if !docker_available().await {

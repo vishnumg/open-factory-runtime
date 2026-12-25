@@ -57,6 +57,8 @@ pub struct RuntimeConfig {
     /// The file that keeps secret values set through the API, readable by
     /// ofrd's user only. `None` lets none be set.
     pub secrets_file: Option<PathBuf>,
+    /// How often ofrd looks for new versions of the factories from GitHub.
+    pub update_every: std::time::Duration,
     /// The ingress's public URL. The OIDC issuer is `<ingress_url>/oidc`.
     pub ingress_url: Option<String>,
     /// Where traces are exported. `None` exports none.
@@ -76,6 +78,7 @@ impl Default for RuntimeConfig {
             follow_interval: std::time::Duration::from_secs(60),
             identity_key: None,
             secrets_file: None,
+            update_every: std::time::Duration::from_secs(600),
             ingress_url: None,
             telemetry: None,
         }
@@ -148,6 +151,17 @@ impl LoadedFactory {
             triggers,
         }
     }
+}
+
+/// Where a factory that is loaded is from.
+pub(crate) enum Origin {
+    /// A directory on this machine, which may be a Git checkout.
+    Folder,
+    /// ofrd's copy of a version from GitHub.
+    GitHub {
+        place: ofr_types::GitHubFolder,
+        commit: Option<String>,
+    },
 }
 
 /// One task in progress.
@@ -365,6 +379,8 @@ pub(crate) struct Inner {
     /// The tasks keeping each run's identity tokens fresh.
     refreshers: Mutex<HashMap<RunId, tokio::task::JoinHandle<()>>>,
     pub factories: RwLock<HashMap<String, Arc<LoadedFactory>>>,
+    /// What the last check of each factory from GitHub saw.
+    pub github: Mutex<crate::github::SeenByFactory>,
     /// Schedules by factory, automation and schedule name, with their next fire.
     pub schedules: Mutex<HashMap<crate::automations::ScheduleKey, crate::automations::ScheduleState>>,
     /// Wakes the scheduler when factories change.
@@ -537,6 +553,7 @@ impl Runtime {
             issuer,
             refreshers: Mutex::new(HashMap::new()),
             factories: RwLock::new(HashMap::new()),
+            github: Mutex::default(),
             schedules: Mutex::new(HashMap::new()),
             schedule_wake: tokio::sync::Notify::new(),
             ingress_lock: tokio::sync::Mutex::new(()),
@@ -554,8 +571,22 @@ impl Runtime {
             me: me.clone(),
         });
         let rt = Self { inner };
-        for view in rt.inner.adapters.store.factories()? {
-            if let Err(e) = rt.load(&view.path, Some(view.added_at), false).await {
+        let factories = rt.inner.adapters.store.factories()?;
+        crate::github::sweep(&rt.inner, &factories);
+        for view in factories {
+            let loaded = match view.github {
+                Some(github) => {
+                    let origin = Origin::GitHub {
+                        place: github.place,
+                        commit: view.commit,
+                    };
+                    let path = std::path::Path::new(&view.path);
+                    rt.load_from(path, origin, Some(view.added_at), false, |_, _| Ok(()))
+                        .await
+                }
+                None => rt.load(&view.path, Some(view.added_at), false).await,
+            };
+            if let Err(e) = loaded {
                 tracing::warn!(factory = %view.name, error = %e, "factory not loaded");
             }
         }
@@ -568,6 +599,7 @@ impl Runtime {
         rt.inner.prune_copies();
         tokio::spawn(crate::automations::schedule_loop(rt.inner.clone()));
         tokio::spawn(crate::follow::follow_loop(rt.inner.clone()));
+        tokio::spawn(crate::github::update_loop(rt.inner.clone()));
         if let Some(t) = rt.inner.config.telemetry.clone() {
             tokio::spawn(crate::telemetry::run(rt.inner.clone(), t));
         }
@@ -640,6 +672,18 @@ impl Runtime {
         self.inner.shutdown.cancel();
     }
 
+    /// Start a task as [`Runtime::submit`] does, after looking for a newer
+    /// version of a factory from GitHub.
+    pub async fn submit_newest(
+        &self,
+        factory: &str,
+        request: SubmitTask,
+        key: Option<&str>,
+    ) -> Result<TaskView, RuntimeError> {
+        self.freshen(factory, crate::github::BEFORE_A_TASK).await;
+        self.submit(factory, request, key)
+    }
+
     /// Add a factory from a path, or refresh it if that path is already added.
     pub async fn add_factory(&self, path: &str) -> Result<FactoryView, RuntimeError> {
         self.load(path, None, true).await
@@ -655,14 +699,51 @@ impl Runtime {
         strict: bool,
     ) -> Result<FactoryView, RuntimeError> {
         let root = std::path::absolute(path).map_err(|e| RuntimeError::Invalid(format!("{path}: {e}")))?;
-        let (_, triggers) = self.check(&root, &root, strict).await?;
-        let commit = crate::journal::commit_of(&root).await;
+        self.load_from(&root, Origin::Folder, added_at, strict, |name, existing| match existing
+            .filter(|f| std::path::Path::new(&f.path) != root)
+        {
+            Some(f) => Err(RuntimeError::Conflict(format!(
+                "a factory named `{name}` is already added from {}",
+                f.path
+            ))),
+            None => Ok(()),
+        })
+        .await
+    }
+
+    /// Load the factory at `root`, unless `allow` refuses its name beside the
+    /// factory that has it now.
+    pub(crate) async fn load_from(
+        &self,
+        root: &std::path::Path,
+        origin: Origin,
+        added_at: Option<Timestamp>,
+        strict: bool,
+        allow: impl FnOnce(&str, Option<&FactoryView>) -> Result<(), RuntimeError>,
+    ) -> Result<FactoryView, RuntimeError> {
+        let shown = match &origin {
+            Origin::Folder => root.to_path_buf(),
+            Origin::GitHub { place, .. } => PathBuf::from(place.to_string()),
+        };
+        let (_, triggers) = self.check(root, &shown, strict).await?;
+        let (commit, github) = match origin {
+            Origin::Folder => (crate::journal::commit_of(root).await, None),
+            Origin::GitHub { place, commit } => {
+                let github = ofr_types::GitHubFactory {
+                    place,
+                    checked_at: None,
+                    new_commit: None,
+                    problem: None,
+                };
+                (commit, Some(github))
+            }
+        };
         // Tasks run from a copy of the factory as it was added, so an edit on
         // disk reaches only tasks started after the factory is added again,
         // and a task ofrd recovers after a restart runs the factory it started with.
         let _copies = self.inner.copies.lock().unwrap();
         let copy = self.inner.copies_dir().join(uuid::Uuid::new_v4().simple().to_string());
-        let factory = crate::journal::copy_factory(&root, &copy)
+        let factory = crate::journal::copy_factory(root, &copy)
             .map_err(|e| anyhow::anyhow!("copying the factory to {}: {e}", copy.display()))
             .and_then(|()| ofr_ofs::load(&copy).map_err(|e| anyhow::anyhow!("{e}")))
             .ok()
@@ -671,19 +752,16 @@ impl Runtime {
                 let _ = std::fs::remove_dir_all(&copy);
                 RuntimeError::Invalid(format!(
                     "the factory at {} changed while it was being added; add it again",
-                    root.display()
+                    shown.display()
                 ))
             })?;
         let manifest = factory.manifest();
         let root_str = root.to_string_lossy().into_owned();
         let mut factories = self.inner.factories.write().unwrap();
-        if let Some(existing) = factories.get(&manifest.name)
-            && existing.view.path != root_str
-        {
-            return Err(RuntimeError::Conflict(format!(
-                "a factory named `{}` is already added from {}",
-                manifest.name, existing.view.path
-            )));
+        if let Err(e) = allow(&manifest.name, factories.get(&manifest.name).map(|f| &f.view)) {
+            drop(factories);
+            let _ = std::fs::remove_dir_all(&copy);
+            return Err(e);
         }
         let conflicts = slack_conflicts(&manifest.name, &factory, &triggers, &factories);
         if !conflicts.is_empty() {
@@ -692,7 +770,7 @@ impl Runtime {
             return Err(RuntimeError::Refused {
                 message: format!(
                     "the factory at {} listens in Slack where another factory already does; one Slack app serves every factory, so each channel's events go to one factory",
-                    root.display()
+                    shown.display()
                 ),
                 diagnostics: conflicts,
             });
@@ -702,6 +780,7 @@ impl Runtime {
             .unwrap_or_else(Timestamp::now);
         let view = FactoryView {
             commit,
+            github,
             ..view_of(&factory, root_str, added_at)
         };
         self.inner.adapters.store.put_factory(&view)?;
@@ -770,14 +849,15 @@ impl Runtime {
             .read()
             .unwrap()
             .values()
-            .map(|f| f.view.clone())
+            .map(|f| crate::github::with_seen(&self.inner, f.view.clone()))
             .collect();
         v.sort_by(|a, b| a.name.cmp(&b.name));
         v
     }
 
     pub fn factory(&self, name: &str) -> Result<FactoryView, RuntimeError> {
-        self.loaded(name).map(|f| f.view.clone())
+        self.loaded(name)
+            .map(|f| crate::github::with_seen(&self.inner, f.view.clone()))
     }
 
     pub(crate) fn loaded(&self, name: &str) -> Result<Arc<LoadedFactory>, RuntimeError> {
@@ -1784,6 +1864,7 @@ fn view_of(factory: &ofr_ofs::Factory, path: String, added_at: Timestamp) -> Fac
         has_blueprint: manifest.blueprint.is_some(),
         added_at,
         commit: None,
+        github: None,
     }
 }
 

@@ -48,6 +48,7 @@ pub async fn runtime(config: &Config) -> anyhow::Result<Runtime> {
     )]);
     let defaults = RuntimeConfig::default();
     let rc = RuntimeConfig {
+        update_every: defaults.update_every,
         default_shape: config
             .default_shape
             .as_ref()

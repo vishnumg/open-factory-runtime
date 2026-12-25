@@ -254,6 +254,35 @@ same title is a newer version; the earlier ones stay. A task delivers at most 10
 things. Judges get the newest version of each; see
 [Evaluation](evaluation.md).
 
+## Factories from GitHub
+
+```sh
+ofr factory add --github vishnumg/open-industries/software@main
+```
+
+`ofrd` keeps its own copy of that folder. It looks for a new version of the branch
+every 10 minutes and before each task, and uses it from then on. A task that has
+started keeps its version, and shows it as `factoryCommit`.
+
+- **A version that is not valid is not used.** The factory goes on with the one it
+  has, and `ofr factory ls` says why.
+- **To decide yourself**, run `ofr factory update NAME --auto off`. Then
+  `ofr factory update NAME` takes the newest version.
+- **The files are read-only here.** Change them on GitHub.
+- **When GitHub cannot be read**, tasks start with the version `ofrd` has. A task waits
+  at most 10 seconds for the check, and a task started by an event 2 seconds.
+- **A private repository** is read with `GITHUB_TOKEN`, first the one set for that
+  repository as a project, then the one for everyone ([Secrets](ofrd.md#secrets)).
+
+`ofrd` needs `git` on its machine. Anyone who can change the branch can change what
+your workers do and which secrets they ask for, so add only factories you trust.
+
+`POST /v1/factories` takes `{"github": {"repo": "owner/name", "folder": "...", "branch": "..."}}`.
+The factory's `github` then has these, with `checkedAt`, `newCommit` when a version is
+not in use yet, and `problem` (`commit`, `message`, `diagnostics`) when the last check
+or update failed. `POST /v1/factories/{f}/update` updates now, and `autoUpdate` in
+`PATCH /v1/factories/{f}/settings` is the switch.
+
 ## Spending limits
 
 A factory has two limits, both on until you change them:
@@ -312,4 +341,5 @@ waiting:
   to try again, as below.
 
 Each task runs from a snapshot of its factory taken when the factory was added, so
-edits reach only tasks started after the next `ofr factory add`.
+edits reach only tasks started after the next `ofr factory add`. A factory
+[from GitHub](#factories-from-github) is added again by itself.

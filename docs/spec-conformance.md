@@ -65,6 +65,9 @@ These follow directly from the spec and are not choices:
   (§5.2). With one it offers `finish_stage` and `open_gate`, and the core starts
   every child run. A factory's own MCP server named `ofr` is replaced, with a
   notice.
+- **A factory can come from GitHub.** The spec does not say where a factory is kept.
+  ofr takes one from a folder of a branch and uses its new versions, unless they are
+  not valid or automatic updates are off.
 - **Every run but a judge's has a `deliver` tool**, which hands a file or a link to
   the person. ofr keeps the file after the sandbox is gone, and judges get it.
 - **`${NAME}` in MCP server settings expands only declared secrets.**

@@ -61,6 +61,7 @@ pub fn router(rt: Runtime, system: SystemView) -> Router {
         )
         .route("/v1/secrets", get(secrets))
         .route("/v1/secrets/{name}", put(set_secret).delete(remove_secret))
+        .route("/v1/factories/{f}/update", post(update_factory))
         .route("/v1/validate", post(validate))
         .route("/v1/folders", get(folders))
         .route("/v1/sandboxes", get(sandboxes))
@@ -175,10 +176,19 @@ async fn factories(State(rt): State<Runtime>) -> Json<Vec<ofr_types::FactoryView
 }
 
 async fn add_factory(State(rt): State<Runtime>, Json(body): Json<AddFactory>) -> ApiResult<ofr_types::FactoryView> {
-    Ok(Json(match &body.init {
-        Some(init) => rt.new_factory(&body.path, &init.name).await?,
-        None => rt.add_factory(&body.path).await?,
+    Ok(Json(match (body.github, &body.init) {
+        (Some(place), None) if body.path.is_empty() => rt.add_github_factory(place).await?,
+        (None, _) if body.path.is_empty() => {
+            return Err(RuntimeError::Invalid("give the factory's `path`, or its place on `github`".into()).into());
+        }
+        (None, Some(init)) => rt.new_factory(&body.path, &init.name).await?,
+        (None, None) => rt.add_factory(&body.path).await?,
+        _ => return Err(RuntimeError::Invalid("`github` goes without `path` and `init`".into()).into()),
     }))
+}
+
+async fn update_factory(State(rt): State<Runtime>, Path(f): Path<String>) -> ApiResult<ofr_types::FactoryView> {
+    Ok(Json(rt.update_factory(&f).await?))
 }
 
 async fn validate(State(rt): State<Runtime>, Json(body): Json<ValidateFactory>) -> ApiResult<Validation> {
@@ -365,7 +375,7 @@ async fn submit(
         .map(|v| v.to_str())
         .transpose()
         .map_err(|_| RuntimeError::Invalid("the Idempotency-Key is not plain text".into()))?;
-    Ok((StatusCode::CREATED, Json(rt.submit(&f, body, key)?)))
+    Ok((StatusCode::CREATED, Json(rt.submit_newest(&f, body, key).await?)))
 }
 
 async fn check_start(
@@ -395,7 +405,7 @@ async fn fire(
     Path((f, a)): Path<(String, String)>,
     Json(body): Json<FireAutomation>,
 ) -> Result<(StatusCode, Json<ofr_types::TaskView>), ApiError> {
-    Ok((StatusCode::CREATED, Json(rt.fire(&f, &a, body)?)))
+    Ok((StatusCode::CREATED, Json(rt.fire(&f, &a, body).await?)))
 }
 
 #[derive(Debug, Deserialize)]

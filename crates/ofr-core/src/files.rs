@@ -66,6 +66,12 @@ impl Runtime {
     pub async fn change_factory(&self, name: &str, changes: FactoryChanges) -> Result<FactoryView, RuntimeError> {
         let _changing = self.inner.changes.lock().await;
         let view = self.factory(name)?;
+        if let Some(github) = &view.github {
+            return Err(RuntimeError::Invalid(format!(
+                "factory `{name}` is from GitHub ({}); change it there, and ofr takes the new version",
+                github.place
+            )));
+        }
         let root = PathBuf::from(&view.path);
         let ops = plan(&root, &changes)?;
 
@@ -195,6 +201,7 @@ impl Runtime {
             self.inner.adapters.store.delete_factory(name)?;
             factories.remove(name).expect("checked above")
         };
+        crate::github::forget(&self.inner, &removed.view);
         self.inner.prune_copies();
         self.inner.schedule_wake.notify_one();
         tracing::info!(factory = %name, path = %removed.view.path, "factory removed");
@@ -544,7 +551,7 @@ fn tree_path(path: &str) -> Result<PathBuf, String> {
 }
 
 /// Refuse a path that goes through a symlink (§2: symlinks SHOULD NOT be followed).
-fn no_symlinks(root: &Path, rel: &Path) -> Result<(), String> {
+pub(crate) fn no_symlinks(root: &Path, rel: &Path) -> Result<(), String> {
     let mut p = root.to_path_buf();
     for part in rel.components() {
         p.push(part);
@@ -627,7 +634,14 @@ fn sha256(bytes: &[u8]) -> String {
 }
 
 /// A scratch directory, removed when dropped.
-struct Scratch(PathBuf);
+pub(crate) struct Scratch(pub PathBuf);
+
+impl Scratch {
+    /// Leave the directory where it is.
+    pub fn keep(mut self) {
+        self.0 = PathBuf::new();
+    }
+}
 
 impl Drop for Scratch {
     fn drop(&mut self) {

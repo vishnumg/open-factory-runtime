@@ -256,7 +256,7 @@ that is awake keeps those it started with.
 - `GET /v1/secrets` lists what is set: `name`, `project` or `factory`, and
   `setAt`. No request returns a value.
 
-`ofrd`'s own secrets, such as the Slack app's, can be set for everyone too. The
+`ofrd`'s own secrets, such as the Slack and Linear apps', can be set for everyone too. The
 names `ofrd.toml` and [Environment](#environment) mention for `ofrd` itself, such
 as the API token and the Infisical and Langfuse credentials, are read from its
 environment only.
@@ -266,7 +266,7 @@ environment only.
 1. In Infisical, create a project and an environment (such as `prod`), and a
    folder per factory if you use `path = "/{factory}"`. A factory with no
    folder simply has no secrets in Infisical, so its runs use the values in
-   `ofrd`'s environment. `ofrd`'s own secrets, such as the Slack app's, are in
+   `ofrd`'s environment. `ofrd`'s own secrets, such as the Slack and Linear apps', are in
    the root folder `/`. Secrets that several
    factories share can live in one folder that each factory's folder imports;
    the folder's own secrets win over imported ones.
@@ -335,7 +335,7 @@ It also names the secret store `ofrd` reads after its environment
 (`secretStore`, such as `{"type": "infisical", "url": ..., "projectId": ...,
 "environment": "prod", "path": "/{factory}"}`), so a setup screen can say where to
 set a missing secret.
-Services such as Slack and GitHub cannot deliver to a loopback URL: set
+Services such as Slack, Linear and GitHub cannot deliver to a loopback URL: set
 `ingress_url` to a public HTTPS URL that forwards to `ingress_listen`, such as a
 reverse proxy or a tunnel; see [Exposing the ingress](public-ingress.md).
 

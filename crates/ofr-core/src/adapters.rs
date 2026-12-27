@@ -300,10 +300,14 @@ pub struct PullRequestCheck {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PullRequestState {
-    /// Open, or closed without merging, which can still be opened again.
-    Unmerged,
+    Open,
+    /// Closed without merging. It can still be opened again.
+    Closed,
     /// Merged into `branch` as `commit`.
-    Merged { branch: String, commit: String },
+    Merged {
+        branch: String,
+        commit: String,
+    },
 }
 
 /// A host path mounted into a sandbox.
@@ -570,14 +574,27 @@ pub enum Lookup {
 }
 
 /// A collaboration tool a factory attaches with `integrations` (factory.yaml),
-/// such as Slack (`type: slack`).
+/// such as Slack (`type: slack`) or Linear (`type: linear`).
 ///
 /// Its events reach ofrd through the ingress, and core maps them onto ofr's
 /// event catalog. This slot is how ofr talks back: a task started from a
 /// conversation posts its questions and result in that conversation's thread.
-/// Each call takes the factory's own credential, by value.
+/// Each call takes the credential from [`Integration::token`], by value.
+///
+/// In an issue tracker, the thread is the issue and its comments are the
+/// messages. Only there do the methods with a default do anything.
 #[async_trait]
 pub trait Integration: Send + Sync {
+    /// The credential for the other calls, from the values of the secrets
+    /// that `triggers::token_secrets` names, in that order.
+    async fn token(&self, secrets: &[String]) -> anyhow::Result<String> {
+        let token = secrets.first().cloned();
+        token.ok_or_else(|| anyhow::anyhow!("the integration has no credential"))
+    }
+    /// Where a person replies to the task, as ofr's questions say it.
+    fn where_to_reply(&self) -> &'static str {
+        "in this thread"
+    }
     /// Post a message in a thread.
     async fn post(&self, token: &str, channel: &str, thread: &str, text: &str) -> anyhow::Result<()>;
     /// React to a message with an emoji, by name without colons.
@@ -587,4 +604,39 @@ pub trait Integration: Send + Sync {
     /// The id of the one object a name refers to. `Err` says why there is not
     /// exactly one.
     async fn lookup(&self, token: &str, kind: Lookup, name: &str) -> Result<String, String>;
+    /// Whether a user is a person, and not an app such as ofr itself.
+    async fn is_person(&self, token: &str, user: &str) -> anyhow::Result<bool> {
+        let _ = (token, user);
+        Ok(true)
+    }
+    /// The links on the project an issue is in.
+    async fn links(&self, token: &str, issue: &str) -> anyhow::Result<Vec<String>> {
+        let _ = (token, issue);
+        Ok(vec![])
+    }
+    /// Show how far a task is, in one comment that is edited each time.
+    async fn progress(&self, token: &str, issue: &str, task: &str, text: &str) -> anyhow::Result<()> {
+        let _ = (token, issue, task, text);
+        Ok(())
+    }
+    /// Link a URL on the issue itself. `false` when there is no such place,
+    /// so it is posted as a message.
+    async fn attach(&self, token: &str, issue: &str, url: &str, title: &str) -> anyhow::Result<bool> {
+        let _ = (token, issue, url, title);
+        Ok(false)
+    }
+    /// Move the issue, unless its status is of that kind already.
+    async fn set_status(&self, token: &str, issue: &str, status: IssueStatus) -> anyhow::Result<()> {
+        let _ = (token, issue, status);
+        Ok(())
+    }
+}
+
+/// The kinds of status ofr moves an issue to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IssueStatus {
+    /// A task works on it.
+    Started,
+    /// Its pull requests are merged.
+    Done,
 }

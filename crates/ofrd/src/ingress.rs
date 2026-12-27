@@ -21,6 +21,7 @@ pub fn router(rt: Runtime) -> Router {
         .route("/hooks/{f}/webhooks/{name}/{token}", post(webhook_with_token))
         .route("/hooks/{f}/forges/github", post(github))
         .route(ofr_core::SLACK_PATH, post(slack))
+        .route(ofr_core::LINEAR_PATH, post(linear))
         .route("/oidc/.well-known/openid-configuration", get(oidc_discovery))
         .route("/oidc/jwks.json", get(oidc_jwks))
         // Bodies a little over the limit still reach core, which records the 413.
@@ -94,12 +95,21 @@ async fn github(State(rt): State<Runtime>, Path(f): Path<String>, h: HeaderMap, 
 
 /// The one Slack app every factory shares: core decides which factory an
 /// event is for.
-async fn slack(State(rt): State<Runtime>, h: HeaderMap, body: Bytes) -> Response {
+async fn slack(rt: State<Runtime>, h: HeaderMap, body: Bytes) -> Response {
+    app(rt, Source::Slack, h, body).await
+}
+
+/// The one Linear app every factory shares.
+async fn linear(rt: State<Runtime>, h: HeaderMap, body: Bytes) -> Response {
+    app(rt, Source::Linear, h, body).await
+}
+
+async fn app(State(rt): State<Runtime>, source: Source, h: HeaderMap, body: Bytes) -> Response {
     receive(
         &rt,
         IngressRequest {
             factory: String::new(),
-            source: Source::Slack,
+            source,
             path_token: None,
             headers: headers(&h),
             body: body.to_vec(),

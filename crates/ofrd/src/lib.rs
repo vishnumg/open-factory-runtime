@@ -91,10 +91,16 @@ pub async fn runtime(config: &Config) -> anyhow::Result<Runtime> {
             runner: Arc::new(runner),
             harnesses,
             forges,
-            integrations: HashMap::from([(
-                ofr_integration_slack::INTEGRATION_TYPE.to_string(),
-                Arc::new(ofr_integration_slack::Slack::default()) as Arc<dyn Integration>,
-            )]),
+            integrations: HashMap::from([
+                (
+                    ofr_integration_slack::INTEGRATION_TYPE.to_string(),
+                    Arc::new(ofr_integration_slack::Slack::default()) as Arc<dyn Integration>,
+                ),
+                (
+                    ofr_integration_linear::INTEGRATION_TYPE.to_string(),
+                    Arc::new(ofr_integration_linear::Linear::default()) as _,
+                ),
+            ]),
         },
         rc,
     )

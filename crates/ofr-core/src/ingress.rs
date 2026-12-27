@@ -12,12 +12,12 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
 /// Signature schemes ofr verifies. Standard Webhooks covers Svix's headers too.
-pub const SIGNATURE_SCHEMES: &[&str] = &["github", "standard-webhooks", "slack"];
+pub const SIGNATURE_SCHEMES: &[&str] = &["github", "standard-webhooks", "slack", "linear"];
 
 /// The largest body ofr accepts (Warp's limit).
 pub const MAX_BODY: usize = 256 * 1024;
 
-/// How far a Standard Webhooks or Slack timestamp may be from now.
+/// How far a Standard Webhooks, Slack or Linear timestamp may be from now.
 const TOLERANCE_SECS: i64 = 5 * 60;
 
 /// A delivery's headers, names in lowercase.
@@ -139,6 +139,24 @@ pub fn verify(scheme: &str, secret: &str, headers: &Headers, body: &[u8]) -> Res
                 .then_some(())
                 .ok_or_else(|| "the signature does not match".into())
         }
+        // https://linear.app/developers/webhooks
+        "linear" => {
+            let sig = headers.get("linear-signature").ok_or("no `Linear-Signature` header")?;
+            let want = hex(&hmac_sha256(secret.as_bytes(), &[body]));
+            if !eq(sig.trim().to_ascii_lowercase().as_bytes(), want.as_bytes()) {
+                return Err("the signature does not match".into());
+            }
+            // The time is in the body, which the signature covers.
+            let when = serde_json::from_slice::<serde_json::Value>(body)
+                .ok()
+                .and_then(|v| v["webhookTimestamp"].as_f64())
+                .ok_or("the body has no `webhookTimestamp`")?;
+            let now = jiff::Timestamp::now().as_millisecond() as f64;
+            if (now - when).abs() > (TOLERANCE_SECS * 1000) as f64 {
+                return Err("the timestamp is more than five minutes from now".into());
+            }
+            Ok(())
+        }
         other => Err(format!("ofr cannot verify the signature scheme `{other}`")),
     }
 }
@@ -157,6 +175,7 @@ pub fn delivery_key(id_header: Option<&str>, scheme: Option<&str>, headers: &Hea
         Some("slack") => serde_json::from_slice::<serde_json::Value>(body)
             .ok()
             .and_then(|v| v["event_id"].as_str().map(String::from)),
+        Some("linear") => headers.get("linear-delivery").map(String::from),
         _ => None,
     };
     match id_header.and_then(|h| headers.get(h)).map(String::from).or(own) {
@@ -239,6 +258,24 @@ mod tests {
             ("webhook-signature", &format!("v1,{sig}")),
         ]);
         assert!(verify("standard-webhooks", secret, &Headers(&old), body).is_err());
+    }
+
+    #[test]
+    fn linear_signature() {
+        let body = |ms: i64| format!(r#"{{"type":"Issue","webhookTimestamp":{ms}}}"#).into_bytes();
+        let signed = |b: &[u8]| {
+            let sig = hex(&hmac_sha256(b"shh", &[b]));
+            h(&[("linear-signature", &sig), ("linear-delivery", "d1")])
+        };
+        let now = body(jiff::Timestamp::now().as_millisecond());
+        let ok = signed(&now);
+        assert!(verify("linear", "shh", &Headers(&ok), &now).is_ok());
+        assert!(verify("linear", "nope", &Headers(&ok), &now).is_err());
+        assert!(verify("linear", "shh", &Headers(&[]), &now).is_err());
+        let old = body(1000);
+        let why = verify("linear", "shh", &Headers(&signed(&old)), &old).unwrap_err();
+        assert!(why.contains("five minutes"), "{why}");
+        assert_eq!(delivery_key(None, Some("linear"), &Headers(&ok), &now), "d1");
     }
 
     #[test]

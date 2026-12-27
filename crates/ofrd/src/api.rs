@@ -75,6 +75,7 @@ pub fn router(rt: Runtime, system: SystemView) -> Router {
         .route("/v1/folders", get(folders))
         .route("/v1/sandboxes", get(sandboxes))
         .route("/v1/slack", get(slack))
+        .route("/v1/linear", get(linear))
         .route("/v1/tasks", get(tasks))
         .route("/v1/tasks/{id}", get(task).delete(cancel))
         .route("/v1/tasks/{id}/questions/{question}", post(answer_question))
@@ -503,6 +504,11 @@ async fn sandboxes(State(rt): State<Runtime>) -> ApiResult<Vec<ofr_types::Sandbo
 /// The Slack app every factory shares.
 async fn slack(State(rt): State<Runtime>) -> Json<ofr_types::SlackView> {
     Json(rt.slack().await)
+}
+
+/// The Linear app every factory shares.
+async fn linear(State(rt): State<Runtime>) -> Json<ofr_types::LinearView> {
+    Json(rt.linear().await)
 }
 
 async fn tasks(

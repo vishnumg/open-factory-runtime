@@ -1167,9 +1167,9 @@ pub struct TriggerView {
 pub struct ThreadRef {
     /// The integration's `type`, such as `slack`.
     pub integration: String,
-    /// The conversation, such as a Slack channel id.
+    /// The conversation, such as a Slack channel id, or a Linear workspace id.
     pub channel: String,
-    /// The thread's first message, such as its Slack `ts`.
+    /// The thread's first message, such as its Slack `ts`, or a Linear issue id.
     pub thread: String,
     /// The message the event was about, which ofr reacts to.
     pub message: String,
@@ -1313,7 +1313,7 @@ pub struct DeliveryView {
     /// ofr's id for the delivery.
     pub id: String,
     pub factory: String,
-    /// Where it arrived: `webhooks/<name>`, `forges/github` or `slack`.
+    /// Where it arrived: `webhooks/<name>`, `forges/github`, `slack` or `linear`.
     pub source: String,
     pub received_at: Timestamp,
     /// The sender's delivery id, or a hash of the body; duplicates share it.
@@ -1351,15 +1351,15 @@ pub struct SlackView {
     pub last_event_at: Option<Timestamp>,
     /// The last delivery ofrd refused, and why, since it started.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_refusal: Option<SlackRefusal>,
+    pub last_refusal: Option<AppRefusal>,
     /// Every enabled Slack trigger, by factory and automation.
     pub listeners: Vec<SlackListener>,
 }
 
-/// A Slack delivery ofrd refused.
+/// A Slack or Linear delivery ofrd refused.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct SlackRefusal {
+pub struct AppRefusal {
     pub at: Timestamp,
     pub status: u16,
     pub reason: String,
@@ -1380,6 +1380,39 @@ pub struct SlackListener {
     /// Channels it leaves out (`channel_ids: {not_in: [...]}`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub except: Vec<String>,
+}
+
+/// `GET /v1/linear`: the one Linear app every factory on this ofrd shares
+/// (ofr's choice), and which label starts which factory.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LinearView {
+    /// Where Linear sends events, relative to the ingress URL: `/hooks/linear`.
+    pub path: String,
+    /// The app's client id and secret, and the webhook's signing secret:
+    /// ofrd's own secrets.
+    pub secrets: Vec<SecretStatus>,
+    /// When ofrd last took a verified event, since it started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_event_at: Option<Timestamp>,
+    /// The last delivery ofrd refused, and why, since it started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_refusal: Option<AppRefusal>,
+    /// Every enabled Linear trigger, by factory and automation.
+    pub listeners: Vec<LinearListener>,
+}
+
+/// One factory's Linear trigger: the labels that start its tasks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LinearListener {
+    pub factory: String,
+    pub automation: String,
+    /// The trigger's event, such as `issue_labeled`.
+    pub event: String,
+    /// The labels it names; empty when any label starts it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub labels: Vec<String>,
 }
 
 /// A task an event started.

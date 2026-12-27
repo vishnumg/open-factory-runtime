@@ -128,6 +128,8 @@ struct Ofrd {
     rt: Runtime,
     /// The stub Slack Web API this ofrd's Slack integration calls.
     slack: StubSlack,
+    /// The stub Linear API its Linear integration calls.
+    linear: StubLinear,
 }
 
 /// An ofrd dropped without `stop` or `crash` handing its data dir back, as
@@ -172,7 +174,8 @@ impl Ofrd {
     ) -> Self {
         let data = dir.path().join("data");
         let slack = StubSlack::start().await;
-        let runtime = runtime(&data, secrets, login, &slack.url, tune).await;
+        let linear = StubLinear::start().await;
+        let runtime = runtime(&data, secrets, login, (&slack.url, &linear.url), tune).await;
         let rt = runtime.clone();
         let socket = dir.path().join("ofrd.sock");
         let listener = ofrd::bind_socket(&socket).await.unwrap();
@@ -199,6 +202,7 @@ impl Ofrd {
             data,
             rt,
             slack,
+            linear,
         }
     }
 
@@ -228,7 +232,7 @@ async fn runtime(
     data: &Path,
     secrets: &[(&str, &str)],
     login: &[(&str, &str)],
-    slack: &str,
+    (slack, linear): (&str, &str),
     tune: impl FnOnce(&mut RuntimeConfig),
 ) -> Runtime {
     let mut config = RuntimeConfig {
@@ -265,10 +269,16 @@ async fn runtime(
                 ("stub".to_string(), Arc::new(StubForge) as Arc<dyn Forge>),
                 ("github".to_string(), Arc::new(StubGitHub) as Arc<dyn Forge>),
             ]),
-            integrations: HashMap::from([(
-                "slack".to_string(),
-                Arc::new(ofr_integration_slack::Slack::new(slack)) as Arc<dyn Integration>,
-            )]),
+            integrations: HashMap::from([
+                (
+                    "slack".to_string(),
+                    Arc::new(ofr_integration_slack::Slack::new(slack)) as Arc<dyn Integration>,
+                ),
+                (
+                    "linear".to_string(),
+                    Arc::new(ofr_integration_linear::Linear::new(linear)) as _,
+                ),
+            ]),
         },
         config,
     )
@@ -397,6 +407,92 @@ impl StubSlack {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         panic!("no such {method} call; calls: {:#?}", self.calls.lock().unwrap());
+    }
+}
+
+/// A stand-in for Linear's API: every issue is in a project that links to
+/// github.com/acme/app, and starts as Todo. The user `dana` is a person and
+/// `ofr` the app. It records what each mutation is called with.
+#[derive(Clone)]
+struct StubLinear {
+    url: String,
+    /// The mutation's name and variables, in order.
+    calls: Arc<std::sync::Mutex<Vec<(String, serde_json::Value)>>>,
+    /// The type of the issues' status.
+    status: Arc<std::sync::Mutex<String>>,
+    /// The API does not answer.
+    down: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl StubLinear {
+    async fn start() -> Self {
+        use axum::extract::State;
+        use axum::routing::post;
+        use serde_json::{Value, json};
+        async fn token(body: String) -> axum::Json<Value> {
+            assert!(body.contains("client_secret=linear-client-123"), "{body}");
+            axum::Json(json!({"access_token": "lin-token"}))
+        }
+        async fn graphql(State(me): State<StubLinear>, axum::Json(q): axum::Json<Value>) -> axum::Json<Value> {
+            let (query, vars) = (q["query"].as_str().unwrap(), &q["variables"]);
+            if me.down.load(std::sync::atomic::Ordering::SeqCst) {
+                return axum::Json(json!({"errors": [{"message": "down"}]}));
+            }
+            let Some(mutation) = query.strip_prefix("mutation(") else {
+                return axum::Json(json!({"data": if query.contains("user(") {
+                    json!({"user": {"app": vars["id"] == "ofr"}})
+                } else {
+                    json!({"issue": {
+                        "comments": {"nodes": [{"id": "c0", "body": "seen on Firefox", "createdAt": "1"}]},
+                        "project": {"externalLinks": {"nodes": [{"url": "https://github.com/acme/app"}]}},
+                        "state": {"type": *me.status.lock().unwrap()},
+                        "team": {"states": {"nodes": [
+                            {"id": "s-doing", "type": "started", "position": 1},
+                            {"id": "s-done", "type": "completed", "position": 2}]}},
+                    }})
+                }}));
+            };
+            let name = mutation.split("{ ").nth(1).unwrap().split('(').next().unwrap();
+            let mut calls = me.calls.lock().unwrap();
+            let exists = calls
+                .iter()
+                .any(|(n, v)| n == "commentCreate" && v["input"]["id"] == vars["id"]);
+            if name == "commentUpdate" && !exists {
+                return axum::Json(json!({"errors": [{"message": "Entity not found"}]}));
+            }
+            match vars["input"]["stateId"].as_str() {
+                Some("s-doing") => *me.status.lock().unwrap() = "started".into(),
+                Some("s-done") => *me.status.lock().unwrap() = "completed".into(),
+                _ => {}
+            }
+            calls.push((name.to_string(), vars.clone()));
+            axum::Json(json!({"data": {name: {"success": true}}}))
+        }
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let me = Self {
+            url: format!("http://{}", l.local_addr().unwrap()),
+            calls: Default::default(),
+            status: Arc::new(std::sync::Mutex::new("unstarted".into())),
+            down: Default::default(),
+        };
+        let app = axum::Router::new()
+            .route("/oauth/token", post(token))
+            .route("/graphql", post(graphql))
+            .with_state(me.clone());
+        tokio::spawn(axum::serve(l, app).into_future());
+        me
+    }
+
+    /// Wait until a mutation is called with an input that satisfies `want`.
+    async fn wait_for(&self, name: &str, want: impl Fn(&serde_json::Value) -> bool) -> serde_json::Value {
+        for _ in 0..200 {
+            let calls = self.calls.lock().unwrap().clone();
+            if let Some((_, v)) = calls.iter().find(|(n, v)| n == name && want(&v["input"])) {
+                return v.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("no such {name} call; calls: {:#?}", self.calls.lock().unwrap());
     }
 }
 
@@ -4229,7 +4325,14 @@ async fn a_task_without_a_journal_ends_in_error() {
         .unwrap();
     assert!(started.status.success(), "{}", String::from_utf8_lossy(&started.stderr));
 
-    let rt = runtime(&data, &[], STUB_LOGIN, "http://127.0.0.1:9/api", |_| {}).await;
+    let rt = runtime(
+        &data,
+        &[],
+        STUB_LOGIN,
+        ("http://127.0.0.1:9/api", "http://127.0.0.1:9"),
+        |_| {},
+    )
+    .await;
     let t = rt.task(&task.id.to_string()).unwrap();
     assert_eq!(t.state, RunState::Error);
     assert_eq!(t.runs[0].state, RunState::Error);
@@ -5294,6 +5397,217 @@ async fn one_slack_app_serves_every_factory() {
             c["channel"] == "C_GEN" && c["thread_ts"] == "500.1" && c["markdown_text"] == "hello from other"
         })
         .await;
+    ofrd.stop().await;
+}
+
+const LINEAR_SECRETS: &[(&str, &str)] = &[
+    ("LINEAR_CLIENT_ID", "linear-app"),
+    ("LINEAR_CLIENT_SECRET", "linear-client-123"),
+    ("LINEAR_WEBHOOK_SECRET", "linear-signing-123"),
+];
+
+/// Deliver a Linear webhook with the id `id`, signed with `secret`.
+async fn send_linear(ofrd: &Ofrd, id: &str, mut body: serde_json::Value, secret: &str) -> (u16, serde_json::Value) {
+    use hmac::{KeyInit, Mac};
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    body["organizationId"] = "W1".into();
+    body["webhookTimestamp"] = (now.as_millis() as u64).into();
+    let body = serde_json::to_vec(&body).unwrap();
+    let mut mac = <hmac::Hmac<sha2::Sha256> as KeyInit>::new_from_slice(secret.as_bytes()).unwrap();
+    mac.update(&body);
+    let sig: String = mac.finalize().into_bytes().iter().map(|b| format!("{b:02x}")).collect();
+    let headers = [("linear-signature", sig.as_str()), ("linear-delivery", id)];
+    hook(ofrd, "/hooks/linear", &headers, &body).await
+}
+
+/// The issue `ISS-1` just got the label `Factory`.
+fn labeled() -> serde_json::Value {
+    serde_json::json!({"type": "Issue", "action": "update", "updatedFrom": {"labelIds": []},
+        "data": {"id": "issue-1", "identifier": "ISS-1", "title": "Mute button", "description": "Add one.",
+            "labels": [{"id": "l1", "name": "Factory"}]}})
+}
+
+fn comment(id: &str, user: &str, text: &str) -> serde_json::Value {
+    serde_json::json!({"type": "Comment", "action": "create",
+        "data": {"id": id, "issueId": "issue-1", "userId": user, "body": text}})
+}
+
+fn linear_automation() -> (&'static str, String) {
+    (
+        "automations/linear-issue/automation.md",
+        automation(
+            "triggers:\n  - provider: linear\n    event: issue_labeled\n    filter: {labels: [factory]}",
+            "file: /ofr/event-payload.json\nfinish: review | | look",
+        ),
+    )
+}
+
+/// The Linear integration (ofr's choice where the spec is silent; the event
+/// and its filter are Warp's): a label starts its automation, and the task
+/// works on the issue: it moves to a started status, one comment shows the
+/// stage, a gate is asked and answered in comments, ofr's own comments are
+/// never answers, what is delivered is linked, and once every pull request is
+/// merged the issue is done, not before.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_linear_issue_starts_a_task_and_is_done_when_it_is_merged() {
+    if !docker_available().await {
+        return;
+    }
+    let quick = |c: &mut RuntimeConfig| c.follow_interval = Duration::from_millis(300);
+    let ofrd = Ofrd::start_tuned(DataDir::new(), LINEAR_SECRETS, STUB_LOGIN, quick).await;
+    let f = factory(&[
+        (
+            "factory.yaml",
+            manifest(
+                "codeForges: [stub]
+integrations:
+  - type: linear
+blueprint:
+  worker: foreman
+  start:
+    to: review
+  stages:
+    review:
+      worker: rev
+      prompt: |
+        history
+      gates:
+        approval:
+          prompt: Approve?
+          outputs: \"'yes'\"
+      to: end
+",
+            ),
+        ),
+        ("runners/box.yaml", runner("")),
+        ("workers/foreman/worker.md", worker("workerRole: foreman", "Foreman.")),
+        ("workers/rev/worker.md", worker("description: reviews", "Reviewer.")),
+        linear_automation(),
+    ]);
+    ofrd.client.add_factory(&f.path().to_string_lossy()).await.unwrap();
+    let send = |id, body| send_linear(&ofrd, id, body, "linear-signing-123");
+    let linear = &ofrd.linear;
+
+    assert_eq!(send_linear(&ofrd, "d0", labeled(), "wrong").await.0, 401);
+    let mut other = labeled();
+    other["data"]["labels"][0]["name"] = "Bug".into();
+    let (status, body) = send("d1", other).await;
+    assert_eq!((status, &body["deliveryIds"]), (200, &serde_json::json!([])));
+    // Linear cannot be asked about the issue, so it has to send this again.
+    let down = |is| linear.down.store(is, std::sync::atomic::Ordering::SeqCst);
+    down(true);
+    assert_eq!(send("d2", labeled()).await.0, 503);
+    down(false);
+    let (status, body) = send("d2", labeled()).await;
+    assert_eq!(status, 200, "{body}");
+    let started = started_by(&ofrd, "case", &body["deliveryIds"][0]).await;
+    assert_eq!(started.len(), 1);
+    assert_eq!(send("d2", labeled()).await.1["duplicate"], true);
+    let (_, again) = send("d3", labeled()).await;
+    let d = delivery(&ofrd, &again["deliveryIds"][0]).await;
+    assert!(d.started.is_empty() && d.note.unwrap().contains("already works on this issue"));
+
+    let task = ofrd.client.task(&started[0].task.to_string()).await.unwrap();
+    let id = task.id.to_string();
+    linear
+        .wait_for("reactionCreate", |i| i["issueId"] == "issue-1" && i["emoji"] == "eyes")
+        .await;
+    linear.wait_for("issueUpdate", |i| i["stateId"] == "s-doing").await;
+    let shown = linear.wait_for("commentCreate", |i| i["id"] == id.as_str()).await;
+    assert!(
+        shown["input"]["body"].as_str().unwrap().contains("**review**"),
+        "{shown}"
+    );
+    let asks = |i: &serde_json::Value| i["body"].as_str().is_some_and(|b| b.contains("Approve?"));
+    let gate = linear.wait_for("commentCreate", asks).await;
+    assert!(
+        gate["input"]["body"]
+            .as_str()
+            .unwrap()
+            .contains("in a comment on this issue"),
+        "{gate}"
+    );
+    let seen = until(&ofrd.client, &task, 0, is_question).await;
+    assert!(messages(&seen)[0].contains("seen on Firefox"), "{seen:#?}");
+
+    // What ofr wrote comes back as an event, and answers nothing.
+    let (_, body) = send("d4", comment("c1", "ofr", "yes")).await;
+    assert_eq!(body["deliveryIds"], serde_json::json!([]));
+    let open = pull(20, PullRequestState::Open);
+    let given_up = pull(21, PullRequestState::Closed);
+    let answer = format!(
+        "history\nsay: deliver: {open} | Mute button;deliver: {given_up} | First try;follow: {open};finish: end | opened"
+    );
+    let (_, body) = send("d5", comment("c2", "dana", &answer)).await;
+    let d = delivery(&ofrd, &body["deliveryIds"][0]).await;
+    assert!(d.note.as_deref().unwrap().starts_with("answered approval"), "{d:?}");
+    linear.wait_for("reactionCreate", |i| i["commentId"] == "c2").await;
+    let seen = next_turn(&ofrd.client, &task, 0).await;
+    let link = linear.wait_for("attachmentCreate", |i| i["url"] == open.as_str()).await;
+    assert_eq!(
+        (&link["input"]["issueId"], &link["input"]["title"]),
+        (&"issue-1".into(), &"Mute button".into())
+    );
+    linear.wait_for("commentCreate", |i| i["body"] == "opened").await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(*linear.status.lock().unwrap(), "started", "one is still open");
+
+    pull(20, merged("abc"));
+    next_turn(&ofrd.client, &task, seen.last().unwrap().seq).await;
+    linear.wait_for("issueUpdate", |i| i["stateId"] == "s-done").await;
+
+    // The next comment is the foreman's next message, by hand or not.
+    let (_, body) = send("d6", comment("c3", "dana", "end: thanks")).await;
+    let d = delivery(&ofrd, &body["deliveryIds"][0]).await;
+    assert!(d.note.as_deref().unwrap().starts_with("sent to the foreman"), "{d:?}");
+    let (done, _) = finish(&ofrd.client, &task).await;
+    assert_eq!(done.state, RunState::Succeeded);
+    assert_eq!(done.questions[0].answered_by.as_deref(), Some("linear:dana"));
+    let echoed = |i: &serde_json::Value| i["body"].as_str().is_some_and(|b| b.contains("linear:dana"));
+    assert!(!linear.calls.lock().unwrap().iter().any(|(_, v)| echoed(&v["input"])));
+
+    let view = ofrd.client.linear().await.unwrap();
+    assert_eq!(
+        (view.path.as_str(), &view.listeners[0].labels),
+        ("/hooks/linear", &vec!["factory".to_string()])
+    );
+    assert!(view.secrets.iter().all(|s| s.set) && view.last_event_at.is_some());
+    ofrd.stop().await;
+}
+
+/// The issue's repository is the task's, as one named at launch. A factory
+/// with a Linear trigger is added where Linear is not set up.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_linear_issue_names_its_repository() {
+    if !docker_available().await {
+        return;
+    }
+    let files = [
+        (
+            "factory.yaml",
+            manifest("codeForges: [github]\nintegrations:\n  - type: linear\n"),
+        ),
+        ("runners/box.yaml", runner("")),
+        ("workers/foreman/worker.md", worker("workerRole: foreman", "Foreman.")),
+        linear_automation(),
+    ];
+    let f = factory(&files);
+    let without = Ofrd::start(&[]).await;
+    without.client.add_factory(&f.path().to_string_lossy()).await.unwrap();
+    assert_eq!(send_linear(&without, "d1", labeled(), "x").await.0, 401);
+    let refusal = without.client.linear().await.unwrap().last_refusal.unwrap();
+    assert!(refusal.reason.contains("LINEAR_WEBHOOK_SECRET"), "{refusal:?}");
+    without.stop().await;
+
+    let ofrd = Ofrd::start(LINEAR_SECRETS).await;
+    ofrd.client.add_factory(&f.path().to_string_lossy()).await.unwrap();
+    let (_, body) = send_linear(&ofrd, "d1", labeled(), "linear-signing-123").await;
+    let started = started_by(&ofrd, "case", &body["deliveryIds"][0]).await;
+    let task = ofrd.client.task(&started[0].task.to_string()).await.unwrap();
+    let repos: Vec<String> = task.repos.iter().map(|r| r.to_string()).collect();
+    assert_eq!(repos, ["github:acme/app"]);
     ofrd.stop().await;
 }
 
@@ -6761,8 +7075,8 @@ async fn a_merge_reaches_the_task_once() {
         ("workers/foreman/worker.md", worker("workerRole: foreman", "Foreman.")),
     ]);
     let (one, two, three) = (
-        pull(1, PullRequestState::Unmerged),
-        pull(2, PullRequestState::Unmerged),
+        pull(1, PullRequestState::Open),
+        pull(2, PullRequestState::Open),
         pull(3, merged("ccc")),
     );
     let task = submit(
@@ -6819,7 +7133,7 @@ async fn a_merge_reaches_the_task_once() {
     let c = &ofrd.client;
 
     // One closed without merging changes nothing.
-    let four = pull(4, PullRequestState::Unmerged);
+    let four = pull(4, PullRequestState::Open);
     c.send_message(&id, &say(&format!("follow: {four}\nhistory")))
         .await
         .unwrap();
@@ -6849,7 +7163,7 @@ async fn a_merge_during_a_stage_waits_for_the_foreman() {
     let yaml = f.path().join("factory.yaml");
     let text = std::fs::read_to_string(&yaml).unwrap();
     std::fs::write(&yaml, format!("{text}codeForges: [stub]\n")).unwrap();
-    let url = pull(10, PullRequestState::Unmerged);
+    let url = pull(10, PullRequestState::Open);
     let task = submit_to(
         c,
         f.path(),

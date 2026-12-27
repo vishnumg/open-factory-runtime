@@ -529,6 +529,11 @@ impl Client {
         self.call(Method::GET, "/v1/slack", None).await
     }
 
+    /// `GET /v1/linear`: the Linear app every factory shares.
+    pub async fn linear(&self) -> Result<ofr_types::LinearView> {
+        self.call(Method::GET, "/v1/linear", None).await
+    }
+
     pub async fn sandboxes(&self) -> Result<Vec<ofr_types::SandboxView>> {
         self.call(Method::GET, "/v1/sandboxes", None).await
     }

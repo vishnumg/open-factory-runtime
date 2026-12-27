@@ -282,12 +282,32 @@ ofr follows Warp's Slack integration where the spec is silent:
 
 See [Slack](slack.md) for configuration and matching rules.
 
+## Linear
+
+The spec leaves Linear's events to the runtime (§5.4) too. ofr has one of Warp's,
+`issue_labeled`, with its `labels`, `team_ids`, `project_ids`, `teams` and
+`projects` filters. Its other events and filters are refused. Ofr's choices:
+
+- One Linear app serves every factory, as with Slack, at `/hooks/linear`. `linear`
+  is one more signature scheme: `Linear-Signature` over the body, whose
+  `webhookTimestamp` must be within five minutes.
+- `teams` and `projects` are compared with the names in the event, not looked up.
+- A comment by a person on the issue goes to the task that works on it. In Warp a
+  comment needs an automation or an agent session of its own.
+- One task of a factory works on an issue at a time.
+- Warp moves an issue to a started status and leaves the rest to a person. ofr
+  also moves it to a completed one once the task's pull requests are merged.
+- The issue's repository, from its Linear project or its text, is added as one
+  requested at launch (§5.1).
+
+See [Linear](linear.md).
+
 ## Conversations with the foreman
 
 The spec has no follow-ups; Warp's follow-ups continue the same conversation.
 
 - A task is a conversation when the foreman runs it and a person can reply: started
-  by hand, or by an automation in a chat thread. After each of the foreman's turns,
+  by hand, or by an automation in a chat thread or on an issue. After each of the foreman's turns,
   or after its blueprint reaches `end`, the root run is `BLOCKED` on a question of
   kind `reply` whose prompt is the foreman's message.
 - `POST /v1/tasks/{id}/messages {text, by}` answers it and is the next turn in the

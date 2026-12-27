@@ -51,7 +51,7 @@ listener that serves only `POST /hooks/...` and the public OIDC documents under
 
 - Every delivery is authenticated before its body is read: a bearer token or URL
   token compared in constant time, or an HMAC-SHA256 signature (`github`;
-  `standard-webhooks` and `slack`, whose timestamps must be within five minutes).
+  `standard-webhooks`, `slack` and `linear`, whose timestamps must be within five minutes).
 - Secrets come from the secrets adapter and never appear in delivery records.
 - Unknown and disabled webhooks answer 404, so the listener does not reveal which
   webhooks exist. Bodies over 256 KB are refused.
@@ -168,7 +168,7 @@ it was given to any host it can reach. See [Network policy](docs/network-policy.
 ## Gate answers
 
 Gates and questions are answered through the `/v1` API and, for a task started in
-a Slack thread, by a reply in that thread.
+a Slack thread or from a Linear issue, by a reply there.
 
 - The `by` recorded with an answer is the name the caller gives (`ofr answer --by`,
   else `$USER`). It is a label, not authentication, since anyone who can use the
@@ -190,8 +190,21 @@ a Slack thread, by a reply in that thread.
   recorded. Keep factories with consequential gates in channels whose members you
   trust, until per-factory approvers are available.
 
+## Linear
+
+- One Linear app serves every factory. Its events are verified with `ofrd`'s
+  `LINEAR_WEBHOOK_SECRET` before anything reads them.
+- `LINEAR_CLIENT_ID` and `LINEAR_CLIENT_SECRET` are `ofrd`'s own secrets, used only
+  by `ofrd`, to write on the issue a task started from and to read its comments and
+  its project's links. The app may read and write in every public team. They are
+  never given to a run unless a factory also declares them.
+- Anyone in the workspace who can label an issue can start a task, on any GitHub
+  repository the factory's token can reach, and anyone who can comment on the issue
+  can answer its gates. Comments by apps and those synced from other tools are never
+  answers.
+
 ## Untrusted input
 
-Prompts, webhook and integration payloads, and gate answers from Slack are
+Prompts, webhook and integration payloads, and gate answers from Slack and Linear are
 untrusted text. ofr passes them to the agent as data and never interprets them as
 commands.

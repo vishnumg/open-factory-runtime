@@ -30,6 +30,7 @@ async-trait.workspace = true
 ofr-ofs.workspace = true
 axum.workspace = true
 base64.workspace = true
+ofr-integration-linear.workspace = true
 ofr-integration-slack.workspace = true
 futures.workspace = true
 ofr-client.workspace = true

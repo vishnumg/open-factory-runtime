@@ -417,7 +417,9 @@ pub(crate) struct Inner {
     /// app serves every factory, so a thread belongs to tasks of any factory.
     pub threads: Mutex<HashMap<(String, String), Vec<TaskId>>>,
     /// What ofrd has heard from the Slack app since it started.
-    pub(crate) slack_seen: Mutex<crate::automations::SlackSeen>,
+    pub(crate) slack_seen: Mutex<crate::automations::AppSeen>,
+    /// And from Linear.
+    pub(crate) linear_seen: Mutex<crate::automations::AppSeen>,
     pub(crate) tasks: Mutex<HashMap<TaskId, Arc<TaskCtx>>>,
     /// Serializes record-then-broadcast so sequence order is broadcast order.
     activity_lock: Mutex<()>,
@@ -592,6 +594,7 @@ impl Runtime {
             ingress_lock: tokio::sync::Mutex::new(()),
             threads: Mutex::new(HashMap::new()),
             slack_seen: Mutex::default(),
+            linear_seen: Mutex::default(),
             tasks: Mutex::new(HashMap::new()),
             activity_lock: Mutex::new(()),
             bus,
@@ -1570,11 +1573,20 @@ fn new_ctx(
     conversation: bool,
 ) -> Arc<TaskCtx> {
     let outbox = thread.and_then(|t| {
+        let forges = factory.factory.manifest().code_forges.iter();
+        let delivered = crate::follow::Delivered {
+            task: id,
+            factory: factory.view.name.clone(),
+            projects: projects.clone(),
+            forges: forges
+                .filter_map(|name| inner.adapters.forges.get(&name.to_ascii_lowercase()).cloned())
+                .collect(),
+        };
         crate::conversation::Outbox::open(
             &inner.adapters.integrations,
             inner.secrets.clone(),
             inner.adapters.store.clone(),
-            id,
+            delivered,
             t,
         )
     });

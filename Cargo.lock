@@ -1590,6 +1590,7 @@ dependencies = [
  "ofr-harness-kit",
  "ofr-harness-pi",
  "ofr-harness-uhp",
+ "ofr-integration-linear",
  "ofr-integration-slack",
  "ofr-ofs",
  "ofr-runner-docker",
@@ -1759,6 +1760,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "ofr-integration-linear"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum",
+ "ofr-core",
+ "reqwest",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "ofr-integration-slack"
 version = "0.1.0"
 dependencies = [
@@ -1875,6 +1889,7 @@ dependencies = [
  "ofr-harness-kit",
  "ofr-harness-pi",
  "ofr-harness-uhp",
+ "ofr-integration-linear",
  "ofr-integration-slack",
  "ofr-ofs",
  "ofr-runner-docker",

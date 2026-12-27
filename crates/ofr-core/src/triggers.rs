@@ -3,8 +3,8 @@
 //!
 //! The spec leaves provider and event names and filter keys to the runtime
 //! (§5.4 "Specific provider/event names and filter keys are runtime-defined").
-//! ofr's sources are `schedule`, `webhook`, `github` and the `slack`
-//! integration. Names, keys and matchers follow Warp's catalog, where the spec
+//! ofr's sources are `schedule`, `webhook`, `github`, and the `slack` and
+//! `linear` integrations. Names, keys and matchers follow Warp's catalog, where the spec
 //! is silent.
 
 use std::collections::BTreeMap;
@@ -28,14 +28,24 @@ pub const GITHUB_WEBHOOK_SECRET: &str = "GITHUB_WEBHOOK_SECRET";
 pub const SLACK_SIGNING_SECRET: &str = "SLACK_SIGNING_SECRET";
 pub const SLACK_BOT_TOKEN: &str = "SLACK_BOT_TOKEN";
 
-/// The secret holding an integration's credential for posting and lookups.
-pub fn token_secret(integration: &str) -> Option<&'static str> {
-    (integration == "slack").then_some(SLACK_BOT_TOKEN)
+/// The signing secret of Linear's webhook, and the client credentials of the
+/// Linear app ofr writes as (ofr's choice). ofrd's own secrets, as Slack's are.
+pub const LINEAR_WEBHOOK_SECRET: &str = "LINEAR_WEBHOOK_SECRET";
+pub const LINEAR_CLIENT_ID: &str = "LINEAR_CLIENT_ID";
+pub const LINEAR_CLIENT_SECRET: &str = "LINEAR_CLIENT_SECRET";
+
+/// The secrets an integration's credential for posting and lookups comes from.
+pub fn token_secrets(integration: &str) -> &'static [&'static str] {
+    match integration {
+        "slack" => &[SLACK_BOT_TOKEN],
+        "linear" => &[LINEAR_CLIENT_ID, LINEAR_CLIENT_SECRET],
+        _ => &[],
+    }
 }
 
 /// Providers that are integrations (`integrations[].type`), which a factory
 /// attaches before its triggers can name them (Warp's rule).
-const INTEGRATIONS: &[&str] = &["slack"];
+const INTEGRATIONS: &[&str] = &["linear", "slack"];
 
 /// How a filter key's value is written.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -113,6 +123,12 @@ const fn alias(name: &'static str, of: &'static str, lookup: Lookup) -> Key {
 const CHANNELS: Key = alias("channels", "channel_ids", Lookup::Channel);
 const USERS: Key = alias("users", "user_ids", Lookup::User);
 const ITEM_USERS: Key = alias("itemUsers", "item_user_ids", Lookup::User);
+// Linear's payloads carry names next to ids, so names need no looking up, and
+// a factory loads where Linear is not set up.
+const TEAM_IDS: Key = list("team_ids", false);
+const TEAMS: Key = list("teams", true);
+const PROJECT_IDS: Key = list("project_ids", false);
+const PROJECTS: Key = list("projects", true);
 const SLACK_MESSAGE: &[&Key] = &[&CHANNEL_IDS, &USER_IDS, &KEYWORDS, &CHANNELS, &USERS];
 
 const PAYLOAD: Key = Key {
@@ -173,6 +189,13 @@ const CATALOG: &[Provider] = &[
                 keys: &[&REPOS, &BRANCHES, &CONCLUSIONS, &WORKFLOWS, &AUTHORS, &SKIP_BOTS],
             },
         ],
+    },
+    Provider {
+        name: "linear",
+        events: &[EventDef {
+            name: "issue_labeled",
+            keys: &[&LABELS, &TEAM_IDS, &TEAMS, &PROJECT_IDS, &PROJECTS],
+        }],
     },
     Provider {
         name: "schedule",
@@ -936,6 +959,109 @@ pub fn with_ids(t: &ofr_ofs::model::Trigger, id: impl Fn(Lookup, &str) -> Option
     t
 }
 
+/// What a Linear webhook delivery carries.
+#[derive(Debug, Clone, PartialEq)]
+pub enum LinearEvent {
+    /// An issue got a label, also when it was created with one.
+    Labeled(Box<Event>),
+    /// A new comment on an issue by a user, who may be an app.
+    Comment(ThreadRef, Reply),
+}
+
+/// Marks a comment's id where a message can be an issue or a comment.
+pub const LINEAR_COMMENT: &str = "comment:";
+
+/// Maps a Linear webhook delivery onto ofr's events. `None` for everything else.
+pub fn linear_event(payload: &Value) -> Option<LinearEvent> {
+    let data = &payload["data"];
+    let s = |v: &Value| v.as_str().map(String::from);
+    let thread = |issue: String, message: String| ThreadRef {
+        integration: "linear".into(),
+        channel: s(&payload["organizationId"]).unwrap_or_default(),
+        thread: issue,
+        message,
+    };
+    match (payload["type"].as_str()?, payload["action"].as_str()?) {
+        ("Comment", "create") => {
+            // Comments synced from elsewhere, and those of integrations, have
+            // no user: nobody in the workspace vouches for them.
+            let user = s(&data["userId"])?;
+            let message = format!("{LINEAR_COMMENT}{}", data["id"].as_str()?);
+            let reply = Reply {
+                user,
+                text: s(&data["body"]).unwrap_or_default(),
+                message: message.clone(),
+            };
+            Some(LinearEvent::Comment(thread(s(&data["issueId"])?, message), reply))
+        }
+        ("Issue", action @ ("create" | "update")) => {
+            let before = payload["updatedFrom"]["labelIds"].as_array();
+            if action == "update" && before.is_none() {
+                return None;
+            }
+            let new: Vec<Value> = data["labels"]
+                .as_array()?
+                .iter()
+                .filter(|l| !before.is_some_and(|b| b.contains(&l["id"])))
+                .map(|l| l["name"].clone())
+                .collect();
+            if new.is_empty() {
+                return None;
+            }
+            let id = s(&data["id"])?;
+            let mut attrs = BTreeMap::from([("labels".to_string(), Value::Array(new))]);
+            for (key, v) in [
+                ("team_ids", &data["teamId"]),
+                ("teams", &data["team"]["name"]),
+                ("project_ids", &data["projectId"]),
+                ("projects", &data["project"]["name"]),
+            ] {
+                if v.is_string() {
+                    attrs.insert(key.into(), v.clone());
+                }
+            }
+            Some(LinearEvent::Labeled(Box::new(Event {
+                provider: "linear".into(),
+                event: "issue_labeled".into(),
+                webhook: None,
+                attrs,
+                bot: false,
+                payload: payload.clone(),
+                thread: Some(thread(id.clone(), id)),
+            })))
+        }
+        _ => None,
+    }
+}
+
+/// The GitHub repository an issue is about, as `owner/name`: the one its
+/// project links to, or with several, the one of them that its text names;
+/// without any, the first one its text links to.
+pub fn issue_repo(project_links: &[String], text: &str) -> Option<String> {
+    let linked: Vec<String> = project_links.iter().flat_map(|l| github_repos(l)).collect();
+    let named = github_repos(text);
+    let is_named = |r: &&String| named.iter().any(|n| n.eq_ignore_ascii_case(r));
+    let chosen = linked.iter().find(is_named).or(linked.first());
+    chosen.or(named.first()).cloned()
+}
+
+/// The repositories in a text's github.com links.
+fn github_repos(text: &str) -> Vec<String> {
+    const NOT_OWNERS: &[&str] = &["orgs", "users", "settings", "apps", "marketplace", "topics", "search"];
+    let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.');
+    let links = text.split("https://github.com/").skip(1);
+    links
+        .filter_map(|rest| {
+            let (owner, rest) = rest.split_once('/')?;
+            let name = &rest[..rest.find(|c| !plain(c)).unwrap_or(rest.len())];
+            let name = name.trim_end_matches('.');
+            let name = name.strip_suffix(".git").unwrap_or(name);
+            let is_repo = !owner.is_empty() && owner.chars().all(plain) && !name.is_empty();
+            (is_repo && !NOT_OWNERS.contains(&owner)).then(|| format!("{owner}/{name}"))
+        })
+        .collect()
+}
+
 /// A Slack message's visible text: its `text`, and the text in its blocks
 /// and attachments (Warp's rule for `keywords`).
 pub fn slack_text(m: &Value) -> String {
@@ -1143,6 +1269,77 @@ mod tests {
             "a name not looked up never matches"
         );
         assert_eq!(slack_claim(&trigger("github", "push", json!({}))), None);
+    }
+
+    #[test]
+    fn linear_labels_and_comments() {
+        let issue = |action: &str, from: Value| {
+            json!({"type": "Issue", "action": action, "organizationId": "w", "updatedFrom": from,
+                "data": {"id": "i", "teamId": "t", "team": {"name": "Apps"}, "labels": [
+                    {"id": "1", "name": "Bug"}, {"id": "2", "name": "Factory"}]}})
+        };
+        let starts = |payload: Value, filter: Value| match linear_event(&payload) {
+            Some(LinearEvent::Labeled(ev)) => matches(&trigger("linear", "issue_labeled", filter), &ev),
+            other => panic!("{other:?}"),
+        };
+        let added = json!({"labelIds": ["1"]});
+        assert!(starts(issue("update", added.clone()), json!({"labels": ["factory"]})));
+        assert!(
+            !starts(issue("update", added.clone()), json!({"labels": ["bug"]})),
+            "it was there before"
+        );
+        assert!(starts(
+            issue("create", Value::Null),
+            json!({"labels": ["bug"], "teams": ["apps"]})
+        ));
+        assert!(
+            !starts(issue("update", added), json!({"projects": ["Shop"]})),
+            "it is in no project"
+        );
+        let nothing = [
+            issue("update", json!({"title": "old"})),
+            issue("update", json!({"labelIds": ["1", "2", "3"]})),
+            issue("remove", Value::Null),
+        ];
+        for payload in nothing {
+            assert_eq!(linear_event(&payload), None, "{payload}");
+        }
+
+        let comment = |user: Value| {
+            json!({"type": "Comment", "action": "create", "organizationId": "w",
+                "data": {"id": "c", "issueId": "i", "userId": user, "body": "yes"}})
+        };
+        let Some(LinearEvent::Comment(thread, reply)) = linear_event(&comment(json!("u"))) else {
+            panic!("a comment")
+        };
+        assert_eq!((thread.channel.as_str(), thread.thread.as_str()), ("w", "i"));
+        assert_eq!((reply.user.as_str(), reply.message.as_str()), ("u", "comment:c"));
+        assert_eq!(linear_event(&comment(Value::Null)), None, "an integration's");
+    }
+
+    #[test]
+    fn an_issue_is_about_one_repository() {
+        let links = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let (app, web) = ("https://github.com/acme/app", "https://github.com/acme/web.git");
+        for (project, text, repo) in [
+            (vec![], "", None),
+            (vec![], "See https://github.com/acme/app/issues/3.", Some("acme/app")),
+            (
+                vec![],
+                "[it](https://github.com/acme/app), https://github.com/x/y",
+                Some("acme/app"),
+            ),
+            (vec![], "https://github.com/acme and https://github.com/orgs/acme", None),
+            (vec![app], "like https://github.com/other/thing", Some("acme/app")),
+            (vec!["https://figma.com/x", app, web], "", Some("acme/app")),
+            (vec![app, web], "in https://github.com/Acme/Web", Some("acme/web")),
+        ] {
+            assert_eq!(
+                issue_repo(&links(&project), text).as_deref(),
+                repo,
+                "{project:?} {text}"
+            );
+        }
     }
 
     fn trigger(provider: &str, event: &str, filter: Value) -> Trigger {

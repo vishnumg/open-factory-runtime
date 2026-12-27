@@ -17,9 +17,10 @@ use std::sync::Arc;
 
 use ofr_types::{ActivityKind, QuestionKind, SendMessage, TaskId};
 
-use crate::adapters::{Forge, PullRequestState};
+use crate::adapters::{Forge, PullRequestState, Store};
 use crate::control::RunControl;
 use crate::runtime::{Inner, TaskCtx, emit};
+use crate::secrets::{ReadFor, SecretValues};
 
 /// The factory's code forge a pull request URL is on, with its name and the
 /// URL in the form the forge gives it.
@@ -140,6 +141,50 @@ async fn check(inner: &Arc<Inner>, ctx: &Arc<TaskCtx>, url: &str, seen: &mut Las
     }
     seen.tag = check.tag;
     Ok(())
+}
+
+/// What it takes to ask whether the pull requests a task delivered are merged,
+/// also after the task has ended.
+pub(crate) struct Delivered {
+    pub task: TaskId,
+    pub factory: String,
+    pub projects: Vec<String>,
+    /// The factory's code forges.
+    pub forges: Vec<Arc<dyn Forge>>,
+}
+
+impl Delivered {
+    /// Whether at least one was merged and none is still open. One closed
+    /// without merging was given up, often for another.
+    pub async fn all_merged(&self, store: &dyn Store, secrets: &SecretValues) -> anyhow::Result<bool> {
+        let task = store.task(self.task)?;
+        let mut urls: Vec<_> = task
+            .iter()
+            .flat_map(|t| &t.deliverables)
+            .filter_map(|d| d.url.as_deref())
+            .filter_map(|url| self.forges.iter().find_map(|f| Some((f, f.pull_request(url)?))))
+            .collect();
+        urls.sort_by(|a, b| a.1.cmp(&b.1));
+        urls.dedup_by(|a, b| a.1 == b.1);
+        let read = ReadFor {
+            factory: &self.factory,
+            projects: &self.projects,
+        };
+        let mut merged = false;
+        for (forge, url) in urls {
+            let token = match forge.token_secret() {
+                Some(name) => secrets.get(read, name).await?,
+                None => None,
+            };
+            let check = forge.check_pull_request(&url, token.as_deref(), None).await?;
+            match check.map(|c| c.state) {
+                Some(PullRequestState::Merged { .. }) => merged = true,
+                Some(PullRequestState::Closed) => {}
+                Some(PullRequestState::Open) | None => return Ok(false),
+            }
+        }
+        Ok(merged)
+    }
 }
 
 /// Queue the message for the foreman and forget the follow, in one write. A

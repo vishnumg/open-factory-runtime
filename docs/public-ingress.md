@@ -1,6 +1,6 @@
 # Exposing the ingress
 
-Slack, GitHub and most webhook senders push events: their servers send an HTTPS
+Slack, Linear, GitHub and most webhook senders push events: their servers send an HTTPS
 request to a URL you register. That URL must be reachable from the public
 internet. `ofrd`'s ingress listener (`ingress_listen`) usually binds to
 `127.0.0.1`, so on a laptop behind a router nothing outside can reach it.
@@ -27,7 +27,7 @@ ingress_url = "https://<public address>"   # from the tunnel or your domain
 
 Restart `ofrd` after changing it. Senders then use
 `<ingress_url>/hooks/<factory>/...`; see [Automations](automations.md#receiving-deliveries)
-and [Slack](slack.md).
+[Slack](slack.md) and [Linear](linear.md).
 
 ## Quick setup
 
@@ -59,7 +59,7 @@ tunnel running while you want events to arrive.
 
 Prefer an address that stays the same. With a quick tunnel, every restart changes
 the address, so you must update `ingress_url`, restart `ofrd`, and change the URL
-registered in Slack and GitHub each time.
+registered in Slack, Linear and GitHub each time.
 
 ## Security
 

@@ -150,8 +150,10 @@ impl Forge for GitHub {
                 branch: text(&body["base"]["ref"]).context("GitHub's answer has no base branch")?,
                 commit: text(&body["merge_commit_sha"]).context("GitHub's answer has no merge commit")?,
             }
+        } else if body["state"].as_str() == Some("closed") {
+            PullRequestState::Closed
         } else {
-            PullRequestState::Unmerged
+            PullRequestState::Open
         };
         Ok(Some(PullRequestCheck { state, tag }))
     }
@@ -251,11 +253,11 @@ mod tests {
         let url = |n: u64| format!("https://github.com/acme/app/pull/{n}");
         let token = Some("ghp_secret");
         let open = f.check_pull_request(&url(1), token, None).await.unwrap().unwrap();
-        assert_eq!(open.state, PullRequestState::Unmerged);
+        assert_eq!(open.state, PullRequestState::Open);
         let again = f.check_pull_request(&url(1), token, open.tag.as_deref()).await.unwrap();
         assert_eq!(again, None, "unchanged");
         let closed = f.check_pull_request(&url(2), token, None).await.unwrap().unwrap();
-        assert_eq!(closed.state, PullRequestState::Unmerged);
+        assert_eq!(closed.state, PullRequestState::Closed);
         let merged = f.check_pull_request(&url(3), token, None).await.unwrap().unwrap();
         assert_eq!(
             merged.state,

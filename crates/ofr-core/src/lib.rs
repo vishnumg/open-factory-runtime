@@ -57,9 +57,10 @@ mod tries;
 pub mod triggers;
 
 pub use adapters::*;
-pub use automations::{IngressRequest, IngressResponse, SLACK_PATH, Source, ingress_path};
+pub use automations::{IngressRequest, IngressResponse, LINEAR_PATH, SLACK_PATH, Source, ingress_path};
 pub use control::CONTROL_SERVER_NAME;
 pub use egress::{Egress, EgressPolicy};
 pub use ofr_types::SecretSource;
 pub use runtime::{Adapters, EVENT_PAYLOAD, Runtime, RuntimeConfig, RuntimeError};
 pub use telemetry::TelemetryConfig;
+pub use triggers::LINEAR_COMMENT;

@@ -1,5 +1,5 @@
 //! Talking back in the conversation a task started in, such as a Slack
-//! thread (ofr's choice, after Warp: the factory acknowledges, asks and
+//! thread or a Linear issue (ofr's choice, after Warp: the factory acknowledges, asks and
 //! reports "in the originating thread").
 //!
 //! A task whose trigger carries a thread gets an outbox. Its activity becomes
@@ -8,16 +8,18 @@
 //! Replies in the thread answer its open questions through the same path as
 //! `ofr answer`. In a conversation with the foreman, its messages are posted
 //! and every other reply is your next message, as with `ofr say`. Tasks
-//! started anywhere else post nothing.
+//! started anywhere else post nothing. On an issue, ofr also shows the stage
+//! it is at, links what it delivers, and moves the issue.
 
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use ofr_types::{ActivityKind, Answer, LimitOn, QuestionKind, RunState, SendMessage, TaskId, ThreadRef};
 use tokio::sync::mpsc;
 
-use crate::adapters::{Integration, Store};
+use crate::adapters::{Integration, IssueStatus, Store};
+use crate::follow::Delivered;
 use crate::runtime::Runtime;
 use crate::secrets::{ReadFor, SecretValues};
 use crate::triggers::{self, Reply};
@@ -34,11 +36,30 @@ enum Out {
     },
     /// The task succeeded: post its root run's result.
     Result,
+    /// How far it is, on an issue.
+    Progress(String),
+    /// Something delivered as a link.
+    Link {
+        url: String,
+        title: String,
+    },
+    /// It works on the issue.
+    Started,
+    /// Its work is done for now: the issue is too, if its pull requests are merged.
+    Settled,
 }
 
-/// How to answer whether to try again, in a thread.
-const RETRY_HOW: &str = "_Reply `retry` in this thread to go on where it stopped, or `stop` to end the task._";
-const LIMIT_HOW: &str = "_Reply `raise 20` in this thread to set a limit of $20 and go on, or `stop`._";
+/// The credential to call an integration with, from ofrd's secrets.
+pub(crate) async fn token(secrets: &SecretValues, integration: &dyn Integration, kind: &str) -> Result<String, String> {
+    let mut values = vec![];
+    for name in triggers::token_secrets(kind) {
+        match secrets.get_or_none(ReadFor::ofrd(), name).await {
+            Some(value) => values.push(value),
+            None => return Err(format!("ofrd has no value for the secret `{name}`")),
+        }
+    }
+    integration.token(&values).await.map_err(|e| format!("{e:#}"))
+}
 
 /// A task's way to its thread.
 pub(crate) struct Outbox {
@@ -47,6 +68,10 @@ pub(crate) struct Outbox {
     /// A person ended the conversation, so the result, already posted as the
     /// foreman's last message, is not posted again.
     ended_by_person: AtomicBool,
+    /// Where a person replies, such as "in this thread".
+    reply: &'static str,
+    /// The stages the task went through since ofrd started.
+    stages: Mutex<Vec<String>>,
 }
 
 impl Outbox {
@@ -56,18 +81,22 @@ impl Outbox {
         integrations: &HashMap<String, Arc<dyn Integration>>,
         secrets: Arc<SecretValues>,
         store: Arc<dyn Store>,
-        task: TaskId,
+        delivered: Delivered,
         thread: ThreadRef,
     ) -> Option<Self> {
+        let task = delivered.task;
         let integration = integrations.get(&thread.integration)?.clone();
-        let secret = triggers::token_secret(&thread.integration)?;
+        let reply = integration.where_to_reply();
         let (tx, mut rx) = mpsc::unbounded_channel::<Out>();
         let at = thread.clone();
         tokio::spawn(async move {
             while let Some(out) = rx.recv().await {
-                let Some(token) = secrets.get_or_none(ReadFor::ofrd(), secret).await else {
-                    tracing::warn!(task = %task, secret, "cannot post to the task's thread: the secret has no value");
-                    continue;
+                let token = match token(&secrets, integration.as_ref(), &at.integration).await {
+                    Ok(token) => token,
+                    Err(why) => {
+                        tracing::warn!(task = %task, why, "cannot post to the task's thread");
+                        continue;
+                    }
                 };
                 let done = match &out {
                     Out::Post(text) => integration.post(&token, &at.channel, &at.thread, text).await,
@@ -83,6 +112,21 @@ impl Outbox {
                         integration.post(&token, &at.channel, &at.thread, &text).await
                     }
                     Out::React { message, emoji } => integration.react(&token, &at.channel, message, emoji).await,
+                    Out::Progress(text) => integration.progress(&token, &at.thread, &task.to_string(), text).await,
+                    Out::Link { url, title } => match integration.attach(&token, &at.thread, url, title).await {
+                        Ok(true) => Ok(()),
+                        Ok(false) => {
+                            let text = format!("**Delivered**: {title}\n{url}");
+                            integration.post(&token, &at.channel, &at.thread, &text).await
+                        }
+                        Err(e) => Err(e),
+                    },
+                    Out::Started => integration.set_status(&token, &at.thread, IssueStatus::Started).await,
+                    Out::Settled => match delivered.all_merged(store.as_ref(), &secrets).await {
+                        Ok(true) => integration.set_status(&token, &at.thread, IssueStatus::Done).await,
+                        Ok(false) => Ok(()),
+                        Err(e) => Err(e),
+                    },
                 };
                 if let Err(e) = done {
                     tracing::warn!(task = %task, error = %format!("{e:#}"), "could not post to the task's thread");
@@ -93,6 +137,8 @@ impl Outbox {
             thread,
             tx,
             ended_by_person: AtomicBool::new(false),
+            reply,
+            stages: Default::default(),
         })
     }
 
@@ -111,10 +157,43 @@ impl Outbox {
         });
     }
 
+    /// Whether an answer or message came from here, so it is not repeated.
+    fn is_from_here(&self, by: Option<&str>) -> bool {
+        let name = by.and_then(|b| b.split_once(':')).map(|(from, _)| from);
+        name == Some(self.thread.integration.as_str())
+    }
+
+    /// How to answer whether to try again.
+    fn retry_how(&self) -> String {
+        let reply = self.reply;
+        format!("_Reply `retry` {reply} to go on where it stopped, or `stop` to end the task._")
+    }
+
+    fn limit_how(&self) -> String {
+        let reply = self.reply;
+        format!("_Reply `raise 20` {reply} to set a limit of $20 and go on, or `stop`._")
+    }
+
+    /// Only an issue has a status and shows progress.
+    fn on_an_issue(&self, out: Out) {
+        if self.thread.integration == "linear" {
+            self.send(out);
+        }
+    }
+
     /// Turn one item of the task's activity into what the thread sees.
     pub fn on(&self, kind: &ActivityKind) {
         match kind {
-            ActivityKind::TaskSubmitted { .. } => self.react(&self.thread.message.clone(), "eyes"),
+            ActivityKind::TaskSubmitted { .. } => {
+                self.react(&self.thread.message, "eyes");
+                self.on_an_issue(Out::Started);
+            }
+            ActivityKind::StageStarted { stage, .. } => {
+                let mut stages = self.stages.lock().unwrap();
+                let before: String = stages.iter().map(|s| format!("{s} → ")).collect();
+                stages.push(stage.clone());
+                self.on_an_issue(Out::Progress(format!("**Progress:** {before}**{stage}**")));
+            }
             ActivityKind::GateOpened {
                 stage,
                 gate,
@@ -127,12 +206,13 @@ impl Outbox {
                 if let Some(n) = note {
                     text.push_str(&format!("\n{n}"));
                 }
-                text.push_str("\n_Reply in this thread to answer._");
+                text.push_str(&format!("\n_Reply {} to answer._", self.reply));
                 self.post(text);
             }
             ActivityKind::DecisionAsked { stage, prompt, .. } => {
                 self.post(format!(
-                    "**Question** (stage `{stage}`): {prompt}\n_Reply in this thread to answer._"
+                    "**Question** (stage `{stage}`): {prompt}\n_Reply {} to answer._",
+                    self.reply
                 ));
             }
             ActivityKind::RetryAsked { stage, reason, .. } => {
@@ -140,23 +220,31 @@ impl Outbox {
                     "" => String::new(),
                     s => format!(" (stage `{s}`)"),
                 };
-                self.post(format!("**The work was cut off**{at}: {reason}\n{RETRY_HOW}"));
+                self.post(format!("**The work was cut off**{at}: {reason}\n{}", self.retry_how()));
             }
-            ActivityKind::Delivered { deliverable: d } => {
-                let what = match (&d.url, &d.file) {
-                    (Some(url), _) => url.clone(),
-                    (_, Some(f)) => format!("`{}`, kept with the task in ofr", f.name),
-                    _ => String::new(),
-                };
-                self.post(format!("**Delivered**: {}\n{what}", d.title));
-            }
+            ActivityKind::Delivered { deliverable: d } => match (&d.url, &d.file) {
+                (Some(url), _) => {
+                    self.send(Out::Link {
+                        url: url.clone(),
+                        title: d.title.clone(),
+                    });
+                    // A correction to finished work takes the issue up again.
+                    self.on_an_issue(Out::Started);
+                }
+                (_, Some(f)) => self.post(format!(
+                    "**Delivered**: {}\n`{}`, kept with the task in ofr",
+                    d.title, f.name
+                )),
+                _ => {}
+            },
             ActivityKind::LimitReached { reason, limit, .. } => {
                 let whose = match limit.on {
                     LimitOn::Task | LimitOn::Round => "",
                     LimitOn::Month => " The new limit stays for the next months.",
                 };
                 self.post(format!(
-                    "**A spending limit is reached**: {reason}.{whose}\n{LIMIT_HOW}"
+                    "**A spending limit is reached**: {reason}.{whose}\n{}",
+                    self.limit_how()
                 ));
             }
             ActivityKind::Answered {
@@ -165,7 +253,7 @@ impl Outbox {
                 answer,
                 by,
                 ..
-            } if !by.as_deref().is_some_and(|b| b.starts_with("slack:")) => {
+            } if !self.is_from_here(by.as_deref()) => {
                 let what = match gate {
                     Some(g) => format!("Gate `{g}`"),
                     None => format!("The question at stage `{stage}`"),
@@ -180,8 +268,9 @@ impl Outbox {
                     message.as_str()
                 };
                 self.post(cut(text));
+                self.on_an_issue(Out::Settled);
             }
-            ActivityKind::UserMessage { text, by, .. } if !by.as_deref().is_some_and(|b| b.starts_with("slack:")) => {
+            ActivityKind::UserMessage { text, by, .. } if !self.is_from_here(by.as_deref()) => {
                 let by = by.as_deref().unwrap_or("someone");
                 self.post(cut(&format!("_{by} wrote:_ {text}")));
             }
@@ -199,14 +288,15 @@ impl Outbox {
                 reason,
                 ..
             } if state.is_final() => {
-                let message = self.thread.message.clone();
+                let message = &self.thread.message;
                 if *state == RunState::Succeeded {
-                    self.react(&message, "white_check_mark");
+                    self.react(message, "white_check_mark");
                     if !self.ended_by_person.load(Ordering::SeqCst) {
                         self.send(Out::Result);
                     }
+                    self.on_an_issue(Out::Settled);
                 } else {
-                    self.react(&message, "x");
+                    self.react(message, "x");
                     let why = reason.as_deref().map(|r| format!(": {r}")).unwrap_or_default();
                     self.post(cut(&format!("The task ended {}{why}", state.as_str())));
                 }
@@ -238,26 +328,25 @@ fn without_mentions(text: &str) -> &str {
 }
 
 impl Runtime {
+    /// The live tasks that started in a thread, each with its factory.
+    pub(crate) fn tasks_in(&self, thread: &ThreadRef) -> Vec<(TaskId, String)> {
+        let key = (thread.channel.clone(), thread.thread.clone());
+        let ids = self.inner.threads.lock().unwrap().get(&key).cloned();
+        ids.into_iter()
+            .flatten()
+            .filter_map(|id| Some((id, self.inner.task_ctx(id)?.factory.view.name.clone())))
+            .collect()
+    }
+
     /// Take a reply in a thread as the answer to an open question of a task
     /// that started there, or else as the next message of a conversation
     /// there, whichever factory the task is in. `None` when no task in the
     /// thread takes it, so the reply is an ordinary event; otherwise the
     /// task's factory and what happened.
     pub(crate) fn answer_from_thread(&self, thread: &ThreadRef, reply: &Reply) -> Option<(String, String)> {
-        let key = (thread.channel.clone(), thread.thread.clone());
-        let ids = self
-            .inner
-            .threads
-            .lock()
-            .unwrap()
-            .get(&key)
-            .cloned()
-            .unwrap_or_default();
-        let factory = ids
-            .iter()
-            .find_map(|id| self.inner.task_ctx(*id))
-            .map(|ctx| ctx.factory.view.name.clone())?;
-        let note = self.answer_tasks(ids, reply)?;
+        let tasks = self.tasks_in(thread);
+        let factory = tasks.first()?.1.clone();
+        let note = self.answer_tasks(tasks.into_iter().map(|(id, _)| id).collect(), reply)?;
         Some((factory, note))
     }
 
@@ -285,7 +374,7 @@ impl Runtime {
         let ctx = outbox?;
         let out = ctx.outbox.as_ref()?;
         let text = without_mentions(&reply.text);
-        let by = format!("slack:{}", reply.user);
+        let by = format!("{}:{}", out.thread.integration, reply.user);
         if open.is_empty() {
             // The next message of the conversation in the thread, if any.
             let task = chat?;
@@ -348,8 +437,8 @@ impl Runtime {
             }
             Err(e) => {
                 match q.kind {
-                    QuestionKind::Retry => out.post(format!("{e}\n{RETRY_HOW}")),
-                    QuestionKind::Limit => out.post(format!("{e}\n{LIMIT_HOW}")),
+                    QuestionKind::Retry => out.post(format!("{e}\n{}", out.retry_how())),
+                    QuestionKind::Limit => out.post(format!("{e}\n{}", out.limit_how())),
                     _ => {}
                 }
                 Some(format!("could not answer {}: {e}", name(&q)))

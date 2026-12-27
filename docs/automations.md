@@ -31,8 +31,9 @@ chain (§4).
 | `webhook` | `received` | `webhook_ids: [<name>]` (exactly one `webhooks/<name>.yaml`, required), `payload` |
 | `github` | `issue_created`, `issue_labeled`, `issue_commented`, `pull_request_commented`, `pull_request_opened`, `pull_request_review_submitted`, `push`, `check_suite_completed`, `workflow_run_completed` | `repos`, `labels`, `authors`, `keywords`, `base_branches`, `branches`, `conclusions`, `workflows`, `review_states`, `skip_bots`, each on the events where it applies |
 | `slack` | `app_mention`, `message_dm` (legacy `message_im`, `message_mpim`), `message_posted`, `reaction_added`, `member_joined_channel` | `channel_ids`, `user_ids`, `keywords`; `emojis` and `item_user_ids` on `reaction_added`; by name, `channels`, `users` and `itemUsers` |
+| `linear` | `issue_labeled` | `labels`, `teams`, `team_ids`, `projects`, `project_ids` |
 
-Slack is covered in its own guide: [Slack](slack.md).
+Slack and Linear have their own guides: [Slack](slack.md), [Linear](linear.md).
 
 ## Filters
 
@@ -119,6 +120,7 @@ public address for it: see [Exposing the ingress](public-ingress.md).
 | Custom webhook | `/hooks/<factory>/webhooks/<name>`, with the token as one more path segment for `authMode: url-token` |
 | GitHub | `/hooks/<factory>/forges/github` |
 | Slack | `/hooks/slack`, one app for every factory (see [Slack](slack.md)) |
+| Linear | `/hooks/linear`, one app for every factory (see [Linear](linear.md)) |
 
 ### Custom webhooks
 

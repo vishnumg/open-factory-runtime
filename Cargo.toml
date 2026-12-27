@@ -9,6 +9,7 @@ members = [
     "crates/ofr-secrets-infisical",
     "crates/ofr-runner-docker",
     "crates/ofr-forge-github",
+    "crates/ofr-integration-linear",
     "crates/ofr-integration-slack",
     "crates/ofr-harness-kit",
     "crates/ofr-harness-claude-cli",
@@ -39,6 +40,7 @@ ofr-secrets-env = { path = "crates/ofr-secrets-env", version = "0.1.0" }
 ofr-secrets-infisical = { path = "crates/ofr-secrets-infisical", version = "0.1.0" }
 ofr-runner-docker = { path = "crates/ofr-runner-docker", version = "0.1.0" }
 ofr-forge-github = { path = "crates/ofr-forge-github", version = "0.1.0" }
+ofr-integration-linear = { path = "crates/ofr-integration-linear", version = "0.1.0" }
 ofr-integration-slack = { path = "crates/ofr-integration-slack", version = "0.1.0" }
 ofr-harness-kit = { path = "crates/ofr-harness-kit", version = "0.1.0" }
 ofr-harness-claude-cli = { path = "crates/ofr-harness-claude-cli", version = "0.1.0" }

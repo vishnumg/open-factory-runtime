@@ -36,6 +36,7 @@ repository layout, how to build and test, and the conventions changes are held t
 | `crates/ofr-harness-uhp` | Harness adapter: any server that speaks the Unified Harness Protocol |
 | `crates/ofr-forge-github` | Forge adapter: GitHub |
 | `crates/ofr-integration-slack` | Integration adapter: Slack |
+| `crates/ofr-integration-linear` | Integration adapter: Linear |
 | `crates/ofrd` | The daemon, its `/v1` server and its ingress listener |
 | `crates/ofr-client` | The `/v1` client the CLI uses |
 | `crates/ofr` | The `ofr` command line |

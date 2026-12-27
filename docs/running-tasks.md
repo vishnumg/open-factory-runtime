@@ -6,7 +6,7 @@ gates, conversations with the foreman, and what happens when `ofrd` restarts.
 ## Tasks and runs
 
 Work enters ofr only through a trigger (§5.4): a manual submission (`ofr run`, the
-`/v1` API), a schedule, a webhook, a forge event or a Slack event. Each trigger
+`/v1` API), a schedule, a webhook, a forge event, or a Slack or Linear event. Each trigger
 starts a **task**, aimed at a worker or a blueprint stage. A task is made of one
 or more **runs**: the root run, plus a child run for each stage handled by
 another worker, or each worker spawned by an agent.
@@ -161,7 +161,7 @@ in [Spec conformance](spec-conformance.md#blueprints).
 
 ## Conversations with the foreman
 
-A task the foreman runs, started with `ofr run` or from a Slack thread, is a
+A task the foreman runs, started with `ofr run`, from a Slack thread or from a Linear issue, is a
 conversation. After each of the foreman's turns (or, with a blueprint, once the
 blueprint reaches `end`) the task waits for your reply, showing the foreman's
 message.
@@ -222,7 +222,7 @@ ofr answer TASK retry   # go on where it stopped
 ofr answer TASK stop    # end it, as ERROR or FAILED
 ```
 
-In a Slack thread, reply `retry` or `stop`. A program answers with
+In a Slack thread or on a Linear issue, reply `retry` or `stop`. A program answers with
 `POST /v1/tasks/{id}/questions/{question}` and `{"choice": "retry"}`; an `answer`
 beside it is a comment the agent reads.
 
@@ -344,7 +344,7 @@ ofr answer TASK "raise 20"   # set the limit that was reached to $20, and go on
 ofr answer TASK stop         # end it, as FAILED
 ```
 
-In a Slack thread, reply `raise 20` or `stop`. A program answers with
+In a Slack thread or on a Linear issue, reply `raise 20` or `stop`. A program answers with
 `POST /v1/tasks/{id}/questions/{question}` and `{"choice": "raise", "limitUsd": 20}`;
 the question's `limit` has the numbers (`on`, which is `task` or `month`, `limitUsd`
 and `spentUsd`). Raising the month's limit changes the factory's setting, and every

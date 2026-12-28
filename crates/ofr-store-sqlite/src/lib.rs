@@ -189,6 +189,12 @@ CREATE INDEX rounds_by_factory ON rounds (factory);
     r#"
 ALTER TABLE tasks ADD COLUMN try INTEGER NOT NULL DEFAULT 0;
 "#,
+    r#"
+CREATE TABLE lists (
+    project TEXT PRIMARY KEY,
+    body TEXT NOT NULL
+);
+"#,
 ];
 
 /// Deliveries kept per factory and source; older ones are dropped (ofr's choice).
@@ -492,6 +498,32 @@ impl Store for SqliteStore {
         )?;
         stmt.query_map(params![factory, comparing], |r| r.get::<_, String>(0))?
             .map(|b| Ok(serde_json::from_str(&b?)?))
+            .collect()
+    }
+
+    fn put_list(&self, project: &str, body: &Value) -> anyhow::Result<()> {
+        self.conn.lock().unwrap().execute(
+            "INSERT INTO lists (project, body) VALUES (?1, ?2) ON CONFLICT (project) DO UPDATE SET body = excluded.body",
+            params![project, serde_json::to_string(body)?],
+        )?;
+        Ok(())
+    }
+
+    fn list(&self, project: &str) -> anyhow::Result<Option<Value>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare_cached("SELECT body FROM lists WHERE project = ?1")?;
+        let body: Option<String> = stmt.query_row([project], |r| r.get(0)).optional()?;
+        Ok(body.map(|b| serde_json::from_str(&b)).transpose()?)
+    }
+
+    fn lists(&self) -> anyhow::Result<Vec<(String, Value)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare_cached("SELECT project, body FROM lists ORDER BY project")?;
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get::<_, String>(1)?)))?
+            .map(|row| {
+                let (project, body) = row?;
+                Ok((project, serde_json::from_str(&body)?))
+            })
             .collect()
     }
 
@@ -1093,6 +1125,7 @@ mod tests {
             outputs: Some("'approved'".into()),
             note: None,
             limit: None,
+            proposal: None,
             opened_at: Timestamp::now(),
             answers: vec![],
             answer: None,

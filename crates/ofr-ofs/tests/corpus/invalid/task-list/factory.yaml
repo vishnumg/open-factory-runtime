@@ -1,0 +1,21 @@
+schemaVersion: "0.1"
+name: base
+repositories: []
+workerDefaults:
+  model: claude-sonnet-5-5
+
+blueprint:
+  worker: foreman
+  x-task-list: {stage: build}
+  start:
+    to: a
+  stages:
+    a:
+      worker: foreman
+      prompt: A.
+      gates:
+        free: {prompt: P, outputs: O, x-approves-tasks: approved}
+        other: {prompt: P, outputs: O, x-answers: [ok, changes], x-approves-tasks: approved}
+        list: {prompt: P, outputs: O, x-answers: [ok, changes], x-approves-tasks: [ok]}
+        good: {prompt: P, outputs: O, x-answers: [approved, changes], x-approves-tasks: Approved}
+      to: end

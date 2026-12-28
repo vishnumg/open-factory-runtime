@@ -30,6 +30,11 @@
 //! - `deliver: PATH-OR-URL | TITLE`: the agent calls `deliver`.
 //! - `shell: COMMAND`: the agent runs COMMAND, writing nothing.
 //! - `follow: URL`: the agent calls `follow_pull_request`.
+//! - `propose: PLAN | TITLE | TEXT | WAITS | TITLE | ...`: the agent calls
+//!   `propose_tasks`; WAITS is numbers with commas, or empty,
+//!   and `¦` in TEXT stands for `|`.
+//! - `suggest: TITLE | TEXT`: the agent calls `suggest_task`.
+//! - `tasks`: the agent calls `read_task_list` and writes what it says.
 //! - `score: LABEL | REASONING`: the agent, as a scorer's judge, calls `submit_score`.
 //! - `visit`: the agent writes `visit N`, counting the messages that asked so in
 //!   this process, which shows a session was continued.
@@ -283,6 +288,28 @@ pub async fn turn(agent: &dyn Agent, mcp: &Value, prompt: &str, n: &mut u32) -> 
             }
             "follow" => {
                 last = tool(agent, mcp, n, "follow_pull_request", json!({"url": rest})).await;
+            }
+            "propose" => {
+                let parts: Vec<&str> = rest.split('|').map(str::trim).collect();
+                let tasks: Vec<Value> = parts[1..]
+                    .chunks(3)
+                    .map(|t| {
+                        let waits = t.get(2).unwrap_or(&"").split(',');
+                        let waits: Vec<u32> = waits.filter_map(|n| n.trim().parse().ok()).collect();
+                        json!({"title": t[0], "text": unescape(t.get(1).unwrap_or(&"")).replace('¦', "|"), "waits_for": waits})
+                    })
+                    .collect();
+                let input = json!({"plan": unescape(parts[0]), "tasks": tasks});
+                last = tool(agent, mcp, n, "propose_tasks", input).await;
+            }
+            "suggest" => {
+                let (title, text) = rest.split_once('|').unwrap_or((rest, ""));
+                let input = json!({"title": title.trim(), "text": unescape(text.trim())});
+                last = tool(agent, mcp, n, "suggest_task", input).await;
+            }
+            "tasks" => {
+                last = tool(agent, mcp, n, "read_task_list", json!({})).await;
+                agent.say(&last);
             }
             "score" => {
                 let (label, reasoning) = rest

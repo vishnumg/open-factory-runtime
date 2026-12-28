@@ -8,15 +8,16 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header}
 use axum::middleware::Next;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post, put};
+use axum::routing::{get, patch, post, put};
 use axum::{Json, Router};
 use futures::{Stream, StreamExt};
 use ofr_core::{ActivityFilter, Runtime, RuntimeError, ScoreFilter, TaskFilter};
 use ofr_types::{
-    API_VERSION, AddFactory, Answer, AnswerMissed, ChangeSettings, CheckStart, DeliveredFile, ErrorBody,
-    FactoryChanges, FactorySettingsView, FireAutomation, FolderEntry, FolderListing, MissedAnswered, MissedStart,
-    PauseAutomation, QuestionView, SecretScope, SecretStatus, SecretView, SetSecret, StartCheck, SubmitTask,
-    SystemView, ValidateFactory, Validation, VersionView,
+    API_VERSION, AddEntry, AddFactory, Answer, AnswerMissed, ChangeEntry, ChangeList, ChangePlan, ChangeSettings,
+    CheckStart, DeliveredFile, ErrorBody, FactoryChanges, FactorySettingsView, FireAutomation, FolderEntry,
+    FolderListing, MissedAnswered, MissedStart, PauseAutomation, PlanId, QuestionView, SecretScope, SecretStatus,
+    SecretView, SetSecret, StartCheck, SubmitTask, SystemView, TaskListSummary, TaskListView, ValidateFactory,
+    Validation, VersionView,
 };
 use serde::Deserialize;
 use subtle::ConstantTimeEq;
@@ -55,6 +56,11 @@ pub fn router(rt: Runtime, system: SystemView) -> Router {
             "/v1/factories/{f}/automations/{a}/paused",
             put(move |state, path, body| pause(state, path, body, paused_url.clone())),
         )
+        .route("/v1/lists", get(lists))
+        .route("/v1/lists/{owner}/{name}", get(list).patch(change_list))
+        .route("/v1/lists/{owner}/{name}/entries", post(add_entry))
+        .route("/v1/lists/{owner}/{name}/entries/{number}", patch(change_entry))
+        .route("/v1/lists/{owner}/{name}/plans/{plan}", patch(change_plan))
         .route("/v1/missed", get(missed))
         .route("/v1/missed/{id}", post(answer_missed))
         .route("/v1/factories/{f}/deliveries", get(deliveries))
@@ -447,6 +453,47 @@ async fn sealed_pull_requests(
     Path(id): Path<String>,
 ) -> ApiResult<Vec<ofr_types::SealedPullRequest>> {
     Ok(Json(rt.sealed_pull_requests(&id)?))
+}
+
+async fn lists(State(rt): State<Runtime>) -> ApiResult<Vec<TaskListSummary>> {
+    Ok(Json(rt.lists()?))
+}
+
+async fn list(State(rt): State<Runtime>, Path((owner, name)): Path<(String, String)>) -> ApiResult<TaskListView> {
+    Ok(Json(rt.list(&format!("{owner}/{name}"))?))
+}
+
+async fn change_list(
+    State(rt): State<Runtime>,
+    Path((owner, name)): Path<(String, String)>,
+    Json(body): Json<ChangeList>,
+) -> ApiResult<TaskListView> {
+    Ok(Json(rt.change_list(&format!("{owner}/{name}"), body)?))
+}
+
+async fn add_entry(
+    State(rt): State<Runtime>,
+    Path((owner, name)): Path<(String, String)>,
+    Json(body): Json<AddEntry>,
+) -> Result<(StatusCode, Json<TaskListView>), ApiError> {
+    let list = rt.add_entry(&format!("{owner}/{name}"), body)?;
+    Ok((StatusCode::CREATED, Json(list)))
+}
+
+async fn change_entry(
+    State(rt): State<Runtime>,
+    Path((owner, name, number)): Path<(String, String, u32)>,
+    Json(body): Json<ChangeEntry>,
+) -> ApiResult<TaskListView> {
+    Ok(Json(rt.change_entry(&format!("{owner}/{name}"), number, body)?))
+}
+
+async fn change_plan(
+    State(rt): State<Runtime>,
+    Path((owner, name, plan)): Path<(String, String, PlanId)>,
+    Json(body): Json<ChangePlan>,
+) -> ApiResult<TaskListView> {
+    Ok(Json(rt.change_plan(&format!("{owner}/{name}"), plan, body)?))
 }
 
 async fn missed(State(rt): State<Runtime>) -> Json<Vec<MissedStart>> {

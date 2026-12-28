@@ -70,6 +70,16 @@ impl Inner {
         Ok(task.into_iter().chain(month).min_by(|a, b| left(a).total_cmp(&left(b))))
     }
 
+    /// What a factory has spent this month and its limit, once that is reached.
+    pub(crate) fn month_reached(&self, factory: &str) -> anyhow::Result<Option<(f64, f64)>> {
+        let store = &self.adapters.store;
+        let Some(limit) = store.factory_settings(factory)?.month_limit_usd else {
+            return Ok(None);
+        };
+        let spent = store.spent(factory, month_start()?)?;
+        Ok((limit - spent < CENT).then_some((spent, limit)))
+    }
+
     /// The limit on the test runs of an improvement round.
     pub(crate) fn round_limit(&self, factory: &str, round: ofr_types::TaskId) -> anyhow::Result<Option<SpendingLimit>> {
         let store = &self.adapters.store;
@@ -187,6 +197,7 @@ pub(crate) async fn may_spend(inner: &Arc<Inner>, ctx: &Arc<TaskCtx>, live: &mut
             opened_at: Timestamp::now(),
             answers: vec![RAISE.into(), STOP.into()],
             limit: Some(limit),
+            proposal: None,
             answer: None,
             choice: None,
             answered_by: None,
@@ -330,6 +341,7 @@ mod tests {
             note: None,
             opened_at: Timestamp::now(),
             answers: vec![RAISE.into(), STOP.into()],
+            proposal: None,
             limit: Some(SpendingLimit {
                 on: LimitOn::Task,
                 limit_usd: 10.0,

@@ -368,7 +368,37 @@ impl Checker<'_> {
             false,
             &mut names,
         );
+        match bp.planned_stage() {
+            Err(why) => {
+                self.error(
+                    MANIFEST,
+                    "/blueprint/x-task-list",
+                    "x-task-list",
+                    format!("`x-task-list` {why}"),
+                );
+            }
+            Ok(None) => self.approves_without_list("/blueprint", &bp.stages),
+            Ok(Some(_)) => {}
+        }
         Some(names.into_keys().collect())
+    }
+
+    /// Gates that approve tasks need to know where those start.
+    fn approves_without_list(&mut self, ptr: &str, stages: &IndexMap<String, Stage>) {
+        for (name, stage) in stages {
+            let sp = format!("{ptr}/stages/{}", escape(name));
+            for (gate, _) in stage.gates.iter().filter(|(_, g)| g.x_approves_tasks.is_some()) {
+                self.error(
+                    MANIFEST,
+                    &format!("{sp}/gates/{}/x-approves-tasks", escape(gate)),
+                    "x-approves-tasks",
+                    format!("`x-approves-tasks` of gate `{gate}` needs `x-task-list` on the blueprint"),
+                );
+            }
+            if let Some(nested) = &stage.stages {
+                self.approves_without_list(&sp, nested);
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -426,6 +456,14 @@ impl Checker<'_> {
                         &format!("{sp}/gates/{}/x-answers", escape(gate)),
                         "x-answers",
                         format!("`x-answers` of gate `{gate}` {why}"),
+                    );
+                }
+                if let Err(why) = g.approves_tasks() {
+                    self.error(
+                        MANIFEST,
+                        &format!("{sp}/gates/{}/x-approves-tasks", escape(gate)),
+                        "x-approves-tasks",
+                        format!("`x-approves-tasks` of gate `{gate}` {why}"),
                     );
                 }
             }

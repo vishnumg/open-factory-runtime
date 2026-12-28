@@ -347,9 +347,10 @@ pub(crate) fn after_message(
         for q in answers {
             let _ = writeln!(
                 s,
-                "- `{}`: {}",
+                "- `{}`: {}{}",
                 q.gate.as_deref().unwrap_or("?"),
-                q.answer.as_deref().unwrap_or("").trim()
+                q.answer.as_deref().unwrap_or("").trim(),
+                proposal_text(q)
             );
         }
     }
@@ -362,6 +363,21 @@ pub(crate) fn after_message(
     s
 }
 
+/// What an answer did with the tasks its gate asked about.
+fn proposal_text(q: &QuestionView) -> String {
+    match &q.proposal {
+        Some(p) if q.choice.as_deref() == Some(p.approve.as_str()) => format!(
+            "\nThe {} proposed tasks are on the project's task list now, and ofr starts them. Do none of them here.\n",
+            p.tasks
+        ),
+        Some(p) => format!(
+            "\nThat puts none of the proposed tasks on the list. Only the answer `{}` does.\n",
+            p.approve
+        ),
+        None => String::new(),
+    }
+}
+
 /// Answers to the gates a run opened.
 /// `driver` is set for a child-run stage: the run that handed it over, and
 /// that names the next edge once the stage's outputs come back.
@@ -371,10 +387,11 @@ pub(crate) fn answers_message(answers: &[QuestionView], gates: &[(String, Gate)]
         let gate = q.gate.as_deref().unwrap_or("?");
         let _ = writeln!(
             s,
-            "A person answered gate `{gate}` of stage `{}`{}:\n{}\n",
+            "A person answered gate `{gate}` of stage `{}`{}:\n{}\n{}",
             q.stage,
             q.answered_by.as_ref().map(|b| format!(" ({b})")).unwrap_or_default(),
-            q.answer.as_deref().unwrap_or("").trim()
+            q.answer.as_deref().unwrap_or("").trim(),
+            proposal_text(q)
         );
         if let Some((_, g)) = gates.iter().find(|(n, _)| n == gate) {
             let _ = writeln!(

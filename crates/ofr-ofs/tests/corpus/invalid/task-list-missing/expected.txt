@@ -1,0 +1,1 @@
+factory.yaml:16:71: error[x-approves-tasks]: `x-approves-tasks` of gate `plan` needs `x-task-list` on the blueprint

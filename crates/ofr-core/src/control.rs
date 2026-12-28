@@ -5,7 +5,9 @@
 //! `ofr`. With a blueprint, the tools are `finish_stage` and `open_gate`, and
 //! core starts every child run (§5.2, §5.3); without one, `spawn_worker`. Both
 //! add `deliver`, to hand over a file or a link. The foreman of a conversation
-//! also gets `end_task` and `follow_pull_request` (ofr's choice).
+//! also gets `end_task` and `follow_pull_request` (ofr's choice). A factory
+//! with a task list adds `read_task_list`, `suggest_task` and `propose_tasks`
+//! (see `lists`).
 
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
@@ -48,6 +50,10 @@ pub(crate) struct RunControl {
     pub conversation: bool,
     /// Whether that foreman can follow pull requests.
     pub follows: bool,
+    /// Whether the project's task list is open to the run, and whether its
+    /// worker proposes tasks for it.
+    pub lists: bool,
+    pub proposes: bool,
     /// The run is a scorer's judge (§5.7): its only tool is `submit_score`,
     /// which takes one of these labels.
     pub labels: Option<Vec<String>>,
@@ -525,6 +531,63 @@ fn follow_pull_request_tool() -> Tool {
     )
 }
 
+fn read_task_list_tool() -> Tool {
+    Tool::new(
+        "read_task_list",
+        "Read the project's task list: what is done, at work, to do and suggested, in order.",
+        object_schema(json!({"type": "object", "properties": {}, "additionalProperties": false})),
+    )
+}
+
+fn suggest_task_tool() -> Tool {
+    Tool::new(
+        "suggest_task",
+        "Suggest a task for the project's task list, such as a fault you found that is not part of your work, \
+         or something new a person asked for. It starts only once a person says so. Do not do it yourself.",
+        object_schema(json!({
+            "type": "object",
+            "properties": {
+                "title": {"type": "string", "description": "What to do, in one line."},
+                "text": {"type": "string", "description": "What is wrong or wanted, where, and how to see that it is done. Whoever does it sees nothing else."}
+            },
+            "required": ["title", "text"],
+            "additionalProperties": false
+        })),
+    )
+}
+
+fn propose_tasks_tool() -> Tool {
+    Tool::new(
+        "propose_tasks",
+        "Propose the tasks of your plan, two or more, for the project's task list. Call it before you open the \
+         gate that approves the plan: the person sees the tasks there, and the approving answer puts them on the \
+         list. ofr then starts each in a task of its own, one at a time, and the next when that is merged. \
+         Calling it again replaces what you proposed.",
+        object_schema(json!({
+            "type": "object",
+            "properties": {
+                "plan": {"type": "string", "description": "The whole plan. Every task gets it."},
+                "tasks": {
+                    "type": "array",
+                    "description": "In the order they are to be done. Each leaves the product working.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "title": {"type": "string", "description": "What to do, in one line."},
+                            "text": {"type": "string", "description": "The result that shows it is done, and how to check it."},
+                            "waits_for": {"type": "array", "items": {"type": "integer"}, "description": "The tasks before it, counted from 1, whose merged result it needs."}
+                        },
+                        "required": ["title", "text"],
+                        "additionalProperties": false
+                    }
+                }
+            },
+            "required": ["plan", "tasks"],
+            "additionalProperties": false
+        })),
+    )
+}
+
 fn submit_score_tool(labels: &[String]) -> Tool {
     Tool::new(
         "submit_score",
@@ -568,6 +631,12 @@ impl ServerHandler for RunTools {
             vec![spawn_worker_tool()]
         };
         tools.push(deliver_tool());
+        if self.control.lists {
+            tools.extend([read_task_list_tool(), suggest_task_tool()]);
+            if self.control.proposes {
+                tools.push(propose_tasks_tool());
+            }
+        }
         if self.control.conversation {
             tools.push(end_task_tool());
             if self.control.follows {
@@ -612,6 +681,20 @@ impl ServerHandler for RunTools {
                     return Ok(tool_error("ofrd is shutting down"));
                 };
                 return Ok(match crate::deliverables::deliver(&inner, &self.control, &args).await {
+                    Ok(text) => CallToolResult::success(vec![ContentBlock::text(text)]).into(),
+                    Err(text) => tool_error(text),
+                });
+            }
+            name @ ("read_task_list" | "suggest_task" | "propose_tasks") if self.control.lists => {
+                let Some(inner) = self.inner.upgrade() else {
+                    return Ok(tool_error("ofrd is shutting down"));
+                };
+                let result = match name {
+                    "read_task_list" => crate::lists::read(&inner, &self.control),
+                    "suggest_task" => crate::lists::suggest(&inner, &self.control, &args),
+                    _ => crate::lists::propose(&inner, &self.control, &args),
+                };
+                return Ok(match result {
                     Ok(text) => CallToolResult::success(vec![ContentBlock::text(text)]).into(),
                     Err(text) => tool_error(text),
                 });
@@ -689,6 +772,7 @@ mod tests {
             when: when.map(String::from),
             prompt: "ok?".into(),
             outputs: "'yes'".into(),
+            x_approves_tasks: None,
             x_answers: None,
         }
     }

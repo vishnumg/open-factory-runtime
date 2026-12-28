@@ -402,6 +402,10 @@ pub(crate) struct Inner {
     answering: Mutex<HashMap<RunId, tokio::task::JoinHandle<()>>>,
     /// Serializes changes to improvement rounds.
     pub(crate) rounds: Mutex<()>,
+    /// Serializes changes to task lists.
+    pub(crate) lists: Mutex<()>,
+    /// Wakes the loop that starts what is next on them.
+    pub(crate) lists_wake: tokio::sync::Notify,
     pub factories: RwLock<HashMap<String, Arc<LoadedFactory>>>,
     /// What the last check of each factory from GitHub saw.
     pub github: Mutex<crate::github::SeenByFactory>,
@@ -484,9 +488,12 @@ impl Inner {
             ..q.clone()
         };
         // A failed save leaves the question waiting, not dropped.
-        if let Err(e) = self.adapters.store.put_question(&answered) {
+        let by = answered.answered_by.clone();
+        let approved = self.approve(ctx, q, answered.choice.as_deref(), answer.limit_usd, by);
+        let saved = approved.and_then(|()| Ok(self.adapters.store.put_question(&answered)?));
+        if let Err(e) = saved {
             ctx.waiters.lock().unwrap().insert(q.id, waiter);
-            return Err(e.into());
+            return Err(e);
         }
         emit(
             self,
@@ -586,6 +593,8 @@ impl Runtime {
             refreshers: Mutex::new(HashMap::new()),
             answering: Mutex::new(HashMap::new()),
             rounds: Mutex::new(()),
+            lists: Mutex::new(()),
+            lists_wake: tokio::sync::Notify::new(),
             factories: RwLock::new(HashMap::new()),
             github: Mutex::default(),
             schedules: Mutex::new(schedules),
@@ -637,6 +646,7 @@ impl Runtime {
         rt.inner.prune_copies();
         tokio::spawn(crate::automations::schedule_loop(rt.inner.clone()));
         tokio::spawn(crate::follow::follow_loop(rt.inner.clone()));
+        tokio::spawn(crate::lists::list_loop(rt.inner.clone()));
         tokio::spawn(crate::github::update_loop(rt.inner.clone()));
         if let Some(t) = rt.inner.config.telemetry.clone() {
             tokio::spawn(crate::telemetry::run(rt.inner.clone(), t));
@@ -1735,6 +1745,7 @@ fn spawn_flow(inner: &Arc<Inner>, ctx: Arc<TaskCtx>, root: RunView, entry: Optio
         release_sandboxes(&inner, &ctx).await;
         crate::sealed::finish(&inner, &ctx);
         inner.tasks.lock().unwrap().remove(&ctx.id);
+        inner.lists_wake.notify_one();
         inner.prune_copies();
     });
     *task.flow.lock().unwrap() = Some(handle.abort_handle());
@@ -1866,7 +1877,7 @@ pub(crate) fn launch_repos(
     Ok(out)
 }
 
-fn named(r: &ofr_ofs::ResolvedRepo) -> RepoRequest {
+pub(crate) fn named(r: &ofr_ofs::ResolvedRepo) -> RepoRequest {
     RepoRequest {
         owner: r.owner.clone(),
         name: r.name.clone(),
@@ -2081,6 +2092,13 @@ pub(crate) fn emit_state(inner: &Inner, ctx: &TaskCtx, run: &RunView) {
     );
 }
 
+/// Replace every secret value in a text with `[redacted]`.
+pub(crate) fn redact_text(text: &str, secrets: &HashSet<String>) -> String {
+    // Very short values would redact ordinary text; they are not credentials.
+    let secrets = secrets.iter().filter(|s| s.len() >= 6);
+    secrets.fold(text.to_string(), |t, s| t.replace(s.as_str(), "[redacted]"))
+}
+
 /// Replace every secret value in an activity item's strings with `[redacted]`.
 pub(crate) fn redact(kind: ActivityKind, secrets: &HashSet<String>) -> ActivityKind {
     // Very short values would redact ordinary text; they are not credentials.
@@ -2201,6 +2219,9 @@ pub(crate) fn refresh_task(inner: &Inner, ctx: &TaskCtx) {
     task.stage = stage;
     task.stage_display = display;
     let _ = store.put_task(&task);
+    if matches!(task.state, RunState::Blocked) || task.state.is_final() {
+        inner.lists_wake.notify_one();
+    }
 }
 
 /// Start a child run of the caller's task (`spawn_worker`, no blueprint) and wait for it.
@@ -2733,6 +2754,7 @@ async fn try_again(
         opened_at: Timestamp::now(),
         answers: vec![RETRY.into(), STOP.into()],
         limit: None,
+        proposal: None,
         answer: None,
         choice: None,
         answered_by: None,
@@ -3958,6 +3980,8 @@ async fn start_session(
             conversation: ctx.conversation && run.parent.is_none(),
             // A sealed task's pull requests are on no forge.
             follows: ctx.sealed.is_none(),
+            lists: crate::lists::repo_for(ctx).is_some(),
+            proposes: (ctx.factory.factory.manifest().blueprint.as_ref()).is_some_and(|b| b.plans_tasks(&run.worker)),
             labels: ctx.judge.clone(),
             place: crate::deliverables::Place {
                 sandbox: sandbox.clone(),

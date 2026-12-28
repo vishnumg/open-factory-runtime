@@ -365,9 +365,16 @@ async fn gates_asked(
         .map(|(name, note)| {
             let g = gates.iter().find(|(n, _)| *n == name).map(|(_, g)| g.clone());
             let answers = g.as_ref().and_then(|g| g.answers().ok()).unwrap_or_default();
+            let approve = g.as_ref().and_then(|g| g.approves_tasks().ok().flatten());
+            let (proposal, tasks) = approve.and_then(|a| inner.proposal(ctx, a)).unzip();
+            let note = match (note, tasks) {
+                (Some(note), Some(tasks)) => Some(format!("{note}\n\n{tasks}")),
+                (note, tasks) => note.or(tasks),
+            };
             let (prompt, outputs) = g.map(|g| (g.prompt, Some(g.outputs))).unwrap_or_default();
             QuestionView {
                 answers,
+                proposal,
                 ..question(ctx, live, stage, Some(name), prompt, outputs, note)
             }
         })
@@ -407,6 +414,7 @@ fn question(
         outputs,
         note,
         limit: None,
+        proposal: None,
         opened_at: Timestamp::now(),
         answers: vec![],
         answer: None,

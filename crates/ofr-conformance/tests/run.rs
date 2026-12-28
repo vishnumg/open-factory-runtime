@@ -22,8 +22,9 @@ use ofr_core::{
     Adapters, Forge, Harness, Integration, Mount, PullRequestCheck, PullRequestState, Runtime, RuntimeConfig,
 };
 use ofr_types::{
-    Activity, ActivityKind, Answer, CheckStart, DiagnosticSeverity, EndTask, QuestionKind, RunState, SecretRole,
-    SecretScope, SecretSource, SecretView, SendMessage, SubmitTask, Target, TaskView,
+    Activity, ActivityKind, AddEntry, Answer, ChangeEntry, ChangeList, ChangePlan, CheckStart, DiagnosticSeverity,
+    EndTask, EntryStatus, QuestionKind, RunState, SecretRole, SecretScope, SecretSource, SecretView, SendMessage,
+    SubmitTask, Target, TaskListView, TaskView,
 };
 
 /// The image cases run in. The stub is built on the host, so the image's glibc
@@ -9099,5 +9100,364 @@ async fn a_try_does_one_task_with_a_factory_that_is_not_added() {
     assert_eq!(listed(c, true).await, [task.id]);
     let copies = std::fs::read_dir(ofrd.data.join("factories")).map(|d| d.count());
     assert_eq!(copies.unwrap_or(0), 0, "its copy of the factory is gone");
+    ofrd.stop().await;
+}
+
+/// A factory that plans tasks for a project's list. A task's text says which
+/// pull request its worker delivers.
+async fn planner() -> tempfile::TempDir {
+    let f = with_blueprint(
+        "  worker: foreman
+  x-task-list: {stage: implement}
+  start:
+    to: plan
+  stages:
+    plan:
+      worker: planner
+      prompt: Plan.
+      gates:
+        approval:
+          prompt: Approve the plan?
+          outputs: The decision.
+          x-answers: [approved, changes]
+          x-approves-tasks: approved
+      to:
+        - stage: end
+          when: The tasks are on the list.
+        - stage: implement
+          when: Otherwise.
+    implement:
+      worker: dev
+      prompt: Build it.
+      to: end
+",
+        &["planner", "dev"],
+    );
+    let yaml = f.path().join("factory.yaml");
+    let text = std::fs::read_to_string(&yaml).unwrap();
+    std::fs::write(&yaml, format!("{text}codeForges: [stub]\n")).unwrap();
+    let image = format!(
+        "platform:\n  os: linux\n  linux:\n    dockerImage: {}\n",
+        git_image().await
+    );
+    std::fs::write(f.path().join("runners/box.yaml"), image).unwrap();
+    f
+}
+
+/// The text of a task whose worker delivers a pull request, for a `propose`
+/// in the inputs of a stage.
+fn delivers(url: &str) -> String {
+    format!("deliver: {url}~say: finish: end ¦ opened it")
+}
+
+async fn listed(c: &Client, what: &str, done: impl Fn(&TaskListView) -> bool) -> TaskListView {
+    let mut last = None;
+    for _ in 0..600 {
+        let l = c.list(APP).await.unwrap();
+        if done(&l) {
+            return l;
+        }
+        last = Some(l);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("{what} never happened: {last:#?}");
+}
+
+fn statuses(l: &TaskListView) -> Vec<(u32, EntryStatus)> {
+    l.entries.iter().map(|e| (e.number, e.status)).collect()
+}
+
+const APP: &str = "stub:acme/app";
+
+fn quick_lists(c: &mut RuntimeConfig) {
+    c.follow_interval = Duration::from_millis(300);
+}
+
+/// ofr's extension `x-task-list`: a plan's tasks go on the project's list once
+/// a person approves it, ofr starts one after another, each is done when its
+/// pull request is merged, and all of that survives a restart.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_approved_plan_becomes_tasks_done_one_after_another() {
+    if !docker_available().await {
+        return;
+    }
+    let ofrd = Ofrd::start_tuned(DataDir::new(), &[], STUB_LOGIN, quick_lists).await;
+    let c = &ofrd.client;
+    let f = planner().await;
+    let (one, two) = (pull(601, merged("aaa")), pull(602, PullRequestState::Open));
+    let added = c.add_factory(&f.path().to_string_lossy()).await.unwrap();
+    let propose = format!(
+        "propose: The whole plan. | Sound | {} | | Mute | {} | 1;gate: approval | please",
+        delivers(&one),
+        delivers(&two)
+    );
+    let planning = c
+        .submit(
+            &added.name,
+            &SubmitTask {
+                prompt: format!("finish: plan | | {propose}"),
+                repos: vec![APP.parse().unwrap()],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let id = planning.id.to_string();
+    let seen = until(c, &planning, 0, is_question).await;
+    assert_eq!(tool_errors(&seen), Vec::<String>::new());
+    let q = c.task(&id).await.unwrap().questions[0].clone();
+    let p = q.proposal.clone().unwrap();
+    assert_eq!((p.tasks, p.approve.as_str()), (2, "approved"));
+    let note = q.note.unwrap();
+    assert!(note.starts_with("please\n\n"), "{note}");
+    assert!(note.contains("\n1. Sound\n2. Mute (after 1)"), "{note}");
+    assert!(
+        c.list(APP).await.unwrap().entries.is_empty(),
+        "only a person puts them there"
+    );
+
+    // Another answer puts nothing on the list, and says so.
+    let after = seen.last().unwrap().seq;
+    c.answer_question(&id, q.id, &choose("changes", "gate: approval | again"))
+        .await
+        .unwrap();
+    let seen = until(c, &planning, after, is_question).await;
+    assert!(c.list(APP).await.unwrap().entries.is_empty());
+    let q = c
+        .task(&id)
+        .await
+        .unwrap()
+        .questions
+        .into_iter()
+        .find(|q| q.is_open())
+        .unwrap();
+    let yes = Answer {
+        limit_usd: Some(5.0),
+        ..choose("approved", "say: finish: end | planned")
+    };
+    c.answer_question(&id, q.id, &yes).await.unwrap();
+    until(c, &planning, seen.last().unwrap().seq, |a| {
+        matches!(a.kind, ActivityKind::YourTurn { .. })
+    })
+    .await;
+
+    // The first is merged at once, so the second starts, and waits for you.
+    let working =
+        |l: &TaskListView| l.entries[1].pull_requests.len() == 1 && l.entries[1].status == EntryStatus::Working;
+    let l = listed(c, "the second task", |l| l.entries.len() == 2 && working(l)).await;
+    assert_eq!(statuses(&l), [(1, EntryStatus::Done), (2, EntryStatus::Working)]);
+    assert_eq!((l.plans.len(), l.plans[0].limit_usd), (1, Some(5.0)));
+    let first = c.task(&l.entries[0].tasks[0].to_string()).await.unwrap();
+    assert_eq!(first.target.stage.as_deref(), Some("implement"));
+    assert_eq!(first.limit_usd, Some(5.0));
+    assert_eq!(first.labels["task-list"], "stub:acme/app#1");
+    assert!(first.prompt.starts_with("Sound\n\n"), "{}", first.prompt);
+    assert!(first.prompt.ends_with("The whole plan.\n"), "{}", first.prompt);
+
+    // Merged while ofrd was down. It had delivered before its turn was over,
+    // and stopping a turn asks whether to try it again.
+    let second = c.task(&l.entries[1].tasks[0].to_string()).await.unwrap();
+    until(c, &second, 0, |a| matches!(a.kind, ActivityKind::YourTurn { .. })).await;
+    let dir = ofrd.stop().await;
+    pull(602, merged("bbb"));
+    let ofrd = Ofrd::start_tuned(dir, &[], STUB_LOGIN, quick_lists).await;
+    let c = &ofrd.client;
+    let l = listed(c, "the merge", |l| l.entries[1].status == EntryStatus::Done).await;
+    assert_eq!(l.entries.iter().map(|e| e.tasks.len()).collect::<Vec<_>>(), [1, 1]);
+    let second = c.task(&l.entries[1].tasks[0].to_string()).await.unwrap();
+    let (second, activity) = finish(c, &second).await;
+    assert_eq!(second.state, RunState::Succeeded);
+    assert!(kinds(&activity).contains(&"conversation_ended".to_string()));
+    ofrd.stop().await;
+}
+
+/// A person adds, orders, stops and retries tasks; an agent only suggests
+/// them. One that failed holds up only what waits for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_person_keeps_the_task_list() {
+    if !docker_available().await {
+        return;
+    }
+    let ofrd = Ofrd::start_tuned(DataDir::new(), &[], STUB_LOGIN, quick_lists).await;
+    let c = &ofrd.client;
+    let f = planner().await;
+    let factory = c.add_factory(&f.path().to_string_lossy()).await.unwrap().name;
+    let paused = |p| ChangeList { paused: Some(p) };
+    let entry = |title: &str, text: &str, waits_for: Vec<u32>| AddEntry {
+        title: title.into(),
+        text: text.into(),
+        factory: factory.clone(),
+        waits_for,
+        by: Some("dana".into()),
+        ..Default::default()
+    };
+    let to = |status| ChangeEntry {
+        status: Some(status),
+        ..Default::default()
+    };
+    let status = |r: Result<TaskListView, ofr_client::Error>| match r {
+        Err(ofr_client::Error::Api { status, .. }) => status.as_u16(),
+        x => panic!("{x:?}"),
+    };
+    c.change_list(APP, &paused(true)).await.unwrap();
+    // The foreman suggests one, twice, and asks for nothing else.
+    let talk = "suggest: Fix the tuner | It is flat.;suggest: fix the tuner | Again.;tasks;say: suggested";
+    c.add_entry(APP, &entry("Talk", &talk.replace(';', "\n"), vec![]))
+        .await
+        .unwrap();
+    c.add_entry(APP, &entry("After it", "say: hi", vec![1])).await.unwrap();
+    let l = c.add_entry(APP, &entry("First", "say: hi", vec![])).await.unwrap();
+    assert_eq!(l.entries[0].reason.as_deref(), Some("the list is paused"));
+    assert_eq!(l.entries[0].added_by.as_deref(), Some("dana"));
+    assert_eq!(status(c.add_entry(APP, &entry("x", "", vec![9])).await), 404);
+    assert_eq!(status(c.add_entry(APP, &entry(" ", "", vec![])).await), 400);
+    let circle = ChangeEntry {
+        waits_for: Some(vec![2]),
+        ..Default::default()
+    };
+    assert_eq!(status(c.change_entry(APP, 1, &circle).await), 400);
+    let front = ChangeEntry {
+        before: Some(Some(1)),
+        ..Default::default()
+    };
+    let l = c.change_entry(APP, 3, &front).await.unwrap();
+    assert_eq!(l.entries.iter().map(|e| e.number).collect::<Vec<_>>(), [3, 1, 2]);
+    c.change_entry(APP, 3, &to(EntryStatus::Dropped)).await.unwrap();
+
+    // It goes on: the talk starts, and the one after it waits.
+    c.change_list(APP, &paused(false)).await.unwrap();
+    let l = listed(c, "the suggestion", |l| l.entries.len() == 4).await;
+    let of = |l: &TaskListView, n: u32| l.entries.iter().find(|e| e.number == n).unwrap().clone();
+    assert_eq!(of(&l, 4).status, EntryStatus::Suggested);
+    assert_eq!(of(&l, 2).reason.as_deref(), Some("waits for #1"));
+    let task = c.task(&of(&l, 1).tasks[0].to_string()).await.unwrap();
+    let seen = until(c, &task, 0, is_question).await;
+    assert_eq!(tool_errors(&seen), ["it is on the list already, as #4"]);
+    let text = messages(&seen).join("\n");
+    assert!(text.contains("#1 [working] Talk (this task)"), "{text}");
+    assert!(text.contains("#4 [suggested] Fix the tuner"), "{text}");
+    assert_eq!(status(c.change_entry(APP, 1, &to(EntryStatus::Done)).await), 409);
+
+    // Stopped by a person: stuck, and another task that waits for nothing starts.
+    c.cancel(&task.id.to_string()).await.unwrap();
+    let l = listed(c, "the stop", |l| of(l, 1).status == EntryStatus::Stuck).await;
+    assert_eq!(of(&l, 1).reason.as_deref(), Some("its task was stopped"));
+    assert_eq!(of(&l, 2).status, EntryStatus::Todo);
+    c.change_entry(APP, 4, &to(EntryStatus::Todo)).await.unwrap();
+    let l = listed(c, "the start", |l| of(l, 4).status == EntryStatus::Working).await;
+    let fourth = c.task(&of(&l, 4).tasks[0].to_string()).await.unwrap();
+    until(c, &fourth, 0, is_question).await;
+
+    // Tried again, in a task that hears of the first try. Done, so the next starts.
+    c.change_entry(APP, 1, &to(EntryStatus::Todo)).await.unwrap();
+    let l = listed(c, "the retry", |l| of(l, 1).tasks.len() == 2).await;
+    let again = c.task(&of(&l, 1).tasks[1].to_string()).await.unwrap();
+    let hears = format!("An earlier try, task {}, ended CANCELLED.", task.id.short());
+    assert!(again.prompt.contains(&hears), "{}", again.prompt);
+    until(c, &again, 0, is_question).await;
+    c.cancel(&again.id.to_string()).await.unwrap();
+    listed(c, "the second stop", |l| of(l, 1).status == EntryStatus::Stuck).await;
+    c.change_entry(APP, 1, &to(EntryStatus::Done)).await.unwrap();
+    let l = listed(c, "what waited", |l| of(l, 2).status == EntryStatus::Working).await;
+    let all = c.lists().await.unwrap();
+    assert_eq!((all.len(), all[0].working, all[0].done), (1, 2, 1));
+    for n in [2, 4] {
+        c.cancel(&of(&l, n).tasks[0].to_string()).await.unwrap();
+    }
+    listed(c, "the end", |l| {
+        [2, 4].iter().all(|n| of(l, *n).status == EntryStatus::Stuck)
+    })
+    .await;
+    ofrd.stop().await;
+}
+
+/// A task of the list that turns out to be several takes its parts' place,
+/// and the parts share the limit of their plan.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_task_of_the_list_is_split() {
+    if !docker_available().await {
+        return;
+    }
+    let ofrd = Ofrd::start_tuned(DataDir::new(), &[], STUB_LOGIN, quick_lists).await;
+    let c = &ofrd.client;
+    let f = planner().await;
+    let factory = c.add_factory(&f.path().to_string_lossy()).await.unwrap().name;
+    let url = pull(611, PullRequestState::Open);
+    let big = format!(
+        "finish: plan | | propose: The plan. | One | cost: 2~{} | | Two | say: hi | ;gate: approval",
+        delivers(&url)
+    );
+    let entry = AddEntry {
+        title: "Big".into(),
+        text: big,
+        factory,
+        ..Default::default()
+    };
+    c.add_entry(APP, &entry).await.unwrap();
+    let after = AddEntry {
+        title: "After".into(),
+        text: "say: hi".into(),
+        waits_for: vec![1],
+        ..entry
+    };
+    c.add_entry(APP, &after).await.unwrap();
+    let l = listed(c, "the start", |l| l.entries[0].status == EntryStatus::Working).await;
+    let whole = c.task(&l.entries[0].tasks[0].to_string()).await.unwrap();
+    until(c, &whole, 0, is_question).await;
+    let open = c.task(&whole.id.to_string()).await.unwrap().questions;
+    let yes = choose("approved", "say: finish: end | planned");
+    c.answer_question(&whole.id.to_string(), open[0].id, &yes)
+        .await
+        .unwrap();
+
+    // Its own task is over without a person ending it, and the first part starts.
+    let opened = |l: &TaskListView| l.entries.len() == 4 && !l.entries[1].pull_requests.is_empty();
+    let l = listed(c, "the first part", opened).await;
+    let order: Vec<_> = l.entries.iter().map(|e| (e.number, e.title.as_str())).collect();
+    assert_eq!(order, [(1, "Big"), (3, "One"), (4, "Two"), (2, "After")]);
+    assert_eq!(l.entries[0].status, EntryStatus::Done);
+    assert_eq!(l.entries[0].reason.as_deref(), Some("split into #3 and #4"));
+    assert_eq!(l.entries[3].reason.as_deref(), Some("waits for #3 and #4"));
+    let whole = c.task(&whole.id.to_string()).await.unwrap();
+    assert_eq!(whole.state, RunState::Succeeded);
+
+    // What the plan may spend is spent, until a person allows more.
+    let l = listed(c, "the second part", |l| l.entries[2].status == EntryStatus::Working).await;
+    let two = l.entries[2].tasks[0].to_string();
+    c.cancel(&two).await.unwrap();
+    listed(c, "the stop", |l| l.entries[2].status == EntryStatus::Stuck).await;
+    let limit = |usd| ChangePlan { limit_usd: Some(usd) };
+    c.change_plan(APP, l.plans[0].id, &limit(Some(1.0))).await.unwrap();
+    let again = ChangeEntry {
+        status: Some(EntryStatus::Todo),
+        ..Default::default()
+    };
+    let l = c.change_entry(APP, 4, &again).await.unwrap();
+    assert_eq!(
+        l.entries[2].reason.as_deref(),
+        Some("its plan has spent $2.00, and its limit is $1.00")
+    );
+    c.change_plan(APP, l.plans[0].id, &limit(None)).await.unwrap();
+    let l = listed(c, "the retry", |l| l.entries[2].status == EntryStatus::Working).await;
+
+    // Merged while its task waits for a person: nobody has to end it.
+    pull(611, merged("ccc"));
+    listed(c, "the merge", |l| l.entries[1].status == EntryStatus::Done).await;
+    let one = c.task(&l.entries[1].tasks[0].to_string()).await.unwrap();
+    let (one, _) = finish(c, &one).await;
+    assert_eq!(one.state, RunState::Succeeded);
+    let l = c
+        .change_entry(
+            APP,
+            2,
+            &ChangeEntry {
+                status: Some(EntryStatus::Dropped),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    c.cancel(&l.entries[2].tasks[1].to_string()).await.unwrap();
+    listed(c, "the end", |l| l.entries[2].status == EntryStatus::Stuck).await;
     ofrd.stop().await;
 }

@@ -88,6 +88,9 @@ pub(crate) async fn converse(
             p.enter(None, vec![], None);
             return Ok(Some(finish));
         }
+        if scope.is_some() && crate::lists::settled(inner, ctx, &live.run).await {
+            return Ok(None);
+        }
         let q = match your_turn(inner, ctx, live).await? {
             Turn::Yours(q) => q,
             Turn::Foreman => continue,
@@ -130,6 +133,7 @@ async fn your_turn(inner: &Arc<Inner>, ctx: &Arc<TaskCtx>, live: &mut Live) -> R
         outputs: None,
         note: None,
         limit: None,
+        proposal: None,
         opened_at: Timestamp::now(),
         answers: vec![],
         answer: None,

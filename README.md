@@ -134,6 +134,7 @@ pauses at each gate for your answer. See [Running tasks](docs/running-tasks.md).
 | --- | --- |
 | [Command reference](docs/cli.md) | Every `ofr` command, its options, exit codes and JSON output |
 | [Running tasks](docs/running-tasks.md) | Tasks and runs, blueprints, gates, conversations with the foreman, restarts |
+| [Task lists](docs/task-lists.md) | A list of what is to do in a project: plans that become tasks, what starts when, limits |
 | [Harnesses](docs/harnesses.md) | Claude Code, Codex, Gemini CLI and pi; other agents through ACP and UHP; credentials, models and limits of each |
 | [Automations and webhooks](docs/automations.md) | Schedules, custom webhooks, GitHub events, ingress setup |
 | [Slack](docs/slack.md) | Starting and answering tasks from Slack, app manifest |

@@ -15,7 +15,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use ofr_types::{ActivityKind, QuestionKind, SendMessage, TaskId};
+use ofr_types::{ActivityKind, QuestionKind, SendMessage, TaskId, TaskView};
 
 use crate::adapters::{Forge, PullRequestState, Store};
 use crate::control::RunControl;
@@ -154,6 +154,17 @@ pub(crate) struct Delivered {
 }
 
 impl Delivered {
+    /// Of a task that may have ended.
+    pub fn of(inner: &Inner, task: &TaskView) -> Self {
+        let forges = inner.adapters.forges.values().cloned().collect();
+        Self {
+            task: task.id,
+            factory: task.factory.clone(),
+            projects: crate::runtime::projects_of(inner, task),
+            forges,
+        }
+    }
+
     /// Whether at least one was merged and none is still open. One closed
     /// without merging was given up, often for another.
     pub async fn all_merged(&self, store: &dyn Store, secrets: &SecretValues) -> anyhow::Result<bool> {

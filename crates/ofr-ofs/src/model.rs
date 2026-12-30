@@ -593,6 +593,38 @@ pub struct Blueprint {
     pub worker: String,
     pub start: Start,
     pub stages: IndexMap<String, Stage>,
+    /// ofr's extension: the factory plans tasks for a project's task list.
+    /// See [`Blueprint::planned_stage`].
+    #[serde(default, rename = "x-task-list")]
+    pub x_task_list: Option<Value>,
+}
+
+impl Blueprint {
+    /// The stage where the tasks of an approved plan start, which
+    /// `x-task-list` names, or why it names none.
+    pub fn planned_stage(&self) -> Result<Option<&str>, String> {
+        let Some(v) = &self.x_task_list else { return Ok(None) };
+        let stage = v
+            .as_object()
+            .filter(|o| o.len() == 1)
+            .and_then(|o| o.get("stage")?.as_str())
+            .ok_or("must name the stage where planned tasks start, such as {stage: implement}")?;
+        if !self.stages.contains_key(stage) {
+            return Err(format!("names `{stage}`, which is not a stage of the root scope"));
+        }
+        Ok(Some(stage))
+    }
+
+    /// Whether a gate of one of the worker's stages approves tasks.
+    pub fn plans_tasks(&self, worker: &str) -> bool {
+        fn any(stages: &Stages, worker: &str) -> bool {
+            stages.values().any(|s| {
+                (s.worker == worker && s.gates.values().any(|g| g.x_approves_tasks.is_some()))
+                    || s.stages.as_ref().is_some_and(|n| any(n, worker))
+            })
+        }
+        any(&self.stages, worker)
+    }
 }
 
 /// The stages of one blueprint scope, in order.
@@ -665,6 +697,10 @@ pub struct Gate {
     /// ofr's extension: the answers a person chooses from. See [`Gate::answers`].
     #[serde(default, rename = "x-answers", skip_serializing_if = "Option::is_none")]
     pub x_answers: Option<serde_json::Value>,
+    /// ofr's extension: the answer that puts the tasks the stage proposed on
+    /// the project's task list. See [`Gate::approves_tasks`].
+    #[serde(default, rename = "x-approves-tasks", skip_serializing_if = "Option::is_none")]
+    pub x_approves_tasks: Option<serde_json::Value>,
 }
 
 impl Gate {
@@ -682,5 +718,17 @@ impl Gate {
             out.push(a.to_string());
         }
         Ok(out)
+    }
+
+    /// The one of [`Gate::answers`] that `x-approves-tasks` names, or why it names none.
+    pub fn approves_tasks(&self) -> Result<Option<String>, &'static str> {
+        const SHAPE: &str = "must be one of the gate's `x-answers`, such as approved";
+        let Some(v) = &self.x_approves_tasks else {
+            return Ok(None);
+        };
+        let named = v.as_str().map(|a| a.trim().to_lowercase()).ok_or(SHAPE)?;
+        let answers = self.answers().unwrap_or_default();
+        let answer = answers.into_iter().find(|a| a.to_lowercase() == named);
+        answer.map(Some).ok_or(SHAPE)
     }
 }

@@ -280,6 +280,12 @@ enum Command {
         #[arg(long)]
         jwks: bool,
     },
+    /// The task lists of projects: what is to do, in order. ofr starts the
+    /// next one by itself.
+    List {
+        #[command(subcommand)]
+        what: Option<ListCommand>,
+    },
     /// Starts that schedules missed while ofrd was not running. Each waits
     /// until you run or skip it. Without a subcommand, lists them.
     Missed {
@@ -396,6 +402,57 @@ enum AutomationCommand {
         name: String,
         #[command(flatten)]
         which: Which,
+    },
+}
+
+#[derive(Subcommand)]
+enum ListCommand {
+    /// Show a project's list.
+    Show {
+        /// OWNER/NAME or FORGE:OWNER/NAME.
+        repo: String,
+    },
+    /// Add a task, which starts when its turn comes.
+    Add {
+        repo: String,
+        /// What to do, in one line.
+        title: String,
+        /// The factory that does it.
+        #[arg(long)]
+        factory: String,
+        /// What has to be true when it is done, and how to check it.
+        #[arg(long, default_value = "")]
+        text: String,
+        /// A task that has to be over first. Repeat for more.
+        #[arg(long, value_name = "NUMBER")]
+        after: Vec<u32>,
+        /// Who adds it, as recorded. Default: your user name.
+        #[arg(long, value_name = "NAME")]
+        by: Option<String>,
+    },
+    /// Start a suggested, stuck or dropped task when its turn comes.
+    Start { repo: String, number: u32 },
+    /// Mark a task as done.
+    Done { repo: String, number: u32 },
+    /// Do not do a task. Others stop waiting for it.
+    Drop { repo: String, number: u32 },
+    /// Move a task in front of another, or to the end.
+    Move {
+        repo: String,
+        number: u32,
+        #[arg(long, value_name = "NUMBER")]
+        before: Option<u32>,
+    },
+    /// Start nothing more by itself.
+    Pause { repo: String },
+    /// Go on.
+    Resume { repo: String },
+    /// What the tasks of a plan may spend together, in US dollars, or `none`.
+    Limit {
+        repo: String,
+        /// The plan's id, from `ofr list show`.
+        plan: ofr_types::PlanId,
+        usd: String,
     },
 }
 
@@ -728,6 +785,7 @@ fn main() -> ExitCode {
                         daemon::automation_pause(&ctx, which.factory.as_deref(), which.dir.as_deref(), name, false)
                             .await
                     }
+                    Command::List { what } => list(&ctx, what.as_ref()).await,
                     Command::Missed { what: None } => daemon::missed(&ctx).await,
                     Command::Missed {
                         what: Some(MissedCommand::Run { id, by, detach }),
@@ -813,6 +871,59 @@ fn main() -> ExitCode {
 const VALID: u8 = 0;
 const INVALID: u8 = 1;
 const COULD_NOT: u8 = 2;
+
+async fn list(ctx: &daemon::Ctx, what: Option<&ListCommand>) -> u8 {
+    use daemon::ListChange as C;
+    use ofr_types::EntryStatus::{Done, Dropped, Todo};
+    let change = |number: &u32, change| C::Entry(*number, change);
+    let to = |status| ofr_types::ChangeEntry {
+        status: Some(status),
+        ..Default::default()
+    };
+    let (repo, change) = match what {
+        None => return daemon::lists(ctx).await,
+        Some(ListCommand::Show { repo }) => (repo, C::None),
+        Some(ListCommand::Add {
+            repo,
+            title,
+            factory,
+            text,
+            after,
+            by,
+        }) => {
+            let entry = ofr_types::AddEntry {
+                title: title.clone(),
+                text: text.clone(),
+                factory: factory.clone(),
+                waits_for: after.clone(),
+                before: None,
+                by: daemon::answerer(by.as_deref()),
+            };
+            (repo, C::Add(entry))
+        }
+        Some(ListCommand::Start { repo, number }) => (repo, change(number, to(Todo))),
+        Some(ListCommand::Done { repo, number }) => (repo, change(number, to(Done))),
+        Some(ListCommand::Drop { repo, number }) => (repo, change(number, to(Dropped))),
+        Some(ListCommand::Move { repo, number, before }) => {
+            let place = ofr_types::ChangeEntry {
+                before: Some(*before),
+                ..Default::default()
+            };
+            (repo, change(number, place))
+        }
+        Some(ListCommand::Pause { repo }) => (repo, C::Paused(true)),
+        Some(ListCommand::Resume { repo }) => (repo, C::Paused(false)),
+        Some(ListCommand::Limit { repo, plan, usd }) => {
+            let usd = match (usd.as_str(), usd.trim_start_matches('$').parse()) {
+                ("none", _) => None,
+                (_, Ok(usd)) => Some(usd),
+                _ => return ctx.fail(&format!("`{usd}` is neither an amount in US dollars nor `none`")),
+            };
+            (repo, C::Limit(*plan, usd))
+        }
+    };
+    daemon::list(ctx, repo, change).await
+}
 
 fn fail(json: bool, message: &str) -> u8 {
     if json {

@@ -16,11 +16,12 @@ use hyper::body::Incoming;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use ofr_types::{
-    Activity, AddFactory, Answer, AnswerMissed, AutomationView, ChangeSettings, CheckStart, DeliverableId,
-    DeliveryView, ErrorBody, FactoryChanges, FactoryConfig, FactoryFileContent, FactoryFileView, FactorySettingsView,
-    FactoryView, FireAutomation, GitHubFolder, InitFactory, MissedAnswered, MissedStart, PauseAutomation, QuestionView,
-    RepoRequest, RunState, SecretScope, SecretStatus, SecretView, SetSecret, StartCheck, SubmitTask, SystemView,
-    TaskView, ValidateFactory, Validation, VersionView,
+    Activity, AddEntry, AddFactory, Answer, AnswerMissed, AutomationView, ChangeEntry, ChangeList, ChangePlan,
+    ChangeSettings, CheckStart, DeliverableId, DeliveryView, ErrorBody, FactoryChanges, FactoryConfig,
+    FactoryFileContent, FactoryFileView, FactorySettingsView, FactoryView, FireAutomation, GitHubFolder, InitFactory,
+    MissedAnswered, MissedStart, PauseAutomation, PlanId, QuestionView, RepoRequest, RunState, SecretScope,
+    SecretStatus, SecretView, SetSecret, StartCheck, SubmitTask, SystemView, TaskListSummary, TaskListView, TaskView,
+    ValidateFactory, Validation, VersionView,
 };
 use serde::de::DeserializeOwned;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -205,6 +206,11 @@ fn secret_path(name: &str, scope: &SecretScope) -> String {
     let query = query.join("&");
     let mark = if query.is_empty() { "" } else { "?" };
     format!("/v1/secrets/{}{mark}{query}", encode(name))
+}
+
+fn list_path(repo: &str) -> String {
+    let (owner, name) = repo.split_once('/').unwrap_or((repo, ""));
+    format!("/v1/lists/{}/{}", encode(owner), encode(name))
 }
 
 fn encode(s: &str) -> String {
@@ -594,6 +600,39 @@ impl Client {
         );
         self.call(Method::PUT, &path, Self::json(&PauseAutomation { paused }))
             .await
+    }
+
+    /// `GET /v1/lists`: every project's task list in short.
+    pub async fn lists(&self) -> Result<Vec<TaskListSummary>> {
+        self.call(Method::GET, "/v1/lists", None).await
+    }
+
+    /// `GET /v1/lists/{owner}/{name}`: a project's task list.
+    pub async fn list(&self, repo: &str) -> Result<TaskListView> {
+        self.call(Method::GET, &list_path(repo), None).await
+    }
+
+    /// `PATCH /v1/lists/{owner}/{name}`: pause the list, or let it go on.
+    pub async fn change_list(&self, repo: &str, change: &ChangeList) -> Result<TaskListView> {
+        self.call(Method::PATCH, &list_path(repo), Self::json(change)).await
+    }
+
+    /// `POST /v1/lists/{owner}/{name}/entries`: add a task.
+    pub async fn add_entry(&self, repo: &str, entry: &AddEntry) -> Result<TaskListView> {
+        let path = format!("{}/entries", list_path(repo));
+        self.call(Method::POST, &path, Self::json(entry)).await
+    }
+
+    /// `PATCH /v1/lists/{owner}/{name}/entries/{number}`
+    pub async fn change_entry(&self, repo: &str, number: u32, change: &ChangeEntry) -> Result<TaskListView> {
+        let path = format!("{}/entries/{number}", list_path(repo));
+        self.call(Method::PATCH, &path, Self::json(change)).await
+    }
+
+    /// `PATCH /v1/lists/{owner}/{name}/plans/{id}`
+    pub async fn change_plan(&self, repo: &str, plan: PlanId, change: &ChangePlan) -> Result<TaskListView> {
+        let path = format!("{}/plans/{plan}", list_path(repo));
+        self.call(Method::PATCH, &path, Self::json(change)).await
     }
 
     /// `GET /v1/missed`

@@ -84,6 +84,10 @@ macro_rules! id {
 }
 
 id!(
+    /// A plan whose tasks go on a project's task list.
+    PlanId
+);
+id!(
     /// A task: the spec's logical task tree, a root run and its child runs (§5.7).
     TaskId
 );
@@ -1737,6 +1741,10 @@ pub struct QuestionView {
     /// The spending limit that was reached, as it was then.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<SpendingLimit>,
+    /// The tasks that one answer puts on the project's task list. `note`
+    /// lists them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposal: Option<Proposal>,
     pub opened_at: Timestamp,
     /// The answer as the agent reads it: free text, or the choice with any comment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1770,6 +1778,7 @@ pub struct Answer {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub choice: Option<String>,
     /// The new limit, with the choice [`RAISE`]. The answer `raise 20` says the same.
+    /// With the answer that approves a [`Proposal`], what its tasks may spend together.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit_usd: Option<f64>,
     /// Who is answering. The control socket is owner-only, so this is a label.
@@ -2055,6 +2064,194 @@ impl ActivityKind {
             _ => Ok(()),
         }
     }
+}
+
+/// The tasks a gate asks about (ofr's extension `x-approves-tasks`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Proposal {
+    pub plan: PlanId,
+    /// How many tasks.
+    pub tasks: u32,
+    /// The one of the question's `answers` that puts them on the list.
+    pub approve: String,
+    /// What they may spend together, unless the answer's `limitUsd` says
+    /// otherwise. Absent without a limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit_usd: Option<f64>,
+}
+
+/// Where an entry of a project's task list is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EntryStatus {
+    /// An agent found it. It starts only once a person says so.
+    Suggested,
+    /// ofr starts it when its turn comes.
+    Todo,
+    /// The entry's `task` works on it, or waits for a person.
+    Working,
+    /// Its task ended without a merged pull request. A person decides.
+    Stuck,
+    /// Merged, or a person said so.
+    Done,
+    Dropped,
+}
+
+impl EntryStatus {
+    /// Nothing waits for it any more.
+    pub fn is_over(self) -> bool {
+        matches!(self, Self::Done | Self::Dropped)
+    }
+}
+
+/// How a list decides what starts next. The spec has none (ofr's choice).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ListMethod {
+    /// One list in order: the first entry that waits for nothing is next.
+    #[default]
+    Kanban,
+}
+
+/// `GET /v1/lists`: a project's task list in short.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskListSummary {
+    pub repo: RepoRequest,
+    pub method: ListMethod,
+    pub paused: bool,
+    pub suggested: u32,
+    pub todo: u32,
+    pub working: u32,
+    pub stuck: u32,
+    pub done: u32,
+    pub changed_at: Timestamp,
+}
+
+/// `GET /v1/lists/{owner}/{name}`: a project's task list. A project that has
+/// none yet shows an empty one.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskListView {
+    pub repo: RepoRequest,
+    pub method: ListMethod,
+    /// A person stopped it: nothing starts by itself.
+    pub paused: bool,
+    /// In the order they are done.
+    pub entries: Vec<ListEntryView>,
+    /// The approved plans, oldest first.
+    pub plans: Vec<ListPlanView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListEntryView {
+    /// Its number in the project, which never changes.
+    pub number: u32,
+    pub title: String,
+    /// What has to be true when it is done.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub text: String,
+    pub status: EntryStatus,
+    /// The factory that does it.
+    pub factory: String,
+    /// The entries that have to be over first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub waits_for: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<PlanId>,
+    /// The task that proposed or suggested it. Absent for one a person added.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_task: Option<TaskId>,
+    /// The person who added it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub added_by: Option<String>,
+    /// The tasks that worked on it, the latest last.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tasks: Vec<TaskId>,
+    /// Pull requests those delivered.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pull_requests: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_usd: Option<f64>,
+    /// Why one that is to do does not start yet, why one is stuck, or how one
+    /// was done without a pull request of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub added_at: Timestamp,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<Timestamp>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListPlanView {
+    pub id: PlanId,
+    /// The task that made it.
+    pub task: TaskId,
+    pub text: String,
+    pub approved_at: Timestamp,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_by: Option<String>,
+    /// What its tasks may spend together.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit_usd: Option<f64>,
+    pub spent_usd: f64,
+}
+
+/// `PATCH /v1/lists/{owner}/{name}`: stop or go on starting tasks.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ChangeList {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused: Option<bool>,
+}
+
+/// `POST /v1/lists/{owner}/{name}/entries`: a person adds a task. It starts by
+/// itself when its turn comes.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AddEntry {
+    pub title: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub text: String,
+    pub factory: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub waits_for: Vec<u32>,
+    /// The entry it goes in front of. Absent: the end.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
+}
+
+/// `PATCH /v1/lists/{owner}/{name}/entries/{number}`: a field left out stays
+/// as it is.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ChangeEntry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    /// `todo` starts a suggestion, or a stuck one again; `done` and `dropped`
+    /// end it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<EntryStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waits_for: Option<Vec<u32>>,
+    /// The entry it goes in front of; `null` is the end.
+    #[serde(default, deserialize_with = "given", skip_serializing_if = "Option::is_none")]
+    pub before: Option<Option<u32>>,
+}
+
+/// `PATCH /v1/lists/{owner}/{name}/plans/{id}`: `null` removes the limit.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ChangePlan {
+    #[serde(default, deserialize_with = "given", skip_serializing_if = "Option::is_none")]
+    pub limit_usd: Option<Option<f64>>,
 }
 
 /// `GET /v1/version`.

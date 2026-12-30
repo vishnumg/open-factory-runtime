@@ -10,6 +10,7 @@ command talks to the `ofrd` daemon.
 - [Factories](#factories): `factory add`, `factory ls`, `factory new`, `factory limits`, `factory tests`, `factory rounds`, `factory update`, `factory rm`
 - [Secrets](#secrets): `secret ls`, `secret set`, `secret rm`
 - [Automations](#automations): `automation ls`, `automation fire`, `automation pause`, `automation resume`, `missed`, `deliveries`
+- [Task lists](#task-lists): `list`, `list show`, `list add`, `list start`, `list done`, `list drop`, `list move`, `list pause`, `list resume`, `list limit`
 - [Exit codes](#exit-codes)
 
 ## Global options
@@ -220,6 +221,22 @@ It takes `-f DIR` or `--factory NAME` to choose the factory. See
 
 Each but `ofr missed` takes `-f DIR` or `--factory NAME` to choose the factory. See
 [Automations and webhooks](automations.md).
+
+## Task lists
+
+`REPO` is `OWNER/NAME`, or `FORGE:OWNER/NAME`; `N` is a task's number on the list. All
+but the first command print the list as it is then. See [Task lists](task-lists.md).
+
+| Command | Description |
+| --- | --- |
+| `ofr list` | Every project's list, in counts. |
+| `ofr list show REPO` | A project's list, in order, and its plans. |
+| `ofr list add REPO TITLE --factory NAME [--text TEXT] [--after N]... [--by NAME]` | Adds a task at the end. It starts when its turn comes. |
+| `ofr list start REPO N` | Lets a suggested, stuck or dropped task start when its turn comes. |
+| `ofr list done REPO N`, `ofr list drop REPO N` | Marks a task as done, or as not wanted. |
+| `ofr list move REPO N [--before M]` | Moves a task in front of another, or to the end. |
+| `ofr list pause REPO`, `ofr list resume REPO` | Starts nothing more by itself, or goes on. |
+| `ofr list limit REPO PLAN USD` | What a plan's tasks may spend together; `none` removes the limit. |
 
 ## Exit codes
 

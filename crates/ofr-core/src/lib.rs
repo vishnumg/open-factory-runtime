@@ -44,6 +44,7 @@ pub mod identity;
 pub mod ingress;
 mod journal;
 mod limits;
+mod lists;
 mod past;
 mod places;
 mod rounds;

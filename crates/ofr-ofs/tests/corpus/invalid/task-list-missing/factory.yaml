@@ -1,0 +1,17 @@
+schemaVersion: "0.1"
+name: base
+repositories: []
+workerDefaults:
+  model: claude-sonnet-5-5
+
+blueprint:
+  worker: foreman
+  start:
+    to: a
+  stages:
+    a:
+      worker: foreman
+      prompt: A.
+      gates:
+        plan: {prompt: P, outputs: O, x-answers: [approved, changes], x-approves-tasks: approved}
+      to: end

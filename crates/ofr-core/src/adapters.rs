@@ -132,6 +132,11 @@ pub trait Store: Send + Sync {
     fn round(&self, task: TaskId) -> anyhow::Result<Option<Value>>;
     /// Improvement rounds, newest first; `comparing` only those that compare.
     fn rounds(&self, factory: Option<&str>, comparing: bool) -> anyhow::Result<Vec<Value>>;
+    /// Insert or replace a project's task list, kept as `body`.
+    fn put_list(&self, project: &str, body: &Value) -> anyhow::Result<()>;
+    fn list(&self, project: &str) -> anyhow::Result<Option<Value>>;
+    /// Every task list, by project.
+    fn lists(&self) -> anyhow::Result<Vec<(String, Value)>>;
     /// Insert or replace a benchmark run, kept as `body`.
     fn put_benchmark(&self, id: BenchmarkRunId, factory: &str, finished: bool, body: &Value) -> anyhow::Result<()>;
     fn benchmark(&self, id: BenchmarkRunId) -> anyhow::Result<Option<Value>>;

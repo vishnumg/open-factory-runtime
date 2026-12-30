@@ -1,0 +1,4 @@
+factory.yaml:9:3: error[x-task-list]: `x-task-list` names `build`, which is not a stage of the root scope
+factory.yaml:17:39: error[x-approves-tasks]: `x-approves-tasks` of gate `free` must be one of the gate's `x-answers`, such as approved
+factory.yaml:18:66: error[x-approves-tasks]: `x-approves-tasks` of gate `other` must be one of the gate's `x-answers`, such as approved
+factory.yaml:19:65: error[x-approves-tasks]: `x-approves-tasks` of gate `list` must be one of the gate's `x-answers`, such as approved

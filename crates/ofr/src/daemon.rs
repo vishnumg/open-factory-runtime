@@ -12,9 +12,9 @@ use std::time::Duration;
 use futures::StreamExt;
 use ofr_client::{ActivityQuery, Client, Error, Host, TaskQuery};
 use ofr_types::{
-    Activity, ActivityKind, Answer, AnswerMissed, AutomationView, DeliveryOutcome, DeliveryView, FactoryView,
-    FireAutomation, MissedAction, MissedAnswered, MissedStart, QuestionKind, QuestionView, RAISE, RETRY, RunId,
-    RunState, STOP, SubmitTask, Target, TaskView,
+    Activity, ActivityKind, AddEntry, Answer, AnswerMissed, AutomationView, ChangeEntry, ChangeList, ChangePlan,
+    DeliveryOutcome, DeliveryView, FactoryView, FireAutomation, MissedAction, MissedAnswered, MissedStart, PlanId,
+    QuestionKind, QuestionView, RAISE, RETRY, RunId, RunState, STOP, SubmitTask, Target, TaskListView, TaskView,
 };
 use serde_json::json;
 use tokio::io::AsyncBufReadExt;
@@ -497,6 +497,94 @@ pub async fn automation_pause(
     OK
 }
 
+/// `ofr list`: one line for each project, tab-separated.
+pub async fn lists(ctx: &Ctx) -> u8 {
+    let client = match connect(ctx).await {
+        Ok(c) => c,
+        Err(e) => return ctx.fail(&e),
+    };
+    match client.lists().await {
+        Ok(lists) if ctx.json => outln!("{}", serde_json::to_string(&lists).unwrap()),
+        Ok(lists) if lists.is_empty() => outln!("no project has a task list yet"),
+        Ok(lists) => {
+            for l in &lists {
+                let paused = if l.paused { ", paused" } else { "" };
+                let counts = format!(
+                    "{} working, {} to do, {} stuck, {} suggested, {} done",
+                    l.working, l.todo, l.stuck, l.suggested, l.done
+                );
+                outln!("{}\t{counts}{paused}", l.repo);
+            }
+        }
+        Err(e) => return ctx.api_fail(&e),
+    }
+    OK
+}
+
+/// What `ofr list COMMAND` changes before it shows the list.
+pub enum ListChange {
+    None,
+    Paused(bool),
+    Add(AddEntry),
+    Entry(u32, ChangeEntry),
+    Limit(PlanId, Option<f64>),
+}
+
+pub async fn list(ctx: &Ctx, repo: &str, change: ListChange) -> u8 {
+    let client = match connect(ctx).await {
+        Ok(c) => c,
+        Err(e) => return ctx.fail(&e),
+    };
+    let list = match change {
+        ListChange::None => client.list(repo).await,
+        ListChange::Paused(p) => client.change_list(repo, &ChangeList { paused: Some(p) }).await,
+        ListChange::Add(entry) => client.add_entry(repo, &entry).await,
+        ListChange::Entry(n, change) => client.change_entry(repo, n, &change).await,
+        ListChange::Limit(plan, usd) => {
+            let change = ChangePlan { limit_usd: Some(usd) };
+            client.change_plan(repo, plan, &change).await
+        }
+    };
+    match list {
+        Ok(l) if ctx.json => outln!("{}", serde_json::to_string(&l).unwrap()),
+        Ok(l) => outln!("{}", list_text(&l)),
+        Err(e) => return ctx.api_fail(&e),
+    }
+    OK
+}
+
+/// One line for each task, tab-separated, then the plans.
+fn list_text(l: &TaskListView) -> String {
+    let mut lines = vec![];
+    if l.paused {
+        lines.push("paused: nothing starts by itself".to_string());
+    }
+    if l.entries.is_empty() {
+        lines.push(format!("the task list of {} is empty", l.repo));
+    }
+    for e in &l.entries {
+        let status = serde_json::to_value(e.status).unwrap_or_default();
+        let mut line = format!("#{}\t{}\t{}", e.number, status.as_str().unwrap_or("?"), e.title);
+        if let Some(reason) = &e.reason {
+            line.push_str(&format!("\t{reason}"));
+        }
+        if let Some(task) = e.tasks.last() {
+            line.push_str(&format!("\ttask {}", task.short()));
+        }
+        for url in &e.pull_requests {
+            line.push_str(&format!("\t{url}"));
+        }
+        lines.push(line);
+    }
+    for p in &l.plans {
+        let limit = p
+            .limit_usd
+            .map_or("no limit".into(), |usd| format!("a limit of ${usd:.2}"));
+        lines.push(format!("plan {}: ${:.2} spent, {limit}", p.id, p.spent_usd));
+    }
+    lines.join("\n")
+}
+
 /// `ofr missed`: one line for each, tab-separated.
 pub async fn missed(ctx: &Ctx) -> u8 {
     let client = match connect(ctx).await {
@@ -767,7 +855,7 @@ pub async fn attach(ctx: &Ctx, id: &str) -> u8 {
 /// Who is answering: `--by` when given, else the OS user. It is a label the
 /// caller gives, not an identity ofr proves: the socket is owner-only, and the
 /// TCP listener knows only that the caller holds its token.
-fn answerer(by: Option<&str>) -> Option<String> {
+pub(crate) fn answerer(by: Option<&str>) -> Option<String> {
     match by.map(str::trim) {
         Some(b) if !b.is_empty() => Some(b.to_string()),
         _ => std::env::var("USER").ok().filter(|u| !u.is_empty()),
@@ -1352,6 +1440,7 @@ fn question_of(
         outputs: None,
         note: None,
         limit: None,
+        proposal: None,
         opened_at: a.time,
         answers: vec![],
         answer: None,

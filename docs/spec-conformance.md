@@ -219,6 +219,9 @@ where §5.3 is silent:
   from: different, non-empty texts, checked by `ofr validate`. §5.3 has only
   `outputs`, a sentence for the worker, which stays what the worker judges by. Text
   that is one of the answers, in any letter case, counts as choosing it.
+- **`x-task-list` on the blueprint and `x-approves-tasks` on a gate** (ofr's
+  extensions) give a project a [list of tasks](task-lists.md) that ofr starts one
+  after another. The spec has no work items.
 - When no edge's condition holds, the worker ends its turn with a question; the
   run is `BLOCKED` until a person replies.
 - A stage-targeted task starts in the run of the worker driving that stage's
